@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../php-lsp-extension"
+		}
+	],
+	"settings": {}
+}

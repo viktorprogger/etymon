@@ -1,0 +1,614 @@
+package indexer
+
+import (
+	"context"
+	"fmt"
+	"io/ioutil"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
+	"github.com/viktorprogger/php-lsp-go/pkg/store"
+)
+
+type Indexer struct {
+	storage      *store.Storage
+	rootPath     string
+	workers      int
+	fileQueue    chan string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	mu           sync.RWMutex
+	indexedFiles map[string]bool
+	profile      bool
+	profileStats profilingStats
+}
+
+type profilingStats struct {
+	filesIndexed int64
+	filesSkipped int64
+	filesIgnored int64
+	statNs       int64
+	stateNs      int64
+	walkNs       int64
+	readNs       int64
+	parseNs      int64
+	extractNs    int64
+	dbNs         int64
+}
+
+func parsePerFileIndexLogEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("PHP_LSP_INDEX_LOG")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func parseMaxFileSizeBytes() int64 {
+	v := strings.TrimSpace(os.Getenv("PHP_LSP_MAX_FILE_SIZE"))
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func parseSkipPathSubstrings() []string {
+	v := strings.TrimSpace(os.Getenv("PHP_LSP_SKIP_PATH_SUBSTRINGS"))
+	if v == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func shouldIgnoreFilePath(filePath string) bool {
+	skips := parseSkipPathSubstrings()
+	if len(skips) == 0 {
+		return false
+	}
+	low := strings.ToLower(filePath)
+	for _, s := range skips {
+		if strings.Contains(low, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseProfileEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("PHP_LSP_PROFILE")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func (i *Indexer) resetProfile() {
+	i.profileStats = profilingStats{}
+}
+
+func (i *Indexer) logProfileSummary(totalFiles int, totalDuration time.Duration) {
+	statNs := atomic.LoadInt64(&i.profileStats.statNs)
+	stateNs := atomic.LoadInt64(&i.profileStats.stateNs)
+	walkNs := atomic.LoadInt64(&i.profileStats.walkNs)
+	readNs := atomic.LoadInt64(&i.profileStats.readNs)
+	parseNs := atomic.LoadInt64(&i.profileStats.parseNs)
+	extractNs := atomic.LoadInt64(&i.profileStats.extractNs)
+	dbNs := atomic.LoadInt64(&i.profileStats.dbNs)
+	indexed := atomic.LoadInt64(&i.profileStats.filesIndexed)
+	skipped := atomic.LoadInt64(&i.profileStats.filesSkipped)
+	ignored := atomic.LoadInt64(&i.profileStats.filesIgnored)
+
+	totalNs := totalDuration.Nanoseconds()
+	if totalNs <= 0 {
+		totalNs = 1
+	}
+
+	percent := func(ns int64) float64 {
+		return (float64(ns) * 100) / float64(totalNs)
+	}
+
+	log.Printf(
+		"Index profile: files_total=%d indexed=%d skipped=%d ignored=%d total=%s walk=%.1f%% stat=%.1f%% state=%.1f%% read=%.1f%% parse=%.1f%% extract=%.1f%% db=%.1f%%",
+		totalFiles,
+		indexed,
+		skipped,
+		ignored,
+		totalDuration.String(),
+		percent(walkNs),
+		percent(statNs),
+		percent(stateNs),
+		percent(readNs),
+		percent(parseNs),
+		percent(extractNs),
+		percent(dbNs),
+	)
+}
+
+type IndexerConfig struct {
+	RootPath string
+	Workers  int
+	DBPath   string
+}
+
+func NewIndexer(config IndexerConfig) (*Indexer, error) {
+	storage, err := store.NewStorage(config.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create storage: %w", err)
+	}
+
+	if config.Workers == 0 {
+		config.Workers = 4
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	return &Indexer{
+		storage:      storage,
+		rootPath:     config.RootPath,
+		workers:      config.Workers,
+		fileQueue:    make(chan string, config.Workers*2),
+		ctx:          ctx,
+		cancel:       cancel,
+		indexedFiles: make(map[string]bool),
+		profile:      parseProfileEnabled(),
+	}, nil
+}
+
+func (i *Indexer) Start() error {
+	log.Printf("Starting indexer with %d workers for path: %s", i.workers, i.rootPath)
+
+	for w := 0; w < i.workers; w++ {
+		i.wg.Add(1)
+		go i.worker()
+	}
+
+	go i.scanProject()
+
+	return nil
+}
+
+func (i *Indexer) Stop() {
+	log.Println("Stopping indexer...")
+	i.cancel()
+	close(i.fileQueue)
+	i.wg.Wait()
+	i.storage.Close()
+}
+
+func (i *Indexer) worker() {
+	defer i.wg.Done()
+
+	for {
+		select {
+		case <-i.ctx.Done():
+			return
+		case filePath, ok := <-i.fileQueue:
+			if !ok {
+				return
+			}
+			if err := i.indexFile(filePath); err != nil {
+				log.Printf("Failed to index file %s: %v", filePath, err)
+			}
+		}
+	}
+}
+
+func (i *Indexer) scanProject() {
+	err := filepath.Walk(i.rootPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if info.IsDir() {
+			if i.shouldSkipDirectory(path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if i.shouldIndexFile(path) {
+			select {
+			case i.fileQueue <- path:
+			case <-i.ctx.Done():
+				return fmt.Errorf("indexer stopped")
+			}
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		log.Printf("Error scanning project: %v", err)
+	} else {
+		log.Println("Project scanning completed")
+	}
+}
+
+func (i *Indexer) shouldSkipDirectory(path string) bool {
+	dirName := filepath.Base(path)
+	skipDirs := []string{
+		"vendor", "node_modules", ".git", ".idea", ".vscode",
+		"storage", "bootstrap/cache", "var/cache", "tmp/cache",
+	}
+
+	for _, skip := range skipDirs {
+		if dirName == skip {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *Indexer) shouldIndexFile(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	return ext == ".php"
+}
+
+func (i *Indexer) indexFile(filePath string) error {
+	statStart := time.Now()
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.statNs, time.Since(statStart).Nanoseconds())
+	}
+
+	mtimeNs := stat.ModTime().UnixNano()
+	size := stat.Size()
+
+	maxSize := parseMaxFileSizeBytes()
+	if (maxSize > 0 && size > maxSize) || shouldIgnoreFilePath(filePath) {
+		if err := i.storage.ReindexFileSymbols(filePath, mtimeNs, size, nil); err != nil {
+			return fmt.Errorf("failed to clear ignored file symbols: %w", err)
+		}
+		i.mu.Lock()
+		i.indexedFiles[filePath] = true
+		i.mu.Unlock()
+		if i.profile {
+			atomic.AddInt64(&i.profileStats.filesIgnored, 1)
+		}
+		return nil
+	}
+
+	upToDateStart := time.Now()
+	upToDate, err := i.storage.IsFileUpToDate(filePath, mtimeNs, size)
+	if err != nil {
+		return fmt.Errorf("failed to check file state: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.stateNs, time.Since(upToDateStart).Nanoseconds())
+	}
+	if upToDate {
+		i.mu.Lock()
+		i.indexedFiles[filePath] = true
+		i.mu.Unlock()
+		if i.profile {
+			atomic.AddInt64(&i.profileStats.filesSkipped, 1)
+		}
+		return nil
+	}
+
+	readStart := time.Now()
+	content, err := ioutil.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.readNs, time.Since(readStart).Nanoseconds())
+	}
+
+	parseStart := time.Now()
+	doc, err := analysis.Parse(i.ctx, content, filePath)
+	if err != nil {
+		return fmt.Errorf("failed to parse file: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.parseNs, time.Since(parseStart).Nanoseconds())
+	}
+	defer func() {
+		if doc.Tree != nil {
+			doc.Tree.Close()
+		}
+	}()
+
+	extractStart := time.Now()
+	symbols, err := analysis.ExtractSymbols(doc)
+	if err != nil {
+		return fmt.Errorf("failed to extract symbols: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
+	}
+
+	dbStart := time.Now()
+	if err := i.storage.ReindexFileSymbols(filePath, mtimeNs, size, symbols); err != nil {
+		return fmt.Errorf("failed to index symbols: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
+		atomic.AddInt64(&i.profileStats.filesIndexed, 1)
+	}
+
+	i.mu.Lock()
+	i.indexedFiles[filePath] = true
+	i.mu.Unlock()
+
+	if parsePerFileIndexLogEnabled() {
+		log.Printf("Indexed file: %s (%d symbols)", filePath, len(symbols))
+	}
+	return nil
+}
+
+func (i *Indexer) ReindexFile(filePath string) error {
+	i.mu.Lock()
+	delete(i.indexedFiles, filePath)
+	i.mu.Unlock()
+
+	return i.indexFile(filePath)
+}
+
+type ProgressCallback func(current, total int, message string)
+
+type reindexResult struct {
+	filePath string
+	mtimeNs  int64
+	size     int64
+	symbols  []analysis.Symbol
+	ignored  bool
+	err      error
+}
+
+func (i *Indexer) buildReindexResult(filePath string) reindexResult {
+	statStart := time.Now()
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to stat file: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.statNs, time.Since(statStart).Nanoseconds())
+	}
+
+	mtimeNs := stat.ModTime().UnixNano()
+	size := stat.Size()
+
+	maxSize := parseMaxFileSizeBytes()
+	if (maxSize > 0 && size > maxSize) || shouldIgnoreFilePath(filePath) {
+		return reindexResult{filePath: filePath, mtimeNs: mtimeNs, size: size, ignored: true}
+	}
+
+	readStart := time.Now()
+	content, err := ioutil.ReadFile(filePath)
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to read file: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.readNs, time.Since(readStart).Nanoseconds())
+	}
+
+	parseStart := time.Now()
+	doc, err := analysis.Parse(i.ctx, content, filePath)
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to parse file: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.parseNs, time.Since(parseStart).Nanoseconds())
+	}
+	defer func() {
+		if doc.Tree != nil {
+			doc.Tree.Close()
+		}
+	}()
+
+	extractStart := time.Now()
+	symbols, err := analysis.ExtractSymbols(doc)
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to extract symbols: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
+	}
+
+	return reindexResult{filePath: filePath, mtimeNs: mtimeNs, size: size, symbols: symbols}
+}
+
+func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
+	log.Println("Starting full reindex...")
+	if i.profile {
+		i.resetProfile()
+	}
+	reindexStart := time.Now()
+
+	if err := i.storage.ClearAll(); err != nil {
+		return fmt.Errorf("failed to clear storage: %w", err)
+	}
+
+	i.mu.Lock()
+	i.indexedFiles = make(map[string]bool)
+	i.mu.Unlock()
+
+	var files []string
+	walkStart := time.Now()
+	err := filepath.Walk(i.rootPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if i.shouldSkipDirectory(path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if i.shouldIndexFile(path) {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to scan project: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.walkNs, time.Since(walkStart).Nanoseconds())
+	}
+
+	total := len(files)
+	if progressCallback != nil {
+		progressCallback(0, total, "Starting indexing...")
+	}
+
+	jobs := make(chan string, i.workers*2)
+	results := make(chan reindexResult, i.workers*2)
+
+	var workersWG sync.WaitGroup
+	for w := 0; w < i.workers; w++ {
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			for filePath := range jobs {
+				select {
+				case <-i.ctx.Done():
+					return
+				default:
+				}
+				results <- i.buildReindexResult(filePath)
+			}
+		}()
+	}
+
+	go func() {
+		for _, filePath := range files {
+			select {
+			case jobs <- filePath:
+			case <-i.ctx.Done():
+				close(jobs)
+				return
+			}
+		}
+		close(jobs)
+	}()
+
+	go func() {
+		workersWG.Wait()
+		close(results)
+	}()
+
+	processed := 0
+	for res := range results {
+		processed++
+
+		if res.err != nil {
+			log.Printf("Failed to index file %s: %v", res.filePath, res.err)
+			if progressCallback != nil {
+				progressCallback(processed, total, filepath.Base(res.filePath))
+			}
+			continue
+		}
+
+		dbStart := time.Now()
+		if err := i.storage.ReindexFileSymbols(res.filePath, res.mtimeNs, res.size, res.symbols); err != nil {
+			log.Printf("Failed to index file %s: %v", res.filePath, err)
+			if progressCallback != nil {
+				progressCallback(processed, total, filepath.Base(res.filePath))
+			}
+			continue
+		}
+		if i.profile {
+			atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
+			if res.ignored {
+				atomic.AddInt64(&i.profileStats.filesIgnored, 1)
+			} else {
+				atomic.AddInt64(&i.profileStats.filesIndexed, 1)
+			}
+		}
+
+		i.mu.Lock()
+		i.indexedFiles[res.filePath] = true
+		i.mu.Unlock()
+
+		if progressCallback != nil {
+			progressCallback(processed, total, filepath.Base(res.filePath))
+		}
+	}
+
+	select {
+	case <-i.ctx.Done():
+		return fmt.Errorf("indexer stopped")
+	default:
+	}
+
+	log.Printf("Full reindex completed: %d files", total)
+	if i.profile {
+		i.logProfileSummary(total, time.Since(reindexStart))
+	}
+	return nil
+}
+
+func (i *Indexer) FindDefinition(symbolName string) (*store.SymbolInfo, error) {
+	return i.storage.FindDefinition(symbolName)
+}
+
+func (i *Indexer) FindReferences(symbolName string) ([]store.UsageInfo, error) {
+	return i.storage.FindReferences(symbolName)
+}
+
+func (i *Indexer) FindImplementations(interfaceName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindImplementations(interfaceName)
+}
+
+func (i *Indexer) FindChildren(parentName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindChildren(parentName)
+}
+
+func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
+	// Since tree-sitter is disabled, use a simple approach to find symbols
+	// by querying all symbols and finding the closest match by line number
+	symbols, err := i.storage.GetAllSymbols()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get all symbols: %w", err)
+	}
+
+	// Find symbols closest to the requested line
+	var closestSymbol *store.SymbolInfo
+	minDistance := 1000000
+
+	for _, symbol := range symbols {
+		if symbol.FilePath == filePath {
+			distance := abs(symbol.Line - line)
+			if distance < minDistance {
+				minDistance = distance
+				closestSymbol = &symbol
+			}
+		}
+	}
+
+	if closestSymbol == nil {
+		return nil, fmt.Errorf("no symbol found near position %d:%d", line, column)
+	}
+
+	return closestSymbol, nil
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}

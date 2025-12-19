@@ -1,0 +1,26 @@
+# Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+*.test
+*.out
+
+# IDE
+.idea/
+.vscode/
+.windsurf/
+*.code-workspace
+
+# OS
+.DS_Store
+
+# Project
+.php-lsp.db
+*.db
+php-lsp-server
+
+# Logs
+*.log
