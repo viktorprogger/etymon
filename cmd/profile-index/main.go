@@ -13,7 +13,6 @@ import (
 
 func main() {
 	root := flag.String("root", "", "")
-	workers := flag.Int("workers", 4, "")
 	dbPath := flag.String("db", "", "")
 	cpuProfile := flag.String("cpu", "", "")
 	memProfile := flag.String("mem", "", "")
@@ -48,7 +47,6 @@ func main() {
 
 	idx, err := indexer.NewIndexer(indexer.IndexerConfig{
 		RootPath: *root,
-		Workers:  *workers,
 		DBPath:   resolvedDBPath,
 	})
 	if err != nil {

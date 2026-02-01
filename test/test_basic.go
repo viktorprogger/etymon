@@ -54,7 +54,6 @@ class User extends Model
 
 	config := indexer.IndexerConfig{
 		RootPath: "./test",
-		Workers:  1,
 		DBPath:   tempDB,
 	}
 

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,8 +145,30 @@ func (i *Indexer) logProfileSummary(totalFiles int, totalDuration time.Duration)
 
 type IndexerConfig struct {
 	RootPath string
-	Workers  int
 	DBPath   string
+}
+
+func maxProcsFromRuntime() int {
+	samples := []metrics.Sample{{Name: "/sched/gomaxprocs:threads"}}
+	metrics.Read(samples)
+	v := samples[0].Value.Uint64()
+	if v == 0 {
+		return 1
+	}
+	if v > uint64(^uint(0)>>1) {
+		return int(^uint(0) >> 1)
+	}
+	return int(v)
+}
+
+func workersFromMaxProcs(maxProcs int) int {
+	if maxProcs < 1 {
+		return 1
+	}
+	if maxProcs > 4 {
+		return maxProcs - 1
+	}
+	return maxProcs
 }
 
 func NewIndexer(config IndexerConfig) (*Indexer, error) {
@@ -154,17 +177,16 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		return nil, fmt.Errorf("failed to create storage: %w", err)
 	}
 
-	if config.Workers == 0 {
-		config.Workers = 4
-	}
+	maxProcs := maxProcsFromRuntime()
+	workers := workersFromMaxProcs(maxProcs)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &Indexer{
 		storage:      storage,
 		rootPath:     config.RootPath,
-		workers:      config.Workers,
-		fileQueue:    make(chan string, config.Workers*2),
+		workers:      workers,
+		fileQueue:    make(chan string, workers*2),
 		ctx:          ctx,
 		cancel:       cancel,
 		indexedFiles: make(map[string]bool),
@@ -431,7 +453,7 @@ func (i *Indexer) buildReindexResult(filePath string) reindexResult {
 }
 
 func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
-	log.Println("Starting full reindex...")
+	log.Printf("Starting full reindex in %d workers...\n", i.workers)
 	if i.profile {
 		i.resetProfile()
 	}

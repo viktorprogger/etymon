@@ -112,7 +112,6 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 
 	config := indexer.IndexerConfig{
 		RootPath: rootPath,
-		Workers:  4,
 		DBPath:   dbPath,
 	}
 
