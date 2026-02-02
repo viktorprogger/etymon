@@ -20,6 +20,8 @@ type SymbolKind string
 const (
 	SymbolKindClass     SymbolKind = "class"
 	SymbolKindInterface SymbolKind = "interface"
+	SymbolKindTrait     SymbolKind = "trait"
+	SymbolKindEnum      SymbolKind = "enum"
 	SymbolKindMethod    SymbolKind = "method"
 	SymbolKindProperty  SymbolKind = "property"
 	SymbolKindUsage     SymbolKind = "usage"
@@ -60,6 +62,8 @@ var (
 	kindClassInterfaceClause uint16
 	kindClassDeclaration     uint16
 	kindInterfaceDeclaration uint16
+	kindTraitDeclaration     uint16
+	kindEnumDeclaration      uint16
 	kindName                 uint16
 	kindNamespaceUseDecl     uint16
 	kindNamespaceUseClause   uint16
@@ -75,6 +79,8 @@ func initKindIDs() {
 		kindClassInterfaceClause = lang.IdForNodeKind("class_interface_clause", true)
 		kindClassDeclaration = lang.IdForNodeKind("class_declaration", true)
 		kindInterfaceDeclaration = lang.IdForNodeKind("interface_declaration", true)
+		kindTraitDeclaration = lang.IdForNodeKind("trait_declaration", true)
+		kindEnumDeclaration = lang.IdForNodeKind("enum_declaration", true)
 		kindName = lang.IdForNodeKind("name", true)
 		kindNamespaceUseDecl = lang.IdForNodeKind("namespace_use_declaration", true)
 		kindNamespaceUseClause = lang.IdForNodeKind("namespace_use_clause", true)
@@ -134,6 +140,10 @@ func buildNamespaceInfoFromContent(content []byte) *NamespaceInfo {
 	}
 
 	return info
+}
+
+func ExtractNamespaceAndAliases(content []byte) *NamespaceInfo {
+	return buildNamespaceInfoFromContent(content)
 }
 
 func bytesToString(b []byte) string {
@@ -248,6 +258,26 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			FilePath:   doc.Path,
 		}
 
+	case "trait_name":
+		return &Symbol{
+			Name:       resolveQualifiedName(content, nsInfo),
+			Kind:       SymbolKindTrait,
+			ParentName: "",
+			Interfaces: []string{},
+			Range:      makeRangeFromNode(c.Node),
+			FilePath:   doc.Path,
+		}
+
+	case "enum_name":
+		return &Symbol{
+			Name:       resolveQualifiedName(content, nsInfo),
+			Kind:       SymbolKindEnum,
+			ParentName: "",
+			Interfaces: []string{},
+			Range:      makeRangeFromNode(c.Node),
+			FilePath:   doc.Path,
+		}
+
 	case "method_name":
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
 		fullName := className + "::" + content
@@ -305,11 +335,13 @@ func resolveQualifiedName(name string, nsInfo *NamespaceInfo) string {
 	if strings.Contains(name, "\\") {
 		return name
 	}
-
-	if nsInfo.Namespace != "" && !strings.HasPrefix(name, "\\") {
+	if nsInfo != nil {
 		if alias, exists := nsInfo.Aliases[name]; exists {
 			return alias
 		}
+	}
+
+	if nsInfo != nil && nsInfo.Namespace != "" && !strings.HasPrefix(name, "\\") {
 		return nsInfo.Namespace + "\\" + name
 	}
 
@@ -320,7 +352,7 @@ func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *Namesp
 	parent := node.Parent()
 	for parent != nil {
 		kindID := parent.KindId()
-		if kindID == kindClassDeclaration || kindID == kindInterfaceDeclaration {
+		if kindID == kindClassDeclaration || kindID == kindInterfaceDeclaration || kindID == kindTraitDeclaration || kindID == kindEnumDeclaration {
 			for i := uint(0); i < parent.ChildCount(); i++ {
 				child := parent.Child(i)
 				if child.KindId() == kindName {

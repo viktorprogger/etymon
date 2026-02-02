@@ -600,8 +600,18 @@ func (i *Indexer) FindChildren(parentName string) ([]store.SymbolInfo, error) {
 }
 
 func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
-	// Since tree-sitter is disabled, use a simple approach to find symbols
-	// by querying all symbols and finding the closest match by line number
+	// First check if we're on a usage - if so, find the definition
+	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)
+	if err == nil && usageSymbol != nil {
+		// Found a usage, now get the definition
+		def, err := i.storage.FindDefinition(usageSymbol.SymbolName)
+		if err == nil && def != nil {
+			return def, nil
+		}
+		// If definition not found, fall through to original logic
+	}
+
+	// If not on a usage, look for declarations (original behavior)
 	symbols, err := i.storage.GetAllSymbols()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get all symbols: %w", err)
@@ -626,6 +636,42 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 	}
 
 	return closestSymbol, nil
+}
+
+func (i *Indexer) getUsageAtPosition(filePath string, line, column int) (*store.UsageInfo, error) {
+	// Get all usages for this file
+	query := `
+		SELECT symbol_name, file_path, line, col, end_line, end_col
+		FROM usages 
+		WHERE file_path = ?
+		ORDER BY line, col
+	`
+
+	rows, err := i.storage.DB().Query(query, filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query usages: %w", err)
+	}
+	defer rows.Close()
+
+	// LSP provides 0-based coordinates, database stores 1-based
+	adjustedLine := line + 1
+	adjustedColumn := column + 1
+
+	for rows.Next() {
+		var usage store.UsageInfo
+		err := rows.Scan(&usage.SymbolName, &usage.FilePath, &usage.Line, &usage.Col, &usage.EndLine, &usage.EndCol)
+		if err != nil {
+			continue
+		}
+
+		// Check if the position is within this usage
+		if (adjustedLine >= usage.Line && adjustedLine <= usage.EndLine) &&
+			(adjustedColumn >= usage.Col && adjustedColumn <= usage.EndCol) {
+			return &usage, nil
+		}
+	}
+
+	return nil, fmt.Errorf("no usage found at position %d:%d", line, column)
 }
 
 func abs(x int) int {

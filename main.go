@@ -7,12 +7,16 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/tliron/glsp/server"
+	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
 	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
 	"github.com/viktorprogger/php-lsp-go/pkg/lsp"
+	"github.com/viktorprogger/php-lsp-go/pkg/store"
 )
 
 const serverName = "php-lsp-go"
@@ -50,6 +54,7 @@ func main() {
 		TextDocumentDefinition:     definition,
 		TextDocumentReferences:     references,
 		TextDocumentImplementation: implementation,
+		TextDocumentRename:         rename,
 		WorkspaceExecuteCommand:    executeCommand,
 		TextDocumentCodeLens: func(ctx *glsp.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
 			if indexerInstance == nil {
@@ -138,6 +143,7 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 		DefinitionProvider:     true,
 		ReferencesProvider:     true,
 		ImplementationProvider: true,
+		RenameProvider:         true,
 		CodeLensProvider:       &protocol.CodeLensOptions{},
 		ExecuteCommandProvider: &protocol.ExecuteCommandOptions{
 			Commands: []string{reindexCommand},
@@ -278,6 +284,242 @@ func references(context *glsp.Context, params *protocol.ReferenceParams) ([]prot
 	}
 
 	return locations, nil
+}
+
+func rename(context *glsp.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
+	filePath, err := uriToPath(params.TextDocument.URI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+	if indexerInstance == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	symbol, err := indexerInstance.GetSymbolAtPosition(
+		filePath,
+		int(params.Position.Line),
+		int(params.Position.Character),
+	)
+	if err != nil {
+		return nil, nil
+	}
+
+	if symbol.Kind != string(analysis.SymbolKindClass) &&
+		symbol.Kind != string(analysis.SymbolKindInterface) &&
+		symbol.Kind != string(analysis.SymbolKindTrait) &&
+		symbol.Kind != string(analysis.SymbolKindEnum) {
+		return nil, nil
+	}
+
+	newFullName, newShortName, err := buildRenamedSymbolNames(symbol.Name, params.NewName)
+	if err != nil {
+		return nil, err
+	}
+
+	refs, err := indexerInstance.FindReferences(symbol.Name)
+	if err != nil {
+		return nil, nil
+	}
+
+	edit, err := buildRenameWorkspaceEdit(symbol.FilePath, symbol, refs, newFullName, newShortName)
+	if err != nil {
+		return nil, err
+	}
+
+	return edit, nil
+}
+
+func buildRenamedSymbolNames(oldFullName string, requestedNewName string) (string, string, error) {
+	newName := strings.TrimSpace(requestedNewName)
+	if newName == "" {
+		return "", "", fmt.Errorf("new name is empty")
+	}
+
+	if strings.Contains(newName, "\\") {
+		return newName, shortSymbolName(newName), nil
+	}
+
+	if strings.Contains(oldFullName, "\\") {
+		idx := strings.LastIndex(oldFullName, "\\")
+		if idx >= 0 {
+			return oldFullName[:idx+1] + newName, newName, nil
+		}
+	}
+
+	return newName, newName, nil
+}
+
+func shortSymbolName(fullName string) string {
+	if i := strings.LastIndex(fullName, "\\"); i >= 0 {
+		return fullName[i+1:]
+	}
+	return fullName
+}
+
+func buildRenameWorkspaceEdit(
+	definitionFile string,
+	definitionSymbol *store.SymbolInfo,
+	references []store.UsageInfo,
+	newFullName string,
+	newShortName string,
+) (*protocol.WorkspaceEdit, error) {
+	fileContents := map[string][]byte{}
+	readContent := func(path string) ([]byte, error) {
+		if b, ok := fileContents[path]; ok {
+			return b, nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		fileContents[path] = b
+		return b, nil
+	}
+
+	byFile := map[string][]protocol.TextEdit{}
+
+	addEdit := func(path string, r protocol.Range, newText string) {
+		uri := protocol.DocumentUri(pathToURI(path))
+		byFile[string(uri)] = append(byFile[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+	}
+
+	declRange := protocol.Range{
+		Start: protocol.Position{Line: uint32(definitionSymbol.Line - 1), Character: uint32(definitionSymbol.Col)},
+		End:   protocol.Position{Line: uint32(definitionSymbol.EndLine - 1), Character: uint32(definitionSymbol.EndCol)},
+	}
+	addEdit(definitionFile, declRange, newShortName)
+
+	aliasByFile := map[string]map[string]string{}
+	getAliasMap := func(path string) map[string]string {
+		if m, ok := aliasByFile[path]; ok {
+			return m
+		}
+		m := map[string]string{}
+		content, err := readContent(path)
+		if err == nil {
+			ns := analysis.ExtractNamespaceAndAliases(content)
+			if ns != nil {
+				for alias, full := range ns.Aliases {
+					m[alias] = full
+				}
+			}
+		}
+		aliasByFile[path] = m
+		return m
+	}
+
+	for _, ref := range references {
+		path := ref.FilePath
+		content, err := readContent(path)
+		if err != nil {
+			continue
+		}
+		aliasMap := getAliasMap(path)
+
+		startLine := ref.Line - 1
+		endLine := ref.EndLine - 1
+		if startLine < 0 || endLine < startLine {
+			continue
+		}
+		start := pointToOffset(content, startLine, ref.Col)
+		end := pointToOffset(content, endLine, ref.EndCol)
+		if start < 0 || end < 0 || start > end || end > len(content) {
+			continue
+		}
+
+		oldText := string(content[start:end])
+		replacement := newShortName
+		if strings.Contains(oldText, "\\") {
+			replacement = newFullName
+			if strings.HasPrefix(oldText, "\\") {
+				replacement = "\\" + replacement
+			}
+		} else {
+			if resolved, ok := aliasMap[oldText]; ok && resolved != "" {
+				if resolved == definitionSymbol.Name {
+					continue
+				}
+			}
+		}
+
+		r := protocol.Range{
+			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},
+			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
+		}
+		addEdit(path, r, replacement)
+	}
+
+	var documentChanges []any
+	for uriStr, edits := range byFile {
+		sort.Slice(edits, func(i, j int) bool {
+			ai := edits[i].Range.Start
+			aj := edits[j].Range.Start
+			if ai.Line != aj.Line {
+				return ai.Line < aj.Line
+			}
+			return ai.Character < aj.Character
+		})
+
+		editsAny := make([]any, 0, len(edits))
+		for _, e := range edits {
+			editsAny = append(editsAny, e)
+		}
+
+		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
+			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)},
+				Version:                nil,
+			},
+			Edits: editsAny,
+		})
+	}
+
+	oldBase := filepath.Base(definitionFile)
+	if strings.EqualFold(oldBase, shortSymbolName(definitionSymbol.Name)+".php") {
+		newPath := filepath.Join(filepath.Dir(definitionFile), newShortName+".php")
+		documentChanges = append(documentChanges, protocol.RenameFile{
+			Kind:   "rename",
+			OldURI: protocol.DocumentUri(pathToURI(definitionFile)),
+			NewURI: protocol.DocumentUri(pathToURI(newPath)),
+		})
+	}
+
+	if len(documentChanges) == 0 {
+		return &protocol.WorkspaceEdit{}, nil
+	}
+
+	return &protocol.WorkspaceEdit{DocumentChanges: documentChanges}, nil
+}
+
+func pointToOffset(content []byte, line int, character int) int {
+	if line < 0 || character < 0 {
+		return -1
+	}
+	if line == 0 {
+		if character > len(content) {
+			return -1
+		}
+		return character
+	}
+
+	currentLine := 0
+	idx := 0
+	for idx < len(content) {
+		if currentLine == line {
+			break
+		}
+		if content[idx] == '\n' {
+			currentLine++
+		}
+		idx++
+	}
+	if currentLine != line {
+		return -1
+	}
+	if idx+character > len(content) {
+		return -1
+	}
+	return idx + character
 }
 
 func implementation(context *glsp.Context, params *protocol.ImplementationParams) (any, error) {

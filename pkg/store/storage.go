@@ -17,6 +17,11 @@ type Storage struct {
 	db *sql.DB
 }
 
+// DB returns the underlying database connection
+func (s *Storage) DB() *sql.DB {
+	return s.db
+}
+
 type SymbolInfo struct {
 	ID         int
 	Name       string
@@ -179,7 +184,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 
 	for _, symbol := range symbols {
 		switch symbol.Kind {
-		case analysis.SymbolKindClass, analysis.SymbolKindInterface, analysis.SymbolKindMethod, analysis.SymbolKindProperty:
+		case analysis.SymbolKindClass, analysis.SymbolKindInterface, analysis.SymbolKindTrait, analysis.SymbolKindEnum, analysis.SymbolKindMethod, analysis.SymbolKindProperty:
 			symbolArgs = append(symbolArgs,
 				symbol.Name,
 				string(symbol.Kind),
@@ -321,7 +326,7 @@ func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 	query := `
 		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
 		FROM symbols 
-		WHERE name = ? AND kind IN ('class', 'interface', 'method', 'property')
+		WHERE name = ? AND kind IN ('class', 'interface', 'trait', 'enum')
 		LIMIT 1
 	`
 
