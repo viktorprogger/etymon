@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"strings"
+	"sync"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
@@ -15,6 +16,7 @@ var schemaSQL string
 
 type Storage struct {
 	db *sql.DB
+	mu sync.Mutex // serialize writes to avoid "database is locked"
 }
 
 // DB returns the underlying database connection
@@ -184,7 +186,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 
 	for _, symbol := range symbols {
 		switch symbol.Kind {
-		case analysis.SymbolKindClass, analysis.SymbolKindInterface, analysis.SymbolKindTrait, analysis.SymbolKindEnum, analysis.SymbolKindMethod, analysis.SymbolKindProperty:
+		case analysis.SymbolKindClass, analysis.SymbolKindInterface, analysis.SymbolKindTrait, analysis.SymbolKindEnum, analysis.SymbolKindFunction, analysis.SymbolKindMethod, analysis.SymbolKindProperty:
 			symbolArgs = append(symbolArgs,
 				symbol.Name,
 				string(symbol.Kind),
@@ -230,6 +232,9 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 }
 
 func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -260,7 +265,7 @@ func (s *Storage) indexSymbol(tx *sql.Tx, symbol analysis.Symbol) error {
 			}
 		}
 
-	case analysis.SymbolKindMethod, analysis.SymbolKindProperty:
+	case analysis.SymbolKindFunction, analysis.SymbolKindMethod, analysis.SymbolKindProperty:
 		if err := s.insertSymbol(tx, symbol); err != nil {
 			return err
 		}
@@ -448,6 +453,9 @@ func (s *Storage) IsFileUpToDate(filePath string, mtimeNs int64, size int64) (bo
 }
 
 func (s *Storage) ReindexFileSymbols(filePath string, mtimeNs int64, size int64, symbols []analysis.Symbol) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)

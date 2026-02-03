@@ -35,6 +35,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 	for _, sym := range symbols {
 		if sym.Kind != analysis.SymbolKindClass &&
 			sym.Kind != analysis.SymbolKindInterface &&
+			sym.Kind != analysis.SymbolKindFunction &&
 			sym.Kind != analysis.SymbolKindMethod &&
 			sym.Kind != analysis.SymbolKindProperty {
 			continue

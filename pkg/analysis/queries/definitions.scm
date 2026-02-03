@@ -20,6 +20,11 @@
   name: (name) @interface_name
 ) @interface_def
 
+; Find function declarations
+(function_definition
+  name: (name) @function_name
+) @function_def
+
 ; Find method declarations
 (method_declaration
   name: (name) @method_name

@@ -83,3 +83,38 @@ $u = new User();
 		t.Fatalf("unexpected interfaces: %#v", userInterfaces)
 	}
 }
+
+func TestExtractSymbolsTreeSitter_Function(t *testing.T) {
+	src := []byte(`<?php
+namespace App\Support;
+
+function helper(): void {
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	found := false
+	for _, s := range symbols {
+		if s.Kind == SymbolKindFunction && s.Name == "App\\Support\\helper" {
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		t.Fatalf("expected function symbol for App\\Support\\helper")
+	}
+}

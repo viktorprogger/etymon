@@ -22,6 +22,7 @@ const (
 	SymbolKindInterface SymbolKind = "interface"
 	SymbolKindTrait     SymbolKind = "trait"
 	SymbolKindEnum      SymbolKind = "enum"
+	SymbolKindFunction  SymbolKind = "function"
 	SymbolKindMethod    SymbolKind = "method"
 	SymbolKindProperty  SymbolKind = "property"
 	SymbolKindUsage     SymbolKind = "usage"
@@ -209,6 +210,16 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 	content := nodeText(&c.Node, doc.Content)
 
 	switch captureName {
+	case "function_name":
+		return &Symbol{
+			Name:       resolveQualifiedName(content, nsInfo),
+			Kind:       SymbolKindFunction,
+			ParentName: "",
+			Interfaces: []string{},
+			Range:      makeRangeFromNode(c.Node),
+			FilePath:   doc.Path,
+		}
+
 	case "class_name":
 		parentName := ""
 		interfaces := []string{}
