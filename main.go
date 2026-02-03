@@ -196,6 +196,10 @@ func didSave(context *glsp.Context, params *protocol.DidSaveTextDocumentParams) 
 			if err := indexerInstance.ReindexFile(filePath); err != nil {
 				log.Printf("Failed to reindex file %s: %v", filePath, err)
 			}
+			// Flush batch to ensure symbols are written
+			if err := indexerInstance.Flush(); err != nil {
+				log.Printf("Failed to flush indexer after reindexing %s: %v", filePath, err)
+			}
 		}()
 	}
 

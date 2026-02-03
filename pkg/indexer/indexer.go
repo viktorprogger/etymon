@@ -30,6 +30,9 @@ type Indexer struct {
 	indexedFiles map[string]bool
 	profile      bool
 	profileStats profilingStats
+	batchMu      sync.Mutex
+	batchFiles   []store.FileSymbols
+	batchSize    int
 }
 
 type profilingStats struct {
@@ -43,6 +46,18 @@ type profilingStats struct {
 	parseNs      int64
 	extractNs    int64
 	dbNs         int64
+}
+
+func parseBatchSize() int {
+	v := strings.TrimSpace(os.Getenv("PHP_LSP_BATCH_SIZE"))
+	if v == "" {
+		return 100 // default: flush every 100 files
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return 100
+	}
+	return n
 }
 
 func parsePerFileIndexLogEnabled() bool {
@@ -191,11 +206,58 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		cancel:       cancel,
 		indexedFiles: make(map[string]bool),
 		profile:      parseProfileEnabled(),
+		batchSize:    parseBatchSize(),
 	}, nil
+}
+
+func (i *Indexer) flushBatch() error {
+	var batch []store.FileSymbols
+
+	i.batchMu.Lock()
+	if len(i.batchFiles) == 0 {
+		i.batchMu.Unlock()
+		return nil
+	}
+	batch = i.batchFiles
+	i.batchFiles = nil
+	i.batchMu.Unlock()
+
+	err := i.storage.ReindexFiles(batch)
+	for j := range batch {
+		batch[j].Symbols = nil
+	}
+	return err
+}
+
+func (i *Indexer) addToBatch(file store.FileSymbols) error {
+	var batch []store.FileSymbols
+
+	i.batchMu.Lock()
+	i.batchFiles = append(i.batchFiles, file)
+	if len(i.batchFiles) >= i.batchSize {
+		batch = i.batchFiles
+		i.batchFiles = nil
+	}
+	i.batchMu.Unlock()
+
+	if batch == nil {
+		return nil
+	}
+
+	err := i.storage.ReindexFiles(batch)
+	for j := range batch {
+		batch[j].Symbols = nil
+	}
+	return err
 }
 
 func (i *Indexer) Start() error {
 	log.Printf("Starting indexer with %d workers for path: %s", i.workers, i.rootPath)
+
+	// Drop indexes for faster bulk inserts during full project indexing
+	if err := i.storage.DropIndexes(); err != nil {
+		log.Printf("Warning: failed to drop indexes: %v", err)
+	}
 
 	for w := 0; w < i.workers; w++ {
 		i.wg.Add(1)
@@ -212,6 +274,22 @@ func (i *Indexer) Stop() {
 	i.cancel()
 	close(i.fileQueue)
 	i.wg.Wait()
+	// Flush any remaining batch symbols
+	if err := i.flushBatch(); err != nil {
+		log.Printf("Failed to flush final batch: %v", err)
+	}
+	// Release batch buffer memory
+	i.batchMu.Lock()
+	i.batchFiles = nil
+	i.batchMu.Unlock()
+	// Recreate indexes after bulk insert
+	if err := i.storage.CreateIndexes(); err != nil {
+		log.Printf("Warning: failed to recreate indexes: %v", err)
+	}
+	// Force final WAL checkpoint to prevent WAL growth
+	if _, err := i.storage.DB().Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		log.Printf("Warning: failed to checkpoint WAL in Stop(): %v", err)
+	}
 	i.storage.Close()
 }
 
@@ -299,8 +377,8 @@ func (i *Indexer) indexFile(filePath string) error {
 
 	maxSize := parseMaxFileSizeBytes()
 	if (maxSize > 0 && size > maxSize) || shouldIgnoreFilePath(filePath) {
-		if err := i.storage.ReindexFileSymbols(filePath, mtimeNs, size, nil); err != nil {
-			return fmt.Errorf("failed to clear ignored file symbols: %w", err)
+		if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: nil}); err != nil {
+			return fmt.Errorf("failed to batch clear ignored file symbols: %w", err)
 		}
 		i.mu.Lock()
 		i.indexedFiles[filePath] = true
@@ -362,8 +440,8 @@ func (i *Indexer) indexFile(filePath string) error {
 	}
 
 	dbStart := time.Now()
-	if err := i.storage.ReindexFileSymbols(filePath, mtimeNs, size, symbols); err != nil {
-		return fmt.Errorf("failed to index symbols: %w", err)
+	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: symbols}); err != nil {
+		return fmt.Errorf("failed to add symbols to batch: %w", err)
 	}
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
@@ -378,6 +456,10 @@ func (i *Indexer) indexFile(filePath string) error {
 		log.Printf("Indexed file: %s (%d symbols)", filePath, len(symbols))
 	}
 	return nil
+}
+
+func (i *Indexer) Flush() error {
+	return i.flushBatch()
 }
 
 func (i *Indexer) ReindexFile(filePath string) error {
@@ -462,6 +544,9 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 	if err := i.storage.ClearAll(); err != nil {
 		return fmt.Errorf("failed to clear storage: %w", err)
 	}
+	if err := i.storage.DropIndexes(); err != nil {
+		log.Printf("Warning: failed to drop indexes: %v", err)
+	}
 
 	i.mu.Lock()
 	i.indexedFiles = make(map[string]bool)
@@ -533,6 +618,23 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 	}()
 
 	processed := 0
+	batch := make([]store.FileSymbols, 0, i.batchSize)
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		dbStart := time.Now()
+		if err := i.storage.ReindexFiles(batch); err != nil {
+			log.Printf("Failed to batch index %d files: %v", len(batch), err)
+		} else if i.profile {
+			atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
+		}
+		for j := range batch {
+			batch[j].Symbols = nil
+		}
+		batch = batch[:0]
+	}
+	defer flushBatch()
 	for res := range results {
 		processed++
 
@@ -544,21 +646,12 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 			continue
 		}
 
-		dbStart := time.Now()
-		if err := i.storage.ReindexFileSymbols(res.filePath, res.mtimeNs, res.size, res.symbols); err != nil {
-			log.Printf("Failed to index file %s: %v", res.filePath, err)
-			if progressCallback != nil {
-				progressCallback(processed, total, filepath.Base(res.filePath))
-			}
-			continue
+		batch = append(batch, store.FileSymbols{FilePath: res.filePath, MtimeNs: res.mtimeNs, Size: res.size, Symbols: res.symbols})
+		if len(batch) >= i.batchSize {
+			flushBatch()
 		}
 		if i.profile {
-			atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
-			if res.ignored {
-				atomic.AddInt64(&i.profileStats.filesIgnored, 1)
-			} else {
-				atomic.AddInt64(&i.profileStats.filesIndexed, 1)
-			}
+			atomic.AddInt64(&i.profileStats.filesIndexed, 1)
 		}
 
 		i.mu.Lock()
@@ -568,6 +661,11 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 		if progressCallback != nil {
 			progressCallback(processed, total, filepath.Base(res.filePath))
 		}
+	}
+
+	flushBatch()
+	if err := i.storage.CreateIndexes(); err != nil {
+		log.Printf("Warning: failed to recreate indexes: %v", err)
 	}
 
 	select {

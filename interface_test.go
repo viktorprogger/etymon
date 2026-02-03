@@ -97,6 +97,11 @@ class UserService {
 		t.Fatalf("failed to index UserService.php: %v", err)
 	}
 
+	// Flush batch writes to ensure data is in DB
+	if err := idx.Flush(); err != nil {
+		t.Fatalf("failed to flush indexer: %v", err)
+	}
+
 	// Проверяем ссылки на класс User
 	refs, err := idx.FindReferences("App\\Models\\User")
 	if err != nil {

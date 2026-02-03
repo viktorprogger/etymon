@@ -4,8 +4,8 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
+	"log"
 	"strings"
-	"sync"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
@@ -16,7 +16,13 @@ var schemaSQL string
 
 type Storage struct {
 	db *sql.DB
-	mu sync.Mutex // serialize writes to avoid "database is locked"
+}
+
+type FileSymbols struct {
+	FilePath string
+	MtimeNs  int64
+	Size     int64
+	Symbols  []analysis.Symbol
 }
 
 // DB returns the underlying database connection
@@ -60,6 +66,10 @@ func NewStorage(dbPath string) (*Storage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
+	// Ensure PRAGMA settings apply consistently: mattn/go-sqlite3 uses per-connection PRAGMA,
+	// so multiple pooled connections can lead to missing busy_timeout / journal settings.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 
 	if err := db.Ping(); err != nil {
 		return nil, fmt.Errorf("failed to ping database: %w", err)
@@ -73,7 +83,124 @@ func NewStorage(dbPath string) (*Storage, error) {
 	return storage, nil
 }
 
+func (s *Storage) DropIndexes() error {
+	indexes := []string{
+		"idx_symbols_name", "idx_symbols_kind", "idx_symbols_file",
+		"idx_parent", "idx_child", "idx_implementations_interface", "idx_implementations_class",
+		"idx_usages_symbol", "idx_usages_file", "idx_file_state_path",
+	}
+	for _, idx := range indexes {
+		if _, err := s.db.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
+			return fmt.Errorf("failed to drop index %s: %w", idx, err)
+		}
+	}
+	// Force WAL checkpoint after dropping indexes to prevent WAL growth
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		log.Printf("Warning: failed to checkpoint WAL after dropping indexes: %v", err)
+	}
+	return nil
+}
+
+func (s *Storage) ReindexFiles(files []FileSymbols) error {
+	if len(files) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	allSymbols := make([]analysis.Symbol, 0, 1024)
+	if len(files) > 0 {
+		filePaths := make([]string, len(files))
+		for i, f := range files {
+			filePaths[i] = f.FilePath
+			allSymbols = append(allSymbols, f.Symbols...)
+		}
+
+		args := make([]any, len(filePaths))
+		for i, path := range filePaths {
+			args[i] = path
+		}
+
+		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil {
+			return err
+		}
+	}
+
+	if err := indexSymbolsTx(tx, allSymbols); err != nil {
+		return err
+	}
+
+	if len(files) > 0 {
+		valueArgs := make([]any, 0, len(files)*3)
+		for _, f := range files {
+			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size)
+		}
+
+		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size) VALUES `, 3, valueArgs); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Storage) CreateIndexes() error {
+	indexes := []string{
+		"CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind)",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path)",
+		"CREATE INDEX IF NOT EXISTS idx_parent ON inheritance(parent_name)",
+		"CREATE INDEX IF NOT EXISTS idx_child ON inheritance(child_name)",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_interface ON implementations(interface_name)",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_class ON implementations(class_name)",
+		"CREATE INDEX IF NOT EXISTS idx_usages_symbol ON usages(symbol_name)",
+		"CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)",
+		"CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path)",
+	}
+	for _, stmt := range indexes {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("failed to create index: %w", err)
+		}
+	}
+	// Force WAL checkpoint after creating indexes to prevent WAL growth
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		log.Printf("Warning: failed to checkpoint WAL after creating indexes: %v", err)
+	}
+	return nil
+}
+
 func (s *Storage) initSchema() error {
+	// Configure SQLite for better concurrency and performance
+	pragmas := []string{
+		"PRAGMA busy_timeout = 300000", // 5 minutes
+		"PRAGMA synchronous = NORMAL",
+	}
+	for _, pragma := range pragmas {
+		if _, err := s.db.Exec(pragma); err != nil {
+			return fmt.Errorf("failed to execute pragma %q: %w", pragma, err)
+		}
+	}
+
+	// Try to set WAL mode, with fallback if database is locked
+	if _, err := s.db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		log.Printf("Warning: failed to set WAL mode, trying checkpoint: %v", err)
+		// Try to checkpoint and reset WAL
+		if _, err2 := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err2 != nil {
+			log.Printf("Warning: failed to checkpoint WAL: %v", err2)
+		}
+		// Try WAL mode again
+		if _, err3 := s.db.Exec("PRAGMA journal_mode = WAL"); err3 != nil {
+			log.Printf("Warning: failed to set WAL mode after checkpoint, continuing without WAL: %v", err3)
+		}
+	}
+
 	statements := strings.Split(schemaSQL, ";")
 	for _, stmt := range statements {
 		stmt = strings.TrimSpace(stmt)
@@ -232,9 +359,6 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 }
 
 func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -453,9 +577,6 @@ func (s *Storage) IsFileUpToDate(filePath string, mtimeNs int64, size int64) (bo
 }
 
 func (s *Storage) ReindexFileSymbols(filePath string, mtimeNs int64, size int64, symbols []analysis.Symbol) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
