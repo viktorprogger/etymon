@@ -267,7 +267,7 @@ func (i *Indexer) scanProject() {
 func (i *Indexer) shouldSkipDirectory(path string) bool {
 	dirName := filepath.Base(path)
 	skipDirs := []string{
-		"vendor", "node_modules", ".git", ".idea", ".vscode",
+		"node_modules", ".git", ".idea", ".vscode",
 		"storage", "bootstrap/cache", "var/cache", "tmp/cache",
 	}
 
