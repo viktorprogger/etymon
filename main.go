@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -21,10 +24,14 @@ import (
 
 const serverName = "php-lsp-go"
 const reindexCommand = "php-lsp.internal.reindexProject"
+const getMoveClassInfoCommand = "php-lsp.internal.getMoveClassInfo"
+const moveClassCommand = "php-lsp.internal.moveClass"
+const renameNamespaceCommand = "php-lsp.internal.renameNamespace"
 
 var (
 	indexerInstance *indexer.Indexer
 	lspContext      *glsp.Context
+	workspaceRoot   string
 )
 
 func boolPtr(b bool) *bool {
@@ -89,6 +96,7 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get root path: %w", err)
 	}
+	workspaceRoot = rootPath
 
 	dbPath := ""
 	if params.InitializationOptions != nil {
@@ -146,7 +154,7 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 		RenameProvider:         true,
 		CodeLensProvider:       &protocol.CodeLensOptions{},
 		ExecuteCommandProvider: &protocol.ExecuteCommandOptions{
-			Commands: []string{reindexCommand},
+			Commands: []string{reindexCommand, getMoveClassInfoCommand, moveClassCommand},
 		},
 	}
 
@@ -294,6 +302,65 @@ func rename(context *glsp.Context, params *protocol.RenameParams) (*protocol.Wor
 	filePath, err := uriToPath(params.TextDocument.URI)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	// Namespace rename (Shift+F6 on namespace declaration)
+	content, err := os.ReadFile(filePath)
+	if err == nil {
+		nsDeclRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
+		loc := nsDeclRe.FindSubmatchIndex(content)
+		if len(loc) >= 6 {
+			nsStart := loc[2]
+			nsEnd := loc[3]
+			offsetToPoint := func(b []byte, off int) (int, int) {
+				if off < 0 {
+					off = 0
+				}
+				if off > len(b) {
+					off = len(b)
+				}
+				before := b[:off]
+				line := bytes.Count(before, []byte("\n"))
+				col := off
+				if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+					col = off - lastNL - 1
+				}
+				return line, col
+			}
+			sl, sc := offsetToPoint(content, nsStart)
+			el, ec := offsetToPoint(content, nsEnd)
+			posLine := int(params.Position.Line)
+			posCol := int(params.Position.Character)
+			inRange := false
+			if posLine > sl && posLine < el {
+				inRange = true
+			} else if posLine == sl && posLine == el {
+				inRange = posCol >= sc && posCol <= ec
+			} else if posLine == sl {
+				inRange = posCol >= sc
+			} else if posLine == el {
+				inRange = posCol <= ec
+			}
+			if inRange {
+				cmdParams := &protocol.ExecuteCommandParams{
+					Command:   renameNamespaceCommand,
+					Arguments: []any{string(params.TextDocument.URI), float64(params.Position.Line), float64(params.Position.Character), params.NewName},
+				}
+				resAny, err := executeRenameNamespaceCommand(cmdParams)
+				if err != nil {
+					return nil, err
+				}
+				if resAny == nil {
+					return nil, nil
+				}
+				res, _ := resAny.(map[string]any)
+				if res == nil {
+					return nil, nil
+				}
+				wsEdit, _ := res["workspaceEdit"].(*protocol.WorkspaceEdit)
+				return wsEdit, nil
+			}
+		}
 	}
 	if indexerInstance == nil {
 		return nil, fmt.Errorf("indexer not initialized")
@@ -491,7 +558,6 @@ func buildRenameWorkspaceEdit(
 	if len(documentChanges) == 0 {
 		return &protocol.WorkspaceEdit{}, nil
 	}
-
 	return &protocol.WorkspaceEdit{DocumentChanges: documentChanges}, nil
 }
 
@@ -616,6 +682,12 @@ func executeCommand(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (a
 	switch params.Command {
 	case reindexCommand:
 		return executeReindexCommand(ctx)
+	case getMoveClassInfoCommand:
+		return executeGetMoveClassInfoCommand(params)
+	case moveClassCommand:
+		return executeMoveClassCommand(params)
+	case renameNamespaceCommand:
+		return executeRenameNamespaceCommand(params)
 	default:
 		return nil, fmt.Errorf("unknown command: %s", params.Command)
 	}
@@ -682,4 +754,993 @@ func executeReindexCommand(ctx *glsp.Context) (any, error) {
 
 func uintPtr(v uint32) *uint32 {
 	return &v
+}
+
+type composerJSON struct {
+	Autoload struct {
+		PSR4 map[string]any `json:"psr-4"`
+	} `json:"autoload"`
+	AutoloadDev struct {
+		PSR4 map[string]any `json:"psr-4"`
+	} `json:"autoload-dev"`
+}
+
+type psr4Mapping struct {
+	Prefix string
+	Dirs   []string
+}
+
+func parsePSR4Mappings(root string) ([]psr4Mapping, error) {
+	path := filepath.Join(root, "composer.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	var c composerJSON
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, err
+	}
+
+	psr4 := map[string]any{}
+	for k, v := range c.Autoload.PSR4 {
+		psr4[k] = v
+	}
+	for k, v := range c.AutoloadDev.PSR4 {
+		if _, exists := psr4[k]; !exists {
+			psr4[k] = v
+		}
+	}
+
+	out := make([]psr4Mapping, 0, len(psr4))
+	for prefix, raw := range psr4 {
+		p := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(prefix), "\\"), "\\")
+		if p != "" {
+			p += "\\"
+		}
+
+		var dirs []string
+		switch v := raw.(type) {
+		case string:
+			dirs = []string{v}
+		case []any:
+			for _, it := range v {
+				s, ok := it.(string)
+				if !ok {
+					continue
+				}
+				dirs = append(dirs, s)
+			}
+		}
+
+		clean := make([]string, 0, len(dirs))
+		for _, d := range dirs {
+			d = filepath.Clean(strings.TrimSpace(d))
+			if d == "." || d == "" {
+				clean = append(clean, "")
+				continue
+			}
+			clean = append(clean, d)
+		}
+		if len(clean) == 0 {
+			continue
+		}
+		out = append(out, psr4Mapping{Prefix: p, Dirs: clean})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i].Prefix) != len(out[j].Prefix) {
+			return len(out[i].Prefix) > len(out[j].Prefix)
+		}
+		return out[i].Prefix < out[j].Prefix
+	})
+
+	return out, nil
+}
+
+func namespaceOf(fullName string) string {
+	if i := strings.LastIndex(fullName, "\\"); i >= 0 {
+		return fullName[:i]
+	}
+	return ""
+}
+
+func psr4ExpectedPath(root string, mappings []psr4Mapping, fullName string) (string, bool) {
+	for _, m := range mappings {
+		if !strings.HasPrefix(fullName, m.Prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(fullName, m.Prefix)
+		rel := strings.ReplaceAll(rest, "\\", string(filepath.Separator)) + ".php"
+		dir := ""
+		if len(m.Dirs) > 0 {
+			dir = m.Dirs[0]
+		}
+		expected := filepath.Join(root, dir, rel)
+		return filepath.Clean(expected), true
+	}
+	return "", false
+}
+
+func executeGetMoveClassInfoCommand(params *protocol.ExecuteCommandParams) (any, error) {
+	if indexerInstance == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+	if len(params.Arguments) < 3 {
+		return nil, fmt.Errorf("not enough arguments")
+	}
+
+	uri, _ := params.Arguments[0].(string)
+	lineAny := params.Arguments[1]
+	charAny := params.Arguments[2]
+	line, lok := lineAny.(float64)
+	ch, cok := charAny.(float64)
+	if !lok || !cok {
+		return nil, fmt.Errorf("invalid position")
+	}
+
+	filePath, err := uriToPath(uri)
+	if err != nil {
+		return nil, err
+	}
+
+	symbol, err := indexerInstance.GetSymbolAtPosition(filePath, int(line), int(ch))
+	if err != nil || symbol == nil {
+		return nil, nil
+	}
+
+	if symbol.Kind != string(analysis.SymbolKindClass) &&
+		symbol.Kind != string(analysis.SymbolKindInterface) &&
+		symbol.Kind != string(analysis.SymbolKindTrait) &&
+		symbol.Kind != string(analysis.SymbolKindEnum) {
+		return nil, nil
+	}
+
+	mappings, err := parsePSR4Mappings(workspaceRoot)
+	if err != nil {
+		return nil, nil
+	}
+	expected, ok := psr4ExpectedPath(workspaceRoot, mappings, symbol.Name)
+	if !ok {
+		return nil, nil
+	}
+	if filepath.Clean(symbol.FilePath) != expected {
+		return nil, nil
+	}
+
+	return map[string]any{
+		"fullName":         symbol.Name,
+		"currentNamespace": namespaceOf(symbol.Name),
+		"filePath":         symbol.FilePath,
+	}, nil
+}
+
+func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error) {
+	if indexerInstance == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+	if len(params.Arguments) < 4 {
+		return nil, fmt.Errorf("not enough arguments")
+	}
+
+	uri, _ := params.Arguments[0].(string)
+	lineAny := params.Arguments[1]
+	charAny := params.Arguments[2]
+	newNS, _ := params.Arguments[3].(string)
+	line, lok := lineAny.(float64)
+	ch, cok := charAny.(float64)
+	if !lok || !cok {
+		return nil, fmt.Errorf("invalid position")
+	}
+
+	filePath, err := uriToPath(uri)
+	if err != nil {
+		return nil, err
+	}
+
+	symbol, err := indexerInstance.GetSymbolAtPosition(filePath, int(line), int(ch))
+	if err != nil || symbol == nil {
+		return nil, nil
+	}
+
+	if symbol.Kind != string(analysis.SymbolKindClass) &&
+		symbol.Kind != string(analysis.SymbolKindInterface) &&
+		symbol.Kind != string(analysis.SymbolKindTrait) &&
+		symbol.Kind != string(analysis.SymbolKindEnum) {
+		return nil, nil
+	}
+
+	mappings, err := parsePSR4Mappings(workspaceRoot)
+	if err != nil {
+		return nil, nil
+	}
+	expected, ok := psr4ExpectedPath(workspaceRoot, mappings, symbol.Name)
+	if !ok {
+		return nil, nil
+	}
+	if filepath.Clean(symbol.FilePath) != expected {
+		return nil, nil
+	}
+
+	short := shortSymbolName(symbol.Name)
+	cleanNS := strings.Trim(strings.TrimSpace(newNS), "\\")
+	newFullName := short
+	if cleanNS != "" {
+		newFullName = cleanNS + "\\" + short
+	}
+
+	newPath, ok := psr4ExpectedPath(workspaceRoot, mappings, newFullName)
+	if !ok {
+		return nil, nil
+	}
+
+	refs, err := indexerInstance.FindReferences(symbol.Name)
+	if err != nil {
+		return nil, nil
+	}
+
+	edit, err := buildMoveClassWorkspaceEdit(symbol.FilePath, newPath, symbol, refs, newFullName, cleanNS)
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]any{
+		"newPath":       newPath,
+		"workspaceEdit": edit,
+	}, nil
+}
+
+func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, error) {
+	if indexerInstance == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+	if len(params.Arguments) < 4 {
+		return nil, fmt.Errorf("not enough arguments")
+	}
+
+	uri, _ := params.Arguments[0].(string)
+	lineAny := params.Arguments[1]
+	charAny := params.Arguments[2]
+	newNSRaw, _ := params.Arguments[3].(string)
+	line, lok := lineAny.(float64)
+	ch, cok := charAny.(float64)
+	if !lok || !cok {
+		return nil, fmt.Errorf("invalid position")
+	}
+
+	filePath, err := uriToPath(uri)
+	if err != nil {
+		return nil, err
+	}
+
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, nil
+	}
+	info := analysis.ExtractNamespaceAndAliases(content)
+	if info == nil {
+		return nil, nil
+	}
+	oldNS := strings.Trim(strings.TrimSpace(info.Namespace), "\\")
+	newNS := strings.Trim(strings.TrimSpace(newNSRaw), "\\")
+	if oldNS == "" {
+		return nil, nil
+	}
+	if newNS == "" {
+		return nil, nil
+	}
+	if oldNS == newNS {
+		return nil, nil
+	}
+
+	oldParts := strings.Split(oldNS, "\\")
+	newParts := strings.Split(newNS, "\\")
+	minLen := len(oldParts)
+	if len(newParts) < minLen {
+		minLen = len(newParts)
+	}
+	diffIdx := -1
+	for i := 0; i < minLen; i++ {
+		if oldParts[i] != newParts[i] {
+			diffIdx = i
+			break
+		}
+	}
+	if diffIdx == -1 {
+		// One is a prefix of the other; treat the first new segment as the change point.
+		diffIdx = minLen
+		if diffIdx >= len(oldParts) {
+			diffIdx = len(oldParts) - 1
+		}
+	}
+	oldBaseLen := diffIdx + 1
+	if oldBaseLen > len(oldParts) {
+		oldBaseLen = len(oldParts)
+	}
+	tailParts := oldParts[oldBaseLen:]
+	newBaseLen := len(newParts) - len(tailParts)
+	if newBaseLen < 1 {
+		return nil, nil
+	}
+	if newBaseLen > len(newParts) {
+		newBaseLen = len(newParts)
+	}
+	oldBase := strings.Join(oldParts[:oldBaseLen], "\\")
+	newBase := strings.Join(newParts[:newBaseLen], "\\")
+	if oldBase == "" || newBase == "" {
+		return nil, nil
+	}
+
+	mappings, err := parsePSR4Mappings(workspaceRoot)
+	if err != nil {
+		return nil, nil
+	}
+
+	type filePlan struct {
+		Path      string
+		OldNS     string
+		NewNS     string
+		ClassName string
+		OldFull   string
+		NewFull   string
+		OldExp    string
+		NewExp    string
+		MoveFile  bool
+	}
+
+	plans := map[string]*filePlan{}
+	allPHP := []string{}
+
+	shouldSkipDir := func(name string) bool {
+		return name == "vendor" || name == ".git" || name == ".idea" || name == ".vscode" || name == "node_modules"
+	}
+
+	var walkErr error
+	filepath.WalkDir(workspaceRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			walkErr = err
+			return err
+		}
+		if d.IsDir() {
+			if shouldSkipDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".php") {
+			return nil
+		}
+		allPHP = append(allPHP, path)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		nsInfo := analysis.ExtractNamespaceAndAliases(b)
+		if nsInfo == nil {
+			return nil
+		}
+		ns := strings.Trim(strings.TrimSpace(nsInfo.Namespace), "\\")
+		if ns == "" {
+			return nil
+		}
+		if ns != oldBase && !strings.HasPrefix(ns, oldBase+"\\") {
+			return nil
+		}
+		relTail := strings.TrimPrefix(ns, oldBase)
+		relTail = strings.TrimPrefix(relTail, "\\")
+		newNsForFile := newBase
+		if relTail != "" {
+			newNsForFile = newNsForFile + "\\" + relTail
+		}
+
+		base := strings.TrimSuffix(filepath.Base(path), ".php")
+		classRe := regexp.MustCompile(`(?m)^\s*(?:final\s+|abstract\s+)?(?:class|interface|trait|enum)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+		m := classRe.FindSubmatch(b)
+		className := ""
+		if len(m) >= 2 {
+			className = string(m[1])
+		}
+		if className == "" {
+			className = base
+		}
+		oldFull := ns + "\\" + className
+		newFull := newNsForFile + "\\" + className
+		oldExpected, okOld := psr4ExpectedPath(workspaceRoot, mappings, oldFull)
+		newExpected, okNew := psr4ExpectedPath(workspaceRoot, mappings, newFull)
+		move := okOld && okNew && filepath.Clean(oldExpected) == filepath.Clean(path)
+
+		plans[path] = &filePlan{
+			Path:      path,
+			OldNS:     ns,
+			NewNS:     newNsForFile,
+			ClassName: className,
+			OldFull:   oldFull,
+			NewFull:   newFull,
+			OldExp:    oldExpected,
+			NewExp:    newExpected,
+			MoveFile:  move,
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+
+	byFile := map[string][]protocol.TextEdit{}
+	addEdit := func(path string, r protocol.Range, newText string) {
+		uri := protocol.DocumentUri(pathToURI(path))
+		byFile[string(uri)] = append(byFile[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+	}
+
+	offsetToPoint := func(b []byte, off int) (int, int) {
+		if off < 0 {
+			off = 0
+		}
+		if off > len(b) {
+			off = len(b)
+		}
+		before := b[:off]
+		line := bytes.Count(before, []byte("\n"))
+		col := off
+		if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+			col = off - lastNL - 1
+		}
+		return line, col
+	}
+
+	// Update declarations and usages in all PHP files
+	for _, p := range allPHP {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+
+		// namespace declaration
+		nsDeclRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
+		loc := nsDeclRe.FindSubmatchIndex(b)
+		if len(loc) >= 6 {
+			nsStart := loc[2]
+			nsEnd := loc[3]
+			nsVal := strings.Trim(strings.TrimSpace(string(b[nsStart:nsEnd])), "\\")
+			if nsVal == oldBase || strings.HasPrefix(nsVal, oldBase+"\\") {
+				relTail := strings.TrimPrefix(nsVal, oldBase)
+				relTail = strings.TrimPrefix(relTail, "\\")
+				newNsVal := newBase
+				if relTail != "" {
+					newNsVal = newNsVal + "\\" + relTail
+				}
+				sl, sc := offsetToPoint(b, nsStart)
+				el, ec := offsetToPoint(b, nsEnd)
+				r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+				addEdit(p, r, newNsVal)
+			}
+		}
+
+		// use statements (simple and aliased)
+		useRe := regexp.MustCompile(`(?m)^(\s*use\s+\\?)` + regexp.QuoteMeta(oldBase) + `(\\[^;{\s]+(?:\\[^;{\s]+)*)`)
+		useLocs := useRe.FindAllSubmatchIndex(b, -1)
+		for _, ul := range useLocs {
+			if len(ul) < 6 {
+				continue
+			}
+			// Replace only the oldBase portion after the optional leading backslash.
+			// ul[2]: start of group1, ul[3]: end of group1
+			start := ul[3]
+			end := start + len(oldBase)
+			if start < 0 || end < start || end > len(b) {
+				continue
+			}
+			sl, sc := offsetToPoint(b, start)
+			el, ec := offsetToPoint(b, end)
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			addEdit(p, r, newBase)
+		}
+
+		// group use base: use OldBase\Something\{A,B};
+		groupRe := regexp.MustCompile(`(?m)^(\s*use\s+)(\\?)` + regexp.QuoteMeta(oldBase) + `(\\[^;{]+\\)\{`)
+		groupLocs := groupRe.FindAllSubmatchIndex(b, -1)
+		for _, gl := range groupLocs {
+			if len(gl) < 8 {
+				continue
+			}
+			// Replace only the oldBase portion; it's located after group1+group2.
+			start := gl[5]
+			end := start + len(oldBase)
+			if start < 0 || end < start || end > len(b) {
+				continue
+			}
+			sl, sc := offsetToPoint(b, start)
+			el, ec := offsetToPoint(b, end)
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			addEdit(p, r, newBase)
+		}
+
+		// fully-qualified occurrences
+		fqRe := regexp.MustCompile(`\\` + regexp.QuoteMeta(oldBase) + `\\`)
+		fqLocs := fqRe.FindAllIndex(b, -1)
+		for _, fl := range fqLocs {
+			// skip leading backslash itself
+			start := fl[0] + 1
+			end := fl[1] - 1
+			sl, sc := offsetToPoint(b, start)
+			el, ec := offsetToPoint(b, end)
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			addEdit(p, r, newBase)
+		}
+	}
+
+	var documentChanges []any
+	for uriStr, edits := range byFile {
+		sort.Slice(edits, func(i, j int) bool {
+			ai := edits[i].Range.Start
+			aj := edits[j].Range.Start
+			if ai.Line != aj.Line {
+				return ai.Line < aj.Line
+			}
+			return ai.Character < aj.Character
+		})
+		editsAny := make([]any, 0, len(edits))
+		for _, e := range edits {
+			editsAny = append(editsAny, e)
+		}
+		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
+			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)},
+				Version:                nil,
+			},
+			Edits: editsAny,
+		})
+	}
+
+	for _, pl := range plans {
+		if !pl.MoveFile {
+			continue
+		}
+		if filepath.Clean(pl.OldExp) == filepath.Clean(pl.NewExp) {
+			continue
+		}
+		documentChanges = append(documentChanges, protocol.RenameFile{
+			Kind:   "rename",
+			OldURI: protocol.DocumentUri(pathToURI(pl.OldExp)),
+			NewURI: protocol.DocumentUri(pathToURI(pl.NewExp)),
+		})
+	}
+
+	if len(documentChanges) == 0 {
+		return nil, nil
+	}
+
+	_ = line
+	_ = ch
+
+	return map[string]any{
+		"oldBase":       oldBase,
+		"newBase":       newBase,
+		"workspaceEdit": &protocol.WorkspaceEdit{DocumentChanges: documentChanges},
+	}, nil
+}
+
+func buildMoveClassWorkspaceEdit(
+	oldDefinitionFile string,
+	newDefinitionFile string,
+	definitionSymbol *store.SymbolInfo,
+	references []store.UsageInfo,
+	newFullName string,
+	newNamespace string,
+) (*protocol.WorkspaceEdit, error) {
+	fileContents := map[string][]byte{}
+	readContent := func(path string) ([]byte, error) {
+		if b, ok := fileContents[path]; ok {
+			return b, nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		fileContents[path] = b
+		return b, nil
+	}
+
+	byFile := map[string][]protocol.TextEdit{}
+	addEdit := func(path string, r protocol.Range, newText string) {
+		uri := protocol.DocumentUri(pathToURI(path))
+		byFile[string(uri)] = append(byFile[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+	}
+
+	defContent, err := readContent(oldDefinitionFile)
+	if err == nil {
+		nsRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
+		loc := nsRe.FindSubmatchIndex(defContent)
+		if len(loc) >= 6 {
+			start := loc[2]
+			end := loc[3]
+			before := defContent[:start]
+			line := bytes.Count(before, []byte("\n"))
+			col := start
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = start - lastNL - 1
+			}
+			r := protocol.Range{
+				Start: protocol.Position{Line: uint32(line), Character: uint32(col)},
+				End:   protocol.Position{Line: uint32(line), Character: uint32(col + (end - start))},
+			}
+			addEdit(oldDefinitionFile, r, newNamespace)
+		}
+	}
+
+	aliasByFile := map[string]map[string]string{}
+	namespaceByFile := map[string]string{}
+	getAliasMap := func(path string) map[string]string {
+		if m, ok := aliasByFile[path]; ok {
+			return m
+		}
+		m := map[string]string{}
+		content, err := readContent(path)
+		if err == nil {
+			ns := analysis.ExtractNamespaceAndAliases(content)
+			if ns != nil {
+				for alias, full := range ns.Aliases {
+					m[alias] = full
+				}
+			}
+		}
+		aliasByFile[path] = m
+		return m
+	}
+	getNamespace := func(path string) string {
+		if ns, ok := namespaceByFile[path]; ok {
+			return ns
+		}
+		ns := ""
+		content, err := readContent(path)
+		if err == nil {
+			info := analysis.ExtractNamespaceAndAliases(content)
+			if info != nil {
+				ns = strings.TrimSpace(info.Namespace)
+			}
+		}
+		namespaceByFile[path] = ns
+		return ns
+	}
+	addDeleteLineEdit := func(path string, startOffset int, endOffset int) {
+		if startOffset < 0 || endOffset < startOffset {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		offsetToPoint := func(b []byte, off int) (int, int) {
+			if off < 0 {
+				off = 0
+			}
+			if off > len(b) {
+				off = len(b)
+			}
+			before := b[:off]
+			line := bytes.Count(before, []byte("\n"))
+			col := off
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = off - lastNL - 1
+			}
+			return line, col
+		}
+
+		sl, sc := offsetToPoint(content, startOffset)
+		el, ec := offsetToPoint(content, endOffset)
+		r := protocol.Range{
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+		}
+		addEdit(path, r, "")
+	}
+	addReplaceOffsetEdit := func(path string, startOffset int, endOffset int, newText string) {
+		if startOffset < 0 || endOffset < startOffset {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		offsetToPoint := func(b []byte, off int) (int, int) {
+			if off < 0 {
+				off = 0
+			}
+			if off > len(b) {
+				off = len(b)
+			}
+			before := b[:off]
+			line := bytes.Count(before, []byte("\n"))
+			col := off
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = off - lastNL - 1
+			}
+			return line, col
+		}
+		sl, sc := offsetToPoint(content, startOffset)
+		el, ec := offsetToPoint(content, endOffset)
+		r := protocol.Range{
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+		}
+		addEdit(path, r, newText)
+	}
+
+	oldFullName := definitionSymbol.Name
+	newShortName := shortSymbolName(newFullName)
+
+	ensureGroupUseEdits := func(path string) {
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		useLineRe := regexp.MustCompile(`(?m)^\s*use\s+([^;]+);`)
+		matches := useLineRe.FindAllSubmatchIndex(content, -1)
+		if len(matches) == 0 {
+			return
+		}
+		oldNS := namespaceOf(oldFullName)
+		newNS := namespaceOf(newFullName)
+		short := shortSymbolName(oldFullName)
+
+		for _, m := range matches {
+			if len(m) < 4 {
+				continue
+			}
+			bodyStart := m[2]
+			bodyEnd := m[3]
+			body := string(content[bodyStart:bodyEnd])
+			body = strings.TrimPrefix(strings.TrimSpace(body), "\\")
+			i := strings.Index(body, "{")
+			j := strings.LastIndex(body, "}")
+			if i < 0 || j <= i {
+				continue
+			}
+			base := strings.TrimSpace(body[:i])
+			items := strings.TrimSpace(body[i+1 : j])
+			contains := false
+			for _, rawItem := range strings.Split(items, ",") {
+				item := strings.TrimSpace(rawItem)
+				if item == "" {
+					continue
+				}
+				namePart := item
+				if asIdx := strings.LastIndex(strings.ToLower(item), " as "); asIdx >= 0 {
+					namePart = strings.TrimSpace(item[:asIdx])
+				}
+				full := namePart
+				if base != "" {
+					full = strings.TrimSuffix(base, "\\") + "\\" + strings.TrimPrefix(namePart, "\\")
+				}
+				full = strings.TrimPrefix(full, "\\")
+				if full == oldFullName {
+					contains = true
+					break
+				}
+			}
+			if !contains {
+				continue
+			}
+			baseNorm := strings.TrimSuffix(base, "\\")
+			if baseNorm != oldNS {
+				continue
+			}
+			if !strings.Contains(items, short) {
+				continue
+			}
+
+			baseTrimmed := strings.TrimSpace(body[:i])
+			offStart := bodyStart + strings.Index(string(content[bodyStart:bodyEnd]), baseTrimmed)
+			if offStart < bodyStart {
+				continue
+			}
+			offEnd := offStart + len(baseTrimmed)
+
+			before := content[:offStart]
+			line := bytes.Count(before, []byte("\n"))
+			col := offStart
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = offStart - lastNL - 1
+			}
+			repl := newNS
+			if strings.HasSuffix(baseTrimmed, "\\") {
+				repl = repl + "\\"
+			}
+			r := protocol.Range{
+				Start: protocol.Position{Line: uint32(line), Character: uint32(col)},
+				End:   protocol.Position{Line: uint32(line), Character: uint32(col + (offEnd - offStart))},
+			}
+			addEdit(path, r, repl)
+		}
+	}
+
+	ensureGroupUseEdits(oldDefinitionFile)
+
+	deleteRedundantUse := func(path string) {
+		if strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		if strings.TrimSpace(getNamespace(path)) != strings.TrimSpace(newNamespace) {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		pat := `(?m)^\s*use\s+\\?` + regexp.QuoteMeta(definitionSymbol.Name) + `[ \t]*;[ \t]*(?:\r?\n|$)`
+		re := regexp.MustCompile(pat)
+		locs := re.FindAllIndex(content, -1)
+		for _, loc := range locs {
+			line := string(content[loc[0]:loc[1]])
+			if strings.Contains(strings.ToLower(line), " as ") {
+				continue
+			}
+			addDeleteLineEdit(path, loc[0], loc[1])
+		}
+	}
+	updateSimpleUse := func(path string) {
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		pat := `(?m)^([ \t]*use\s+\\?)` + regexp.QuoteMeta(definitionSymbol.Name) + `([ \t]*)(;[ \t]*(?:\r?\n|$))`
+		re := regexp.MustCompile(pat)
+		locs := re.FindAllSubmatchIndex(content, -1)
+		for _, loc := range locs {
+			if len(loc) < 8 {
+				continue
+			}
+			// Replace the matched FQN portion between group1 end and group2 start
+			fqnStart := loc[3]
+			fqnEnd := loc[4]
+			if fqnStart < 0 || fqnEnd < fqnStart {
+				continue
+			}
+			addReplaceOffsetEdit(path, fqnStart, fqnEnd, newFullName)
+		}
+	}
+	updateAliasedUse := func(path string) {
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		pat := `(?m)^([ \t]*use\s+\\?)` + regexp.QuoteMeta(definitionSymbol.Name) + `([ \t]+as[ \t]+[^;]+)([ \t]*)(;[ \t]*(?:\r?\n|$))`
+		re := regexp.MustCompile(pat)
+		locs := re.FindAllSubmatchIndex(content, -1)
+		for _, loc := range locs {
+			if len(loc) < 10 {
+				continue
+			}
+			fqnStart := loc[3]
+			fqnEnd := loc[4]
+			if fqnStart < 0 || fqnEnd < fqnStart {
+				continue
+			}
+			addReplaceOffsetEdit(path, fqnStart, fqnEnd, newFullName)
+		}
+	}
+	updateFullyQualified := func(path string) {
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		pat := `\\` + regexp.QuoteMeta(definitionSymbol.Name)
+		re := regexp.MustCompile(pat)
+		locs := re.FindAllIndex(content, -1)
+		for _, loc := range locs {
+			addReplaceOffsetEdit(path, loc[0]+1, loc[1], newFullName)
+		}
+	}
+
+	affected := map[string]struct{}{}
+	affected[oldDefinitionFile] = struct{}{}
+	for _, ref := range references {
+		affected[ref.FilePath] = struct{}{}
+	}
+	for path := range affected {
+		updateSimpleUse(path)
+		updateAliasedUse(path)
+		updateFullyQualified(path)
+		ensureGroupUseEdits(path)
+		deleteRedundantUse(path)
+	}
+
+	for _, ref := range references {
+		path := ref.FilePath
+		content, err := readContent(path)
+		if err != nil {
+			continue
+		}
+		// If the file is already in the target namespace, keep short usages as-is.
+		inTargetNamespace := strings.TrimSpace(newNamespace) != "" && strings.TrimSpace(getNamespace(path)) == strings.TrimSpace(newNamespace)
+		aliasMap := getAliasMap(path)
+
+		startLine := ref.Line - 1
+		endLine := ref.EndLine - 1
+		if startLine < 0 || endLine < startLine {
+			continue
+		}
+		start := pointToOffset(content, startLine, ref.Col)
+		end := pointToOffset(content, endLine, ref.EndCol)
+		if start < 0 || end < 0 || start > end || end > len(content) {
+			continue
+		}
+
+		oldText := string(content[start:end])
+		// Avoid overlapping edits in import lines; imports are handled by updateSimpleUse / ensureGroupUseEdits.
+		lineStart := bytes.LastIndex(content[:start], []byte("\n")) + 1
+		lineEnd := bytes.Index(content[start:], []byte("\n"))
+		if lineEnd < 0 {
+			lineEnd = len(content)
+		} else {
+			lineEnd = start + lineEnd
+		}
+		lineText := string(content[lineStart:lineEnd])
+		if regexp.MustCompile(`^\s*use\b`).MatchString(lineText) {
+			continue
+		}
+		if inTargetNamespace {
+			// Qualified occurrences were already handled by updateFullyQualified.
+			continue
+		}
+		replacement := newShortName
+		if strings.Contains(oldText, "\\") {
+			replacement = newFullName
+			if strings.HasPrefix(oldText, "\\") {
+				replacement = "\\" + replacement
+			}
+		} else {
+			if resolved, ok := aliasMap[oldText]; ok && resolved != "" {
+				if resolved == oldFullName {
+					// if it was imported via alias, do not rewrite code usages.
+					continue
+				}
+			}
+		}
+
+		r := protocol.Range{
+			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},
+			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
+		}
+		addEdit(path, r, replacement)
+	}
+
+	var documentChanges []any
+	for uriStr, edits := range byFile {
+		sort.Slice(edits, func(i, j int) bool {
+			ai := edits[i].Range.Start
+			aj := edits[j].Range.Start
+			if ai.Line != aj.Line {
+				return ai.Line < aj.Line
+			}
+			return ai.Character < aj.Character
+		})
+
+		editsAny := make([]any, 0, len(edits))
+		for _, e := range edits {
+			editsAny = append(editsAny, e)
+		}
+
+		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
+			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)},
+				Version:                nil,
+			},
+			Edits: editsAny,
+		})
+	}
+
+	if filepath.Clean(oldDefinitionFile) != filepath.Clean(newDefinitionFile) {
+		documentChanges = append(documentChanges, protocol.RenameFile{
+			Kind:   "rename",
+			OldURI: protocol.DocumentUri(pathToURI(oldDefinitionFile)),
+			NewURI: protocol.DocumentUri(pathToURI(newDefinitionFile)),
+		})
+	}
+
+	if len(documentChanges) == 0 {
+		return &protocol.WorkspaceEdit{}, nil
+	}
+
+	return &protocol.WorkspaceEdit{DocumentChanges: documentChanges}, nil
 }
