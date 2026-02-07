@@ -70,7 +70,7 @@ var (
 	kindNamespaceUseClause   uint16
 
 	namespaceRegex = regexp.MustCompile(`namespace\s+([^;{]+)`)
-	useRegex       = regexp.MustCompile(`use\s+([^;]+)(?:\s+as\s+([^;]+))?`)
+	useLineRegex   = regexp.MustCompile(`(?m)^\s*use\s+([^;]+);`)
 )
 
 func initKindIDs() {
@@ -126,21 +126,76 @@ func buildNamespaceInfoFromContent(content []byte) *NamespaceInfo {
 		info.Namespace = strings.TrimSpace(string(matches[1]))
 	}
 
-	for _, match := range useRegex.FindAllSubmatch(content, -1) {
-		if len(match) > 1 {
-			fullName := strings.TrimSpace(string(match[1]))
-			alias := strings.TrimSpace(string(match[1]))
-			if len(match) > 2 && len(match[2]) > 0 {
-				alias = strings.TrimSpace(string(match[2]))
-			} else {
-				parts := strings.Split(fullName, "\\")
-				alias = parts[len(parts)-1]
-			}
-			info.Aliases[alias] = fullName
-		}
+	for alias, fullName := range extractUseAliases(bytesToString(content)) {
+		info.Aliases[alias] = fullName
 	}
 
 	return info
+}
+
+func extractUseAliases(content string) map[string]string {
+	out := map[string]string{}
+
+	matches := useLineRegex.FindAllStringSubmatch(content, -1)
+	for _, match := range matches {
+		if len(match) < 2 {
+			continue
+		}
+		body := strings.TrimSpace(match[1])
+		if body == "" {
+			continue
+		}
+		body = strings.TrimPrefix(body, "\\")
+
+		if i := strings.Index(body, "{"); i >= 0 {
+			j := strings.LastIndex(body, "}")
+			if j > i {
+				base := strings.TrimSpace(body[:i])
+				items := strings.TrimSpace(body[i+1 : j])
+				for _, rawItem := range strings.Split(items, ",") {
+					item := strings.TrimSpace(rawItem)
+					if item == "" {
+						continue
+					}
+					namePart := item
+					aliasPart := ""
+					if asIdx := strings.LastIndex(strings.ToLower(item), " as "); asIdx >= 0 {
+						namePart = strings.TrimSpace(item[:asIdx])
+						aliasPart = strings.TrimSpace(item[asIdx+4:])
+					}
+
+					full := namePart
+					if base != "" {
+						full = strings.TrimSuffix(base, "\\") + "\\" + strings.TrimPrefix(namePart, "\\")
+					}
+					full = strings.TrimPrefix(full, "\\")
+					alias := aliasPart
+					if alias == "" {
+						parts := strings.Split(full, "\\")
+						alias = parts[len(parts)-1]
+					}
+					out[alias] = full
+				}
+				continue
+			}
+		}
+
+		namePart := body
+		aliasPart := ""
+		if asIdx := strings.LastIndex(strings.ToLower(body), " as "); asIdx >= 0 {
+			namePart = strings.TrimSpace(body[:asIdx])
+			aliasPart = strings.TrimSpace(body[asIdx+4:])
+		}
+		namePart = strings.TrimPrefix(namePart, "\\")
+		alias := aliasPart
+		if alias == "" {
+			parts := strings.Split(namePart, "\\")
+			alias = parts[len(parts)-1]
+		}
+		out[alias] = namePart
+	}
+
+	return out
 }
 
 func ExtractNamespaceAndAliases(content []byte) *NamespaceInfo {
