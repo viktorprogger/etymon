@@ -475,6 +475,30 @@ func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 	return &info, nil
 }
 
+func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols 
+		WHERE name = ?
+		LIMIT 1
+	`
+
+	var info SymbolInfo
+	err := s.db.QueryRow(query, symbolName).Scan(
+		&info.ID, &info.Name, &info.Kind, &info.FilePath,
+		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
+	)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("symbol not found: %s", symbolName)
+		}
+		return nil, err
+	}
+
+	return &info, nil
+}
+
 func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
@@ -558,6 +582,93 @@ func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 	}
 
 	return children, nil
+}
+
+func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN inheritance i ON s.name = i.parent_name
+		WHERE i.child_name = ?
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, childName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var parents []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		parents = append(parents, info)
+	}
+
+	return parents, nil
+}
+
+func (s *Storage) FindMethodInterfaceImplementation(methodName string, className string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN implementations i ON s.parent_name = i.interface_name
+		WHERE s.name = ? AND i.class_name = ? AND s.kind IN ('method', 'property')
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, methodName, className)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var implementations []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		implementations = append(implementations, info)
+	}
+
+	return implementations, nil
+}
+
+func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN implementations i ON s.name = i.interface_name
+		WHERE i.class_name = ? AND s.kind = 'interface'
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, className)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var interfaces []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		interfaces = append(interfaces, info)
+	}
+
+	return interfaces, nil
 }
 
 func (s *Storage) IsFileUpToDate(filePath string, mtimeNs int64, size int64) (bool, error) {

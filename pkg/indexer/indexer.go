@@ -697,6 +697,22 @@ func (i *Indexer) FindChildren(parentName string) ([]store.SymbolInfo, error) {
 	return i.storage.FindChildren(parentName)
 }
 
+func (i *Indexer) FindParents(childName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindParents(childName)
+}
+
+func (i *Indexer) FindMethodInterfaceImplementation(methodName string, className string) ([]store.SymbolInfo, error) {
+	return i.storage.FindMethodInterfaceImplementation(methodName, className)
+}
+
+func (i *Indexer) FindInterfacesImplementedByClass(className string) ([]store.SymbolInfo, error) {
+	return i.storage.FindInterfacesImplementedByClass(className)
+}
+
+func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {
+	return i.storage.FindSymbolByName(symbolName)
+}
+
 func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
 	// First check if we're on a usage - if so, find the definition
 	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)
