@@ -23,19 +23,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Zig
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: latest
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: 'stable'
 
-      - name: Go env
-        run: |
-          go env
-
       - name: Run tests
         run: go test ./...
 
-      - name: Build
+      - name: Build with Zig
         id: build
         env:
           GOOS: ${{ matrix.goos }}
@@ -48,31 +49,19 @@ jobs:
           OUT_DIR="dist"
           mkdir -p "$OUT_DIR"
 
-          # Configure GOARM for arm builds
-          if [ "$GOARCH" = "arm" ]; then
-            export GOARM=7
-          fi
-
           # Filename suffix
           SUFFIX="${GOOS}_${GOARCH}"
           OUT_BIN="${OUT_DIR}/${BIN_NAME}_${SUFFIX}"
 
-          echo "Building ${OUT_BIN}"
-          go build -trimpath -ldflags "-s -w -X github.com/gopak/gopak-cli/cmd.version=${VERSION}" -o "$OUT_BIN" ./
+          echo "Building ${OUT_BIN} with Zig"
+          zig build-exe -target darwin-arm64 -O ReleaseFast -fstrip -dynamic -o "$OUT_BIN" ./main.go
 
-          # For Linux, create tar.gz with README and LICENSE
-          # For Windows and macOS, create zip with README and LICENSE
-          if [ "$GOOS" = "linux" ]; then
-            TAR_NAME="${BIN_NAME}_${SUFFIX}.tar.gz"
-            tar -czf "${OUT_DIR}/${TAR_NAME}" -C "$OUT_DIR" "$(basename "$OUT_BIN")" README.md LICENSE || tar -czf "${OUT_DIR}/${TAR_NAME}" -C "$OUT_DIR" "$(basename "$OUT_BIN")" README.md || tar -czf "${OUT_DIR}/${TAR_NAME}" -C "$OUT_DIR" "$(basename "$OUT_BIN")"
-            echo "archive=${OUT_DIR}/${TAR_NAME}" >> $GITHUB_OUTPUT
-          else
-            ZIP_NAME="${BIN_NAME}_${SUFFIX}.zip"
-            cd "$OUT_DIR"
-            zip -q "${ZIP_NAME}" "$(basename "$OUT_BIN")" README.md LICENSE || zip -q "${ZIP_NAME}" "$(basename "$OUT_BIN")" README.md || zip -q "${ZIP_NAME}" "$(basename "$OUT_BIN")"
-            cd - > /dev/null
-            echo "archive=${OUT_DIR}/${ZIP_NAME}" >> $GITHUB_OUTPUT
-          fi
+          # Create zip with README and LICENSE
+          ZIP_NAME="${BIN_NAME}_${SUFFIX}.zip"
+          cd "$OUT_DIR"
+          zip -q "${ZIP_NAME}" "$(basename "$OUT_BIN")" README.md LICENSE || zip -q "${ZIP_NAME}" "$(basename "$OUT_BIN")" README.md || zip -q "${ZIP_NAME}" "$(basename "$OUT_BIN")"
+          cd - > /dev/null
+          echo "archive=${OUT_DIR}/${ZIP_NAME}" >> $GITHUB_OUTPUT
 
           echo "binary=${OUT_BIN}" >> $GITHUB_OUTPUT
 
