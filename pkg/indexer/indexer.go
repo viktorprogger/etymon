@@ -709,6 +709,10 @@ func (i *Indexer) FindInterfacesImplementedByClass(className string) ([]store.Sy
 	return i.storage.FindInterfacesImplementedByClass(className)
 }
 
+func (i *Indexer) FindSymbolsByFile(filePath string) ([]store.SymbolInfo, error) {
+	return i.storage.FindSymbolsByFile(filePath)
+}
+
 func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {
 	return i.storage.FindSymbolByName(symbolName)
 }

@@ -57,6 +57,7 @@ func main() {
 		TextDocumentDidOpen:   didOpen,
 		TextDocumentDidChange: didChange,
 		TextDocumentDidSave:   didSave,
+		TextDocumentDidClose:  didClose,
 
 		TextDocumentDefinition:     definition,
 		TextDocumentReferences:     references,
@@ -190,6 +191,19 @@ func didChange(context *glsp.Context, params *protocol.DidChangeTextDocumentPara
 	return nil
 }
 
+func didClose(context *glsp.Context, params *protocol.DidCloseTextDocumentParams) error {
+	log.Printf("Document closed: %s", params.TextDocument.URI)
+
+	filePath, err := uriToPath(params.TextDocument.URI)
+	if err != nil {
+		log.Printf("Failed to convert URI to path: %v", err)
+		return nil
+	}
+
+	lsp.InvalidateCodeLensCache(filePath)
+	return nil
+}
+
 func didSave(context *glsp.Context, params *protocol.DidSaveTextDocumentParams) error {
 	log.Printf("Document saved: %s", params.TextDocument.URI)
 
@@ -204,10 +218,11 @@ func didSave(context *glsp.Context, params *protocol.DidSaveTextDocumentParams) 
 			if err := indexerInstance.ReindexFile(filePath); err != nil {
 				log.Printf("Failed to reindex file %s: %v", filePath, err)
 			}
-			// Flush batch to ensure symbols are written
 			if err := indexerInstance.Flush(); err != nil {
 				log.Printf("Failed to flush indexer after reindexing %s: %v", filePath, err)
 			}
+
+			lsp.InvalidateDependentCodeLensCache(indexerInstance, filePath)
 		}()
 	}
 

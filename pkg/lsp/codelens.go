@@ -6,6 +6,8 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
@@ -13,7 +15,94 @@ import (
 	"github.com/viktorprogger/php-lsp-go/pkg/store"
 )
 
+const codeLensCacheTTL = 10 * time.Minute
+
+type codeLensCacheEntry struct {
+	lenses []protocol.CodeLens
+	timer  *time.Timer
+}
+
+var (
+	codeLensCacheMu sync.Mutex
+	codeLensCache   = map[string]*codeLensCacheEntry{}
+)
+
+func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
+	InvalidateCodeLensCache(docPath)
+
+	if idx == nil {
+		return
+	}
+
+	symbols, err := idx.FindSymbolsByFile(docPath)
+	if err != nil {
+		log.Printf("Failed to find symbols for cache invalidation in %s: %v", docPath, err)
+		return
+	}
+
+	seen := make(map[string]struct{})
+	for _, sym := range symbols {
+		var dependents []store.SymbolInfo
+
+		if sym.Kind == "interface" {
+			impls, err := idx.FindImplementations(sym.Name)
+			if err == nil {
+				dependents = append(dependents, impls...)
+			}
+		}
+
+		children, err := idx.FindChildren(sym.Name)
+		if err == nil {
+			dependents = append(dependents, children...)
+		}
+
+		for _, dep := range dependents {
+			if dep.FilePath == docPath {
+				continue
+			}
+			if _, ok := seen[dep.FilePath]; ok {
+				continue
+			}
+			seen[dep.FilePath] = struct{}{}
+			InvalidateCodeLensCache(dep.FilePath)
+		}
+	}
+}
+
+func InvalidateCodeLensCache(docPath string) {
+	codeLensCacheMu.Lock()
+	defer codeLensCacheMu.Unlock()
+
+	if entry, ok := codeLensCache[docPath]; ok {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(codeLensCache, docPath)
+	}
+	log.Printf("CodeLens cache invalidated for %s", docPath)
+}
+
 func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]protocol.CodeLens, error) {
+	codeLensCacheMu.Lock()
+	if entry, ok := codeLensCache[docPath]; ok {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		entry.timer = time.AfterFunc(codeLensCacheTTL, func() {
+			codeLensCacheMu.Lock()
+			defer codeLensCacheMu.Unlock()
+			if cur, ok := codeLensCache[docPath]; ok && cur == entry {
+				delete(codeLensCache, docPath)
+				log.Printf("CodeLens cache evicted for %s (no access for %v)", docPath, codeLensCacheTTL)
+			}
+		})
+		lenses := entry.lenses
+		codeLensCacheMu.Unlock()
+		log.Printf("CodeLens cache hit for %s", docPath)
+		return lenses, nil
+	}
+	codeLensCacheMu.Unlock()
+
 	if idx == nil {
 		return nil, fmt.Errorf("indexer is nil")
 	}
@@ -123,6 +212,26 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			Command: &cmd,
 		})
 	}
+
+	codeLensCacheMu.Lock()
+	if old, ok := codeLensCache[docPath]; ok {
+		if old.timer != nil {
+			old.timer.Stop()
+		}
+		delete(codeLensCache, docPath)
+	}
+	entry := &codeLensCacheEntry{lenses: lenses}
+	entry.timer = time.AfterFunc(codeLensCacheTTL, func() {
+		codeLensCacheMu.Lock()
+		defer codeLensCacheMu.Unlock()
+		if cur, ok := codeLensCache[docPath]; ok && cur == entry {
+			delete(codeLensCache, docPath)
+			log.Printf("CodeLens cache evicted for %s (no access for %v)", docPath, codeLensCacheTTL)
+		}
+	})
+	codeLensCache[docPath] = entry
+	codeLensCacheMu.Unlock()
+	log.Printf("CodeLens cached for %s", docPath)
 
 	return lenses, nil
 }

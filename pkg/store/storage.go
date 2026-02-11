@@ -767,6 +767,34 @@ func (s *Storage) Close() error {
 	return s.db.Close()
 }
 
+func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols
+		WHERE file_path = ? AND kind IN ('class', 'interface', 'trait')
+		ORDER BY line
+	`
+
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var symbols []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		symbols = append(symbols, info)
+	}
+
+	return symbols, nil
+}
+
 func (s *Storage) GetAllSymbols() ([]SymbolInfo, error) {
 	query := `
 		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name

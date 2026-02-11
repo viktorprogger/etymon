@@ -116,3 +116,76 @@ func TestClearAll(t *testing.T) {
 		t.Fatalf("Expected 0 symbols after ClearAll, got %d", len(allSymbols))
 	}
 }
+
+func TestFindSymbolsByFile(t *testing.T) {
+	dbPath := "/tmp/test_findsymbols_by_file.db"
+	defer os.Remove(dbPath)
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	fileA := "/test/a.php"
+	fileB := "/test/b.php"
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "MyInterface",
+			Kind:     analysis.SymbolKindInterface,
+			FilePath: fileA,
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+		{
+			Name:       "MyInterface::doSomething",
+			Kind:       analysis.SymbolKindMethod,
+			FilePath:   fileA,
+			ParentName: "MyInterface",
+			Range:      analysis.Range{StartPoint: analysis.Point{Row: 3, Column: 0}, EndPoint: analysis.Point{Row: 3, Column: 30}},
+		},
+		{
+			Name:     "MyClass",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: fileB,
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 20, Column: 0}},
+		},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("Failed to index symbols: %v", err)
+	}
+
+	result, err := storage.FindSymbolsByFile(fileA)
+	if err != nil {
+		t.Fatalf("FindSymbolsByFile returned error: %v", err)
+	}
+	if len(result) != 1 {
+		t.Fatalf("Expected 1 top-level symbol in %s, got %d", fileA, len(result))
+	}
+	if result[0].Name != "MyInterface" {
+		t.Errorf("Expected symbol name 'MyInterface', got '%s'", result[0].Name)
+	}
+	if result[0].Kind != "interface" {
+		t.Errorf("Expected kind 'interface', got '%s'", result[0].Kind)
+	}
+
+	result, err = storage.FindSymbolsByFile(fileB)
+	if err != nil {
+		t.Fatalf("FindSymbolsByFile returned error: %v", err)
+	}
+	if len(result) != 1 {
+		t.Fatalf("Expected 1 top-level symbol in %s, got %d", fileB, len(result))
+	}
+	if result[0].Name != "MyClass" {
+		t.Errorf("Expected symbol name 'MyClass', got '%s'", result[0].Name)
+	}
+
+	result, err = storage.FindSymbolsByFile("/nonexistent.php")
+	if err != nil {
+		t.Fatalf("FindSymbolsByFile returned error for missing file: %v", err)
+	}
+	if len(result) != 0 {
+		t.Errorf("Expected 0 symbols for nonexistent file, got %d", len(result))
+	}
+}
