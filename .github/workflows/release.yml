@@ -23,15 +23,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Zig
-        uses: goto-bus-stop/setup-zig@v2
-
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: 'stable'
 
-      - name: Build binary with Zig CC
+      - name: Build binary
         id: build
         env:
           GOOS: ${{ matrix.goos }}
@@ -39,15 +36,6 @@ jobs:
           CGO_ENABLED: 1
         run: |
           set -euo pipefail
-          
-          # Определяем путь к macOS SDK
-          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-          export SDKROOT
-          
-          # Настраиваем Zig как компилятор с правильными флагами
-          export CC="zig cc -target aarch64-macos -isysroot $SDKROOT"
-          export CXX="zig c++ -target aarch64-macos -isysroot $SDKROOT"
-          
           VERSION="${GITHUB_REF_NAME}"
           BIN_NAME="php-lsp"
           OUT_DIR="dist"
