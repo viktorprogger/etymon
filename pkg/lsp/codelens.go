@@ -44,6 +44,7 @@ func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
 	for _, sym := range symbols {
 		var dependents []store.SymbolInfo
 
+		// For interfaces - find all implementations
 		if sym.Kind == "interface" {
 			impls, err := idx.FindImplementations(sym.Name)
 			if err == nil {
@@ -51,9 +52,37 @@ func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
 			}
 		}
 
+		// For classes/traits/interfaces - find direct children
 		children, err := idx.FindChildren(sym.Name)
 		if err == nil {
 			dependents = append(dependents, children...)
+		}
+
+		// For classes/traits - find all classes that extend this symbol
+		if sym.Kind == "class" || sym.Kind == "trait" || sym.Kind == "interface" {
+			// Find all references to this symbol as a parent
+			refs, err := idx.FindReferences(sym.Name)
+			if err == nil {
+				for _, ref := range refs {
+					// Check if the reference is from a class that extends/implements this symbol
+					refSymbols, err := idx.FindSymbolsByFile(ref.FilePath)
+					if err == nil {
+						for _, refSym := range refSymbols {
+							// If this symbol's parent matches our symbol, invalidate its file
+							if refSym.ParentName == sym.Name {
+								dependents = append(dependents, store.SymbolInfo{
+									Name:     refSym.Name,
+									FilePath: ref.FilePath,
+									Line:     ref.Line,
+									Col:      ref.Col,
+									EndLine:  ref.EndLine,
+									EndCol:   ref.EndCol,
+								})
+							}
+						}
+					}
+				}
+			}
 		}
 
 		for _, dep := range dependents {
