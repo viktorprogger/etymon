@@ -25,8 +25,6 @@ jobs:
 
       - name: Set up Zig
         uses: goto-bus-stop/setup-zig@v2
-        with:
-          version: latest
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -36,16 +34,18 @@ jobs:
       - name: Run tests
         run: go test ./...
 
-      - name: Build with Zig
+      - name: Build binary with Zig CC
         id: build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: 0
+          CGO_ENABLED: 1
+          CC: zig cc -target aarch64-macos
+          CXX: zig c++ -target aarch64-macos
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
-          BIN_NAME="gopak"
+          BIN_NAME="php-lsp"
           OUT_DIR="dist"
           mkdir -p "$OUT_DIR"
 
@@ -53,8 +53,8 @@ jobs:
           SUFFIX="${GOOS}_${GOARCH}"
           OUT_BIN="${OUT_DIR}/${BIN_NAME}_${SUFFIX}"
 
-          echo "Building ${OUT_BIN} with Zig"
-          zig build-exe -target darwin-arm64 -O ReleaseFast -fstrip -dynamic -o "$OUT_BIN" ./main.go
+          echo "Building ${OUT_BIN} with Go"
+          go build -o "$OUT_BIN" -ldflags="-s -w" .
 
           # Create zip with README and LICENSE
           ZIP_NAME="${BIN_NAME}_${SUFFIX}.zip"
@@ -68,14 +68,14 @@ jobs:
       - name: Upload artifact (CI visibility)
         uses: actions/upload-artifact@v4
         with:
-          name: gopak-${{ matrix.goos }}-${{ matrix.goarch }}-archive
+          name: php-lsp-${{ matrix.goos }}-${{ matrix.goarch }}-archive
           path: ${{ steps.build.outputs.archive }}
           if-no-files-found: error
 
       - name: Upload binary artifact (CI visibility)
         uses: actions/upload-artifact@v4
         with:
-          name: gopak-${{ matrix.goos }}-${{ matrix.goarch }}-binary
+          name: php-lsp-${{ matrix.goos }}-${{ matrix.goarch }}-binary
           path: ${{ steps.build.outputs.binary }}
           if-no-files-found: error
 
@@ -93,7 +93,7 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p release
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'gopak*' \) -exec cp {} release/ \;
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'php-lsp*' \) -exec cp {} release/ \;
           ls -la release/
 
       - name: Generate checksums
