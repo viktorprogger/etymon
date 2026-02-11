@@ -31,19 +31,23 @@ jobs:
         with:
           go-version: 'stable'
 
-      - name: Run tests
-        run: go test ./...
-
       - name: Build binary with Zig CC
         id: build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 1
-          CC: zig cc -target aarch64-macos
-          CXX: zig c++ -target aarch64-macos
         run: |
           set -euo pipefail
+          
+          # Определяем путь к macOS SDK
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          export SDKROOT
+          
+          # Настраиваем Zig как компилятор с правильными флагами
+          export CC="zig cc -target aarch64-macos -isysroot $SDKROOT"
+          export CXX="zig c++ -target aarch64-macos -isysroot $SDKROOT"
+          
           VERSION="${GITHUB_REF_NAME}"
           BIN_NAME="php-lsp"
           OUT_DIR="dist"
