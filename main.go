@@ -63,6 +63,8 @@ func main() {
 		TextDocumentReferences:     references,
 		TextDocumentImplementation: implementation,
 		TextDocumentRename:         rename,
+		TextDocumentCodeAction:     codeAction,
+		CodeActionResolve:          resolveCodeAction,
 		WorkspaceExecuteCommand:    executeCommand,
 		TextDocumentCodeLens: func(ctx *glsp.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
 			if indexerInstance == nil {
@@ -155,7 +157,11 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 		RenameProvider:         true,
 		CodeLensProvider:       &protocol.CodeLensOptions{},
 		ExecuteCommandProvider: &protocol.ExecuteCommandOptions{
-			Commands: []string{reindexCommand, getMoveClassInfoCommand, moveClassCommand},
+			Commands: []string{reindexCommand, getMoveClassInfoCommand, moveClassCommand, renameNamespaceCommand},
+		},
+		CodeActionProvider: &protocol.CodeActionOptions{
+			CodeActionKinds: []protocol.CodeActionKind{"refactor.move"},
+			ResolveProvider: boolPtr(true),
 		},
 	}
 
@@ -658,6 +664,120 @@ func implementation(context *glsp.Context, params *protocol.ImplementationParams
 	return locations, nil
 }
 
+func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, error) {
+	log.Printf("codeAction called: URI=%s, Range=%v, Only=%v",
+		params.TextDocument.URI, params.Range, params.Context.Only)
+
+	if indexerInstance == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	filePath, err := uriToPath(params.TextDocument.URI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	var actions []protocol.CodeAction
+
+	// Check if any of the requested kinds includes refactor.move, or if Only is empty (return all)
+	shouldIncludeMove := false
+	if len(params.Context.Only) == 0 {
+		shouldIncludeMove = true
+	} else {
+		for _, kind := range params.Context.Only {
+			if kind == "refactor.move" {
+				shouldIncludeMove = true
+				break
+			}
+		}
+	}
+
+	if shouldIncludeMove {
+		// Check if cursor is on a class/interface/trait/enum
+		symbol, err := indexerInstance.GetSymbolAtPosition(
+			filePath,
+			int(params.Range.Start.Line),
+			int(params.Range.Start.Character),
+		)
+		if err != nil || symbol == nil {
+			log.Printf("No symbol found at position")
+			return actions, nil
+		}
+
+		log.Printf("Found symbol: %s (kind: %s)", symbol.Name, symbol.Kind)
+
+		if symbol.Kind != string(analysis.SymbolKindClass) &&
+			symbol.Kind != string(analysis.SymbolKindInterface) &&
+			symbol.Kind != string(analysis.SymbolKindTrait) &&
+			symbol.Kind != string(analysis.SymbolKindEnum) {
+			log.Printf("Symbol kind not supported for move: %s", symbol.Kind)
+			return actions, nil
+		}
+
+		// Check if class follows PSR-4
+		mappings, err := parsePSR4Mappings(workspaceRoot)
+		if err != nil {
+			log.Printf("Failed to parse PSR-4 mappings: %v", err)
+			return actions, nil
+		}
+		expected, ok := psr4ExpectedPath(workspaceRoot, mappings, symbol.Name)
+		if !ok || filepath.Clean(symbol.FilePath) != expected {
+			log.Printf("Class does not follow PSR-4: expected=%s, actual=%s", expected, symbol.FilePath)
+			return actions, nil
+		}
+
+		// Create move class code action
+		action := protocol.CodeAction{
+			Title: "Move Class",
+			Kind:  &[]protocol.CodeActionKind{"refactor.move"}[0],
+			Data: map[string]any{
+				"uri":       params.TextDocument.URI,
+				"line":      params.Range.Start.Line,
+				"character": params.Range.Start.Character,
+				"command":   "php-lsp.internal.moveClass",
+			},
+		}
+		actions = append(actions, action)
+		log.Printf("Added move class action")
+	}
+
+	log.Printf("Returning %d actions", len(actions))
+	return actions, nil
+}
+
+func resolveCodeAction(context *glsp.Context, params *protocol.CodeAction) (*protocol.CodeAction, error) {
+	log.Printf("resolveCodeAction called: Title=%s, Kind=%v", params.Title, params.Kind)
+
+	if params.Data == nil {
+		log.Printf("No data in code action")
+		return params, nil
+	}
+
+	data, ok := params.Data.(map[string]any)
+	if !ok {
+		log.Printf("Data is not a map")
+		return params, nil
+	}
+
+	command, hasCommand := data["command"].(string)
+	if !hasCommand || command != "php-lsp.internal.moveClass" {
+		log.Printf("Command not found or not moveClass: %s", command)
+		return params, nil
+	}
+
+	log.Printf("Returning command for php-lsp.moveClass")
+
+	// Return a command that will trigger the VSCode extension's moveClass command
+	return &protocol.CodeAction{
+		Title: "Move Class",
+		Kind:  params.Kind,
+		Command: &protocol.Command{
+			Title:   "Move Class",
+			Command: "php-lsp.moveClass",
+		},
+	}, nil
+}
+
 func getRootPath(params *protocol.InitializeParams) (string, error) {
 	if params.RootURI != nil {
 		return uriToPath(*params.RootURI)
@@ -931,6 +1051,8 @@ func executeGetMoveClassInfoCommand(params *protocol.ExecuteCommandParams) (any,
 }
 
 func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error) {
+	log.Printf("executeMoveClassCommand called with %d arguments", len(params.Arguments))
+
 	if indexerInstance == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
@@ -948,6 +1070,8 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 		return nil, fmt.Errorf("invalid position")
 	}
 
+	log.Printf("Arguments: uri=%s, line=%d, char=%d, newNS='%s'", uri, int(line), int(ch), newNS)
+
 	filePath, err := uriToPath(uri)
 	if err != nil {
 		return nil, err
@@ -955,25 +1079,32 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 
 	symbol, err := indexerInstance.GetSymbolAtPosition(filePath, int(line), int(ch))
 	if err != nil || symbol == nil {
+		log.Printf("Failed to get symbol at position: %v", err)
 		return nil, nil
 	}
+
+	log.Printf("Found symbol: %s (kind: %s)", symbol.Name, symbol.Kind)
 
 	if symbol.Kind != string(analysis.SymbolKindClass) &&
 		symbol.Kind != string(analysis.SymbolKindInterface) &&
 		symbol.Kind != string(analysis.SymbolKindTrait) &&
 		symbol.Kind != string(analysis.SymbolKindEnum) {
+		log.Printf("Symbol kind not supported for move: %s", symbol.Kind)
 		return nil, nil
 	}
 
 	mappings, err := parsePSR4Mappings(workspaceRoot)
 	if err != nil {
+		log.Printf("Failed to parse PSR-4 mappings: %v", err)
 		return nil, nil
 	}
 	expected, ok := psr4ExpectedPath(workspaceRoot, mappings, symbol.Name)
 	if !ok {
+		log.Printf("Cannot determine expected path for symbol: %s", symbol.Name)
 		return nil, nil
 	}
 	if filepath.Clean(symbol.FilePath) != expected {
+		log.Printf("Class does not follow PSR-4: expected=%s, actual=%s", expected, symbol.FilePath)
 		return nil, nil
 	}
 
@@ -984,20 +1115,31 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 		newFullName = cleanNS + "\\" + short
 	}
 
+	log.Printf("Moving from %s to %s", symbol.Name, newFullName)
+
 	newPath, ok := psr4ExpectedPath(workspaceRoot, mappings, newFullName)
 	if !ok {
+		log.Printf("Cannot determine new path for: %s", newFullName)
 		return nil, nil
 	}
+
+	log.Printf("New path will be: %s", newPath)
 
 	refs, err := indexerInstance.FindReferences(symbol.Name)
 	if err != nil {
+		log.Printf("Failed to find references: %v", err)
 		return nil, nil
 	}
 
+	log.Printf("Found %d references", len(refs))
+
 	edit, err := buildMoveClassWorkspaceEdit(symbol.FilePath, newPath, symbol, refs, newFullName, cleanNS)
 	if err != nil {
+		log.Printf("Failed to build workspace edit: %v", err)
 		return nil, err
 	}
+
+	log.Printf("Built workspace edit successfully")
 
 	return map[string]any{
 		"newPath":       newPath,
