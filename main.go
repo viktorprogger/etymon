@@ -62,6 +62,7 @@ func main() {
 		TextDocumentDefinition:     definition,
 		TextDocumentReferences:     references,
 		TextDocumentImplementation: implementation,
+		TextDocumentPrepareRename:  prepareRename,
 		TextDocumentRename:         rename,
 		TextDocumentCodeAction:     codeAction,
 		CodeActionResolve:          resolveCodeAction,
@@ -154,13 +155,15 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 		DefinitionProvider:     true,
 		ReferencesProvider:     true,
 		ImplementationProvider: true,
-		RenameProvider:         true,
-		CodeLensProvider:       &protocol.CodeLensOptions{},
+		RenameProvider: protocol.RenameOptions{
+			PrepareProvider: boolPtr(true),
+		},
+		CodeLensProvider: &protocol.CodeLensOptions{},
 		ExecuteCommandProvider: &protocol.ExecuteCommandOptions{
 			Commands: []string{reindexCommand, getMoveClassInfoCommand, moveClassCommand, renameNamespaceCommand},
 		},
 		CodeActionProvider: &protocol.CodeActionOptions{
-			CodeActionKinds: []protocol.CodeActionKind{"refactor.move"},
+			CodeActionKinds: []protocol.CodeActionKind{"refactor.move", "refactor.rename"},
 			ResolveProvider: boolPtr(true),
 		},
 	}
@@ -319,20 +322,31 @@ func references(context *glsp.Context, params *protocol.ReferenceParams) ([]prot
 	return locations, nil
 }
 
-func rename(context *glsp.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
+func prepareRename(context *glsp.Context, params *protocol.PrepareRenameParams) (any, error) {
+	log.Printf("prepareRename called: URI=%s, Position=%v", params.TextDocument.URI, params.Position)
+
 	filePath, err := uriToPath(params.TextDocument.URI)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	// Namespace rename (Shift+F6 on namespace declaration)
-	content, err := os.ReadFile(filePath)
-	if err == nil {
+	// Check if cursor is on namespace declaration
+	namespace, err := GetNamespaceAtPosition(filePath, int(params.Position.Line), int(params.Position.Character))
+	if err == nil && namespace != "" {
+		log.Printf("Cursor on namespace: %s", namespace)
+
+		// Find the full range of the namespace declaration
+		content, err := os.ReadFile(filePath)
+		if err != nil {
+			return nil, err
+		}
+
 		nsDeclRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
 		loc := nsDeclRe.FindSubmatchIndex(content)
 		if len(loc) >= 6 {
 			nsStart := loc[2]
 			nsEnd := loc[3]
+
 			offsetToPoint := func(b []byte, off int) (int, int) {
 				if off < 0 {
 					off = 0
@@ -348,41 +362,64 @@ func rename(context *glsp.Context, params *protocol.RenameParams) (*protocol.Wor
 				}
 				return line, col
 			}
+
 			sl, sc := offsetToPoint(content, nsStart)
 			el, ec := offsetToPoint(content, nsEnd)
-			posLine := int(params.Position.Line)
-			posCol := int(params.Position.Character)
-			inRange := false
-			if posLine > sl && posLine < el {
-				inRange = true
-			} else if posLine == sl && posLine == el {
-				inRange = posCol >= sc && posCol <= ec
-			} else if posLine == sl {
-				inRange = posCol >= sc
-			} else if posLine == el {
-				inRange = posCol <= ec
-			}
-			if inRange {
-				cmdParams := &protocol.ExecuteCommandParams{
-					Command:   renameNamespaceCommand,
-					Arguments: []any{string(params.TextDocument.URI), float64(params.Position.Line), float64(params.Position.Character), params.NewName},
-				}
-				resAny, err := executeRenameNamespaceCommand(cmdParams)
-				if err != nil {
-					return nil, err
-				}
-				if resAny == nil {
-					return nil, nil
-				}
-				res, _ := resAny.(map[string]any)
-				if res == nil {
-					return nil, nil
-				}
-				wsEdit, _ := res["workspaceEdit"].(*protocol.WorkspaceEdit)
-				return wsEdit, nil
-			}
+
+			// Return the range of the entire namespace
+			return map[string]any{
+				"range": protocol.Range{
+					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+				},
+				"placeholder": namespace,
+			}, nil
 		}
 	}
+
+	// For other symbols, return nil to use default behavior
+	return nil, nil
+}
+
+func rename(context *glsp.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
+	log.Printf("rename called: URI=%s, Position=%v, NewName=%s", params.TextDocument.URI, params.Position, params.NewName)
+
+	filePath, err := uriToPath(params.TextDocument.URI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	// Check if cursor is on namespace declaration
+	namespace, err := GetNamespaceAtPosition(filePath, int(params.Position.Line), int(params.Position.Character))
+	log.Printf("GetNamespaceAtPosition result: namespace=%s, err=%v", namespace, err)
+
+	if err == nil && namespace != "" {
+		log.Printf("Detected namespace rename: %s -> %s", namespace, params.NewName)
+		// This is a namespace rename
+		cmdParams := &protocol.ExecuteCommandParams{
+			Command:   renameNamespaceCommand,
+			Arguments: []any{string(params.TextDocument.URI), float64(params.Position.Line), float64(params.Position.Character), params.NewName},
+		}
+		resAny, err := executeRenameNamespaceCommand(cmdParams)
+		if err != nil {
+			log.Printf("executeRenameNamespaceCommand failed: %v", err)
+			return nil, err
+		}
+		if resAny == nil {
+			log.Printf("executeRenameNamespaceCommand returned nil")
+			return nil, nil
+		}
+		res, _ := resAny.(map[string]any)
+		if res == nil {
+			log.Printf("executeRenameNamespaceCommand result is not a map")
+			return nil, nil
+		}
+		wsEdit, _ := res["workspaceEdit"].(*protocol.WorkspaceEdit)
+		log.Printf("Returning workspace edit with %d document changes", len(wsEdit.DocumentChanges))
+		return wsEdit, nil
+	}
+
+	log.Printf("Not a namespace rename, checking for symbol rename")
 	if indexerInstance == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
@@ -664,6 +701,61 @@ func implementation(context *glsp.Context, params *protocol.ImplementationParams
 	return locations, nil
 }
 
+func GetNamespaceAtPosition(filePath string, line int, character int) (string, error) {
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read file: %w", err)
+	}
+
+	// Find namespace declaration
+	nsDeclRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
+	loc := nsDeclRe.FindSubmatchIndex(content)
+	if len(loc) < 6 {
+		return "", fmt.Errorf("no namespace declaration found")
+	}
+
+	nsStart := loc[2]
+	nsEnd := loc[3]
+
+	offsetToPoint := func(b []byte, off int) (int, int) {
+		if off < 0 {
+			off = 0
+		}
+		if off > len(b) {
+			off = len(b)
+		}
+		before := b[:off]
+		line := bytes.Count(before, []byte("\n"))
+		col := off
+		if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+			col = off - lastNL - 1
+		}
+		return line, col
+	}
+
+	sl, sc := offsetToPoint(content, nsStart)
+	el, ec := offsetToPoint(content, nsEnd)
+
+	// Check if cursor is within namespace range
+	inRange := false
+	if line > sl && line < el {
+		inRange = true
+	} else if line == sl && line == el {
+		inRange = character >= sc && character <= ec
+	} else if line == sl {
+		inRange = character >= sc
+	} else if line == el {
+		inRange = character <= ec
+	}
+
+	if !inRange {
+		return "", fmt.Errorf("cursor not on namespace")
+	}
+
+	namespace := strings.Trim(strings.TrimSpace(string(content[nsStart:nsEnd])), "\\")
+	return namespace, nil
+}
+
 func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, error) {
 	log.Printf("codeAction called: URI=%s, Range=%v, Only=%v",
 		params.TextDocument.URI, params.Range, params.Context.Only)
@@ -681,13 +773,17 @@ func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, 
 
 	// Check if any of the requested kinds includes refactor.move, or if Only is empty (return all)
 	shouldIncludeMove := false
+	shouldIncludeRename := false
 	if len(params.Context.Only) == 0 {
 		shouldIncludeMove = true
+		shouldIncludeRename = true
 	} else {
 		for _, kind := range params.Context.Only {
 			if kind == "refactor.move" {
 				shouldIncludeMove = true
-				break
+			}
+			if kind == "refactor.rename" {
+				shouldIncludeRename = true
 			}
 		}
 	}
@@ -741,6 +837,32 @@ func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, 
 		log.Printf("Added move class action")
 	}
 
+	// Handle refactor.rename - namespace renaming
+	if shouldIncludeRename {
+		// Check if cursor is on a namespace declaration
+		namespace, err := GetNamespaceAtPosition(filePath, int(params.Range.Start.Line), int(params.Range.Start.Character))
+		if err == nil && namespace != "" {
+			log.Printf("Found namespace at position: %s", namespace)
+
+			// Create rename namespace code action
+			action := protocol.CodeAction{
+				Title: "Rename Namespace",
+				Kind:  &[]protocol.CodeActionKind{"refactor.rename"}[0],
+				Data: map[string]any{
+					"uri":       params.TextDocument.URI,
+					"line":      params.Range.Start.Line,
+					"character": params.Range.Start.Character,
+					"command":   "php-lsp.internal.renameNamespace",
+					"namespace": namespace,
+				},
+			}
+			actions = append(actions, action)
+			log.Printf("Added rename namespace action")
+		} else {
+			log.Printf("No namespace found at position: %v", err)
+		}
+	}
+
 	log.Printf("Returning %d actions", len(actions))
 	return actions, nil
 }
@@ -760,22 +882,36 @@ func resolveCodeAction(context *glsp.Context, params *protocol.CodeAction) (*pro
 	}
 
 	command, hasCommand := data["command"].(string)
-	if !hasCommand || command != "php-lsp.internal.moveClass" {
-		log.Printf("Command not found or not moveClass: %s", command)
+	if !hasCommand {
+		log.Printf("No command found in data")
 		return params, nil
 	}
 
-	log.Printf("Returning command for php-lsp.moveClass")
-
-	// Return a command that will trigger the VSCode extension's moveClass command
-	return &protocol.CodeAction{
-		Title: "Move Class",
-		Kind:  params.Kind,
-		Command: &protocol.Command{
-			Title:   "Move Class",
-			Command: "php-lsp.moveClass",
-		},
-	}, nil
+	switch command {
+	case "php-lsp.internal.moveClass":
+		log.Printf("Returning command for php-lsp.moveClass")
+		return &protocol.CodeAction{
+			Title: "Move Class",
+			Kind:  params.Kind,
+			Command: &protocol.Command{
+				Title:   "Move Class",
+				Command: "php-lsp.moveClass",
+			},
+		}, nil
+	case "php-lsp.internal.renameNamespace":
+		log.Printf("Returning command for php-lsp.renameNamespace")
+		return &protocol.CodeAction{
+			Title: "Rename Namespace",
+			Kind:  params.Kind,
+			Command: &protocol.Command{
+				Title:   "Rename Namespace",
+				Command: "php-lsp.renameNamespace",
+			},
+		}, nil
+	default:
+		log.Printf("Unknown command: %s", command)
+		return params, nil
+	}
 }
 
 func getRootPath(params *protocol.InitializeParams) (string, error) {
@@ -1148,6 +1284,8 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 }
 
 func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, error) {
+	log.Printf("executeRenameNamespaceCommand called with %d arguments", len(params.Arguments))
+
 	if indexerInstance == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
@@ -1172,59 +1310,89 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 
 	content, err := os.ReadFile(filePath)
 	if err != nil {
+		log.Printf("Failed to read file: %v", err)
 		return nil, nil
 	}
 	info := analysis.ExtractNamespaceAndAliases(content)
 	if info == nil {
+		log.Printf("No namespace info extracted")
 		return nil, nil
 	}
 	oldNS := strings.Trim(strings.TrimSpace(info.Namespace), "\\")
 	newNS := strings.Trim(strings.TrimSpace(newNSRaw), "\\")
+	log.Printf("Namespace rename: oldNS='%s', newNS='%s'", oldNS, newNS)
+
 	if oldNS == "" {
+		log.Printf("oldNS is empty")
 		return nil, nil
 	}
 	if newNS == "" {
+		log.Printf("newNS is empty")
 		return nil, nil
 	}
 	if oldNS == newNS {
+		log.Printf("oldNS == newNS")
 		return nil, nil
 	}
 
+	// Find the common prefix and determine which part changed
 	oldParts := strings.Split(oldNS, "\\")
 	newParts := strings.Split(newNS, "\\")
+	log.Printf("oldParts=%v, newParts=%v", oldParts, newParts)
+
+	// Find the first differing segment
+	diffIdx := -1
 	minLen := len(oldParts)
 	if len(newParts) < minLen {
 		minLen = len(newParts)
 	}
-	diffIdx := -1
 	for i := 0; i < minLen; i++ {
 		if oldParts[i] != newParts[i] {
 			diffIdx = i
 			break
 		}
 	}
+
+	// If no difference found in common parts, the difference is in length
 	if diffIdx == -1 {
-		// One is a prefix of the other; treat the first new segment as the change point.
 		diffIdx = minLen
-		if diffIdx >= len(oldParts) {
-			diffIdx = len(oldParts) - 1
+	}
+
+	log.Printf("diffIdx=%d (first differing segment)", diffIdx)
+
+	var oldBase, newBase string
+
+	// Determine the type of rename:
+	// 1. If lengths are the same, it's a partial rename (e.g., A\B\C -> A\Bb\C)
+	//    In this case, rename only the changed segment (A\B -> A\Bb)
+	// 2. If lengths differ, it's a full replacement (e.g., App\Foo -> App\Foo1\Bar)
+	//    In this case, replace the entire old namespace with the new one
+	if len(oldParts) == len(newParts) {
+		// Partial rename: replace only the changed segment
+		oldBaseLen := diffIdx + 1
+		if oldBaseLen > len(oldParts) {
+			oldBaseLen = len(oldParts)
 		}
+
+		newBaseLen := diffIdx + 1
+		if newBaseLen > len(newParts) {
+			newBaseLen = len(newParts)
+		}
+
+		oldBase = strings.Join(oldParts[:oldBaseLen], "\\")
+		newBase = strings.Join(newParts[:newBaseLen], "\\")
+
+		log.Printf("Partial rename: '%s' -> '%s' (will affect all child namespaces)", oldBase, newBase)
+	} else {
+		// Full replacement: replace the entire old namespace with the new one
+		oldBase = oldNS
+		newBase = newNS
+
+		log.Printf("Full replacement: '%s' -> '%s'", oldBase, newBase)
 	}
-	oldBaseLen := diffIdx + 1
-	if oldBaseLen > len(oldParts) {
-		oldBaseLen = len(oldParts)
-	}
-	tailParts := oldParts[oldBaseLen:]
-	newBaseLen := len(newParts) - len(tailParts)
-	if newBaseLen < 1 {
-		return nil, nil
-	}
-	if newBaseLen > len(newParts) {
-		newBaseLen = len(newParts)
-	}
-	oldBase := strings.Join(oldParts[:oldBaseLen], "\\")
-	newBase := strings.Join(newParts[:newBaseLen], "\\")
+
 	if oldBase == "" || newBase == "" {
+		log.Printf("oldBase or newBase is empty, returning nil")
 		return nil, nil
 	}
 
@@ -1449,6 +1617,9 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		})
 	}
 
+	// Collect old directories that will become empty after file moves
+	oldDirs := make(map[string]bool)
+
 	for _, pl := range plans {
 		if !pl.MoveFile {
 			continue
@@ -1461,6 +1632,91 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 			OldURI: protocol.DocumentUri(pathToURI(pl.OldExp)),
 			NewURI: protocol.DocumentUri(pathToURI(pl.NewExp)),
 		})
+
+		// Track the old directory
+		oldDir := filepath.Dir(pl.OldExp)
+		if oldDir != "" && oldDir != "." && oldDir != workspaceRoot {
+			oldDirs[oldDir] = true
+		}
+	}
+
+	// Add delete operations for empty directories
+	// We need to check from deepest to shallowest to handle nested empty dirs
+	dirsToCheck := make([]string, 0, len(oldDirs))
+	for dir := range oldDirs {
+		dirsToCheck = append(dirsToCheck, dir)
+	}
+
+	// Sort by depth (deepest first)
+	sort.Slice(dirsToCheck, func(i, j int) bool {
+		return strings.Count(dirsToCheck[i], string(filepath.Separator)) > strings.Count(dirsToCheck[j], string(filepath.Separator))
+	})
+
+	// Build a set of PSR-4 root directories to avoid deleting them
+	psr4Roots := make(map[string]bool)
+	for _, m := range mappings {
+		for _, dir := range m.Dirs {
+			rootPath := filepath.Join(workspaceRoot, dir)
+			psr4Roots[filepath.Clean(rootPath)] = true
+		}
+	}
+
+	checkedDirs := make(map[string]bool)
+	for _, dir := range dirsToCheck {
+		// Check this directory and all parent directories up to workspace root
+		currentDir := dir
+		for currentDir != "" && currentDir != "." && currentDir != workspaceRoot {
+			if checkedDirs[currentDir] {
+				break
+			}
+			checkedDirs[currentDir] = true
+
+			// Don't delete PSR-4 root directories
+			if psr4Roots[filepath.Clean(currentDir)] {
+				log.Printf("Skipping PSR-4 root directory: %s", currentDir)
+				break
+			}
+
+			// Check if directory is empty (or will be empty after the rename operations)
+			entries, err := os.ReadDir(currentDir)
+			if err != nil {
+				break
+			}
+
+			isEmpty := true
+			for _, entry := range entries {
+				entryPath := filepath.Join(currentDir, entry.Name())
+				// Skip if this file/dir will be moved
+				willBeMoved := false
+				for _, pl := range plans {
+					if pl.MoveFile && strings.HasPrefix(pl.OldExp, entryPath) {
+						willBeMoved = true
+						break
+					}
+				}
+				if !willBeMoved {
+					isEmpty = false
+					break
+				}
+			}
+
+			if isEmpty {
+				log.Printf("Scheduling deletion of empty directory: %s", currentDir)
+				documentChanges = append(documentChanges, protocol.DeleteFile{
+					Kind: "delete",
+					URI:  protocol.DocumentUri(pathToURI(currentDir)),
+					Options: &protocol.DeleteFileOptions{
+						Recursive:         boolPtr(false),
+						IgnoreIfNotExists: boolPtr(true),
+					},
+				})
+			} else {
+				// If this directory is not empty, no need to check parent directories
+				break
+			}
+
+			currentDir = filepath.Dir(currentDir)
+		}
 	}
 
 	if len(documentChanges) == 0 {

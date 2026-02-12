@@ -32,6 +32,52 @@ func renameNamespaceAndApply(t *testing.T, filePath string, line float64, ch flo
 	return wsEdit
 }
 
+func TestGetNamespaceAtPosition(t *testing.T) {
+	// Create a temporary test file
+	tmpDir := t.TempDir()
+	testFile := filepath.Join(tmpDir, "test.php")
+	content := `<?php
+
+namespace Test\OldNamespace;
+
+class TestClass
+{
+    public function test(): void
+    {
+        // Some code
+    }
+}`
+
+	err := os.WriteFile(testFile, []byte(content), 0644)
+	if err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	// Test position on namespace
+	namespace, err := GetNamespaceAtPosition(testFile, 2, 10) // Line 2, character 10 (on "namespace")
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if namespace != "Test\\OldNamespace" {
+		t.Fatalf("Expected 'Test\\OldNamespace', got: '%s'", namespace)
+	}
+
+	// Test position on namespace name
+	namespace, err = GetNamespaceAtPosition(testFile, 2, 20) // Line 2, character 20 (on namespace name)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if namespace != "Test\\OldNamespace" {
+		t.Fatalf("Expected 'Test\\OldNamespace', got: '%s'", namespace)
+	}
+
+	// Test position not on namespace
+	_, err = GetNamespaceAtPosition(testFile, 4, 5) // Line 4, character 5 (on class)
+	if err == nil {
+		t.Fatal("Expected error for position not on namespace")
+	}
+}
+
 func TestRenameNamespace_Positive_MovesPSR4FilesAndUpdatesDeclarationsAndUsages(t *testing.T) {
 	root := t.TempDir()
 	workspaceRoot = root
@@ -98,6 +144,47 @@ func TestRenameNamespace_Positive_MovesPSR4FilesAndUpdatesDeclarationsAndUsages(
 	}
 	if _, err := os.Stat(wrong); err != nil {
 		t.Fatalf("expected wrong-location file not moved: %v", err)
+	}
+}
+
+func TestRenameNamespace_Positive_PartialRename_AffectsAllChildNamespaces(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"A\\":"src/"}}}`)
+
+	// Create files in A\B\C and A\B\D
+	fileC := filepath.Join(root, "src", "B", "C", "ClassC.php")
+	fileD := filepath.Join(root, "src", "B", "D", "ClassD.php")
+
+	writeFile(t, fileC, "<?php\nnamespace A\\B\\C;\nclass ClassC {}\n")
+	writeFile(t, fileD, "<?php\nnamespace A\\B\\D;\nclass ClassD {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fileC, fileD)
+
+	// Rename A\B\C -> A\Bb\C (should also rename A\B\D -> A\Bb\D)
+	renameNamespaceAndApply(t, fileC, float64(1), float64(14), "A\\Bb\\C")
+
+	// Check that both files moved to the new location
+	newFileC := filepath.Join(root, "src", "Bb", "C", "ClassC.php")
+	newFileD := filepath.Join(root, "src", "Bb", "D", "ClassD.php")
+
+	if _, err := os.Stat(newFileC); err != nil {
+		t.Fatalf("expected moved ClassC at %s: %v", newFileC, err)
+	}
+	if _, err := os.Stat(newFileD); err != nil {
+		t.Fatalf("expected moved ClassD at %s: %v", newFileD, err)
+	}
+
+	// Check namespace declarations
+	contentC, _ := os.ReadFile(newFileC)
+	if !strings.Contains(string(contentC), "namespace A\\Bb\\C;") {
+		t.Fatalf("expected namespace A\\Bb\\C in ClassC, got: %s", contentC)
+	}
+
+	contentD, _ := os.ReadFile(newFileD)
+	if !strings.Contains(string(contentD), "namespace A\\Bb\\D;") {
+		t.Fatalf("expected namespace A\\Bb\\D in ClassD, got: %s", contentD)
 	}
 }
 
