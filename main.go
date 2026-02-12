@@ -970,6 +970,7 @@ func executeReindexCommand(ctx *glsp.Context) (any, error) {
 	}
 
 	lspContext = ctx
+	lsp.ClearCodeLensCache()
 	progressToken := "php-lsp-reindex"
 
 	log.Println("Starting reindex command")

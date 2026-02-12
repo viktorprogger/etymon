@@ -27,6 +27,19 @@ var (
 	codeLensCache   = map[string]*codeLensCacheEntry{}
 )
 
+func ClearCodeLensCache() {
+	codeLensCacheMu.Lock()
+	defer codeLensCacheMu.Unlock()
+
+	for k, entry := range codeLensCache {
+		if entry != nil && entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(codeLensCache, k)
+	}
+	log.Printf("CodeLens cache cleared")
+}
+
 func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
 	InvalidateCodeLensCache(docPath)
 
