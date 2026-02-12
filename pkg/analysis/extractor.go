@@ -371,8 +371,17 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "usage":
+		name := resolveQualifiedName(content, nsInfo)
+		if p := c.Node.Parent(); p != nil {
+			switch p.Kind() {
+			case "member_call_expression":
+				name = content
+			case "member_access_expression":
+				name = strings.TrimPrefix(content, "$")
+			}
+		}
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       name,
 			Kind:       SymbolKindUsage,
 			ParentName: "",
 			Interfaces: []string{},

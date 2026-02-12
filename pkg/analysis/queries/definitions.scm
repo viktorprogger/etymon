@@ -71,6 +71,14 @@
 (scoped_property_access_expression
   (qualified_name) @usage)
 
+; Dynamic method calls, e.g. $obj->method() or $this->method()
+(member_call_expression
+  (name) @usage)
+
+; Dynamic property access, e.g. $obj->property or $this->property
+(member_access_expression
+  (variable_name) @usage)
+
 ; Attributes/Annotations (PHP 8+)
 (attribute
   (name) @usage)
