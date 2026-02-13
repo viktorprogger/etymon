@@ -105,6 +105,46 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 			t.Fatalf("rename: %v", err)
 		}
 	}
+
+	// then apply deletes (e.g. empty directories)
+	for _, dc := range wsEdit.DocumentChanges {
+		df, ok := dc.(protocol.DeleteFile)
+		if !ok {
+			continue
+		}
+		p, err := uriToPath(string(df.URI))
+		if err != nil {
+			t.Fatalf("delete uriToPath: %v", err)
+		}
+		recursive := false
+		ignore := false
+		if df.Options != nil {
+			if df.Options.Recursive != nil {
+				recursive = *df.Options.Recursive
+			}
+			if df.Options.IgnoreIfNotExists != nil {
+				ignore = *df.Options.IgnoreIfNotExists
+			}
+		}
+		if _, err := os.Stat(p); err != nil {
+			if ignore {
+				continue
+			}
+			t.Fatalf("delete stat: %v", err)
+		}
+		if recursive {
+			if err := os.RemoveAll(p); err != nil {
+				t.Fatalf("delete removeall: %v", err)
+			}
+			continue
+		}
+		if err := os.Remove(p); err != nil {
+			if ignore && os.IsNotExist(err) {
+				continue
+			}
+			t.Fatalf("delete remove: %v", err)
+		}
+	}
 }
 
 func moveClassAndApply(t *testing.T, filePath string, line float64, ch float64, newNS string) (string, *protocol.WorkspaceEdit) {

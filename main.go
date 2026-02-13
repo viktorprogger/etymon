@@ -9,9 +9,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -32,6 +32,9 @@ var (
 	indexerInstance *indexer.Indexer
 	lspContext      *glsp.Context
 	workspaceRoot   string
+
+	openDocsMu sync.RWMutex
+	openDocs   = map[string][]byte{}
 )
 
 func boolPtr(b bool) *bool {
@@ -192,16 +195,57 @@ func shutdown(context *glsp.Context) error {
 
 func didOpen(context *glsp.Context, params *protocol.DidOpenTextDocumentParams) error {
 	log.Printf("Document opened: %s", params.TextDocument.URI)
+	openDocsMu.Lock()
+	openDocs[string(params.TextDocument.URI)] = []byte(params.TextDocument.Text)
+	openDocsMu.Unlock()
 	return nil
 }
 
 func didChange(context *glsp.Context, params *protocol.DidChangeTextDocumentParams) error {
 	log.Printf("Document changed: %s", params.TextDocument.URI)
+
+	uriStr := string(params.TextDocument.URI)
+	openDocsMu.RLock()
+	content, ok := openDocs[uriStr]
+	openDocsMu.RUnlock()
+	if !ok {
+		// If we somehow missed didOpen, do not try to read from disk here.
+		return nil
+	}
+
+	for _, change := range params.ContentChanges {
+		evt, ok := change.(protocol.TextDocumentContentChangeEvent)
+		if !ok {
+			continue
+		}
+		// Full sync update
+		if evt.Range == nil {
+			content = []byte(evt.Text)
+			continue
+		}
+		start := pointToOffset(content, int(evt.Range.Start.Line), int(evt.Range.Start.Character))
+		end := pointToOffset(content, int(evt.Range.End.Line), int(evt.Range.End.Character))
+		if start < 0 || end < 0 || start > end || end > len(content) {
+			continue
+		}
+		updated := make([]byte, 0, len(content)-(end-start)+len(evt.Text))
+		updated = append(updated, content[:start]...)
+		updated = append(updated, []byte(evt.Text)...)
+		updated = append(updated, content[end:]...)
+		content = updated
+	}
+
+	openDocsMu.Lock()
+	openDocs[uriStr] = content
+	openDocsMu.Unlock()
 	return nil
 }
 
 func didClose(context *glsp.Context, params *protocol.DidCloseTextDocumentParams) error {
 	log.Printf("Document closed: %s", params.TextDocument.URI)
+	openDocsMu.Lock()
+	delete(openDocs, string(params.TextDocument.URI))
+	openDocsMu.Unlock()
 
 	filePath, err := uriToPath(params.TextDocument.URI)
 	if err != nil {
@@ -211,6 +255,17 @@ func didClose(context *glsp.Context, params *protocol.DidCloseTextDocumentParams
 
 	lsp.InvalidateCodeLensCache(filePath)
 	return nil
+}
+
+func readCurrentDocumentContent(uri protocol.DocumentUri, filePath string) ([]byte, error) {
+	openDocsMu.RLock()
+	if b, ok := openDocs[string(uri)]; ok {
+		openDocsMu.RUnlock()
+		return b, nil
+	}
+	openDocsMu.RUnlock()
+
+	return os.ReadFile(filePath)
 }
 
 func didSave(context *glsp.Context, params *protocol.DidSaveTextDocumentParams) error {
@@ -331,21 +386,18 @@ func prepareRename(context *glsp.Context, params *protocol.PrepareRenameParams) 
 	}
 
 	// Check if cursor is on namespace declaration
-	namespace, err := GetNamespaceAtPosition(filePath, int(params.Position.Line), int(params.Position.Character))
+	namespace, err := GetNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Position.Line), int(params.Position.Character))
 	if err == nil && namespace != "" {
 		log.Printf("Cursor on namespace: %s", namespace)
 
 		// Find the full range of the namespace declaration
-		content, err := os.ReadFile(filePath)
+		content, err := readCurrentDocumentContent(params.TextDocument.URI, filePath)
 		if err != nil {
 			return nil, err
 		}
 
-		nsDeclRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
-		loc := nsDeclRe.FindSubmatchIndex(content)
-		if len(loc) >= 6 {
-			nsStart := loc[2]
-			nsEnd := loc[3]
+		nsStart, nsEnd, ok := analysis.ExtractNamespaceNameByteRange(content)
+		if ok {
 
 			offsetToPoint := func(b []byte, off int) (int, int) {
 				if off < 0 {
@@ -390,7 +442,7 @@ func rename(context *glsp.Context, params *protocol.RenameParams) (*protocol.Wor
 	}
 
 	// Check if cursor is on namespace declaration
-	namespace, err := GetNamespaceAtPosition(filePath, int(params.Position.Line), int(params.Position.Character))
+	namespace, err := GetNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Position.Line), int(params.Position.Character))
 	log.Printf("GetNamespaceAtPosition result: namespace=%s, err=%v", namespace, err)
 
 	if err == nil && namespace != "" {
@@ -701,21 +753,12 @@ func implementation(context *glsp.Context, params *protocol.ImplementationParams
 	return locations, nil
 }
 
-func GetNamespaceAtPosition(filePath string, line int, character int) (string, error) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", fmt.Errorf("failed to read file: %w", err)
-	}
-
+func GetNamespaceAtPositionFromContent(content []byte, line int, character int) (string, error) {
 	// Find namespace declaration
-	nsDeclRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
-	loc := nsDeclRe.FindSubmatchIndex(content)
-	if len(loc) < 6 {
+	nsStart, nsEnd, ok := analysis.ExtractNamespaceNameByteRange(content)
+	if !ok {
 		return "", fmt.Errorf("no namespace declaration found")
 	}
-
-	nsStart := loc[2]
-	nsEnd := loc[3]
 
 	offsetToPoint := func(b []byte, off int) (int, int) {
 		if off < 0 {
@@ -754,6 +797,15 @@ func GetNamespaceAtPosition(filePath string, line int, character int) (string, e
 
 	namespace := strings.Trim(strings.TrimSpace(string(content[nsStart:nsEnd])), "\\")
 	return namespace, nil
+}
+
+func GetNamespaceAtPosition(uri protocol.DocumentUri, filePath string, line int, character int) (string, error) {
+	content, err := readCurrentDocumentContent(uri, filePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read file: %w", err)
+	}
+
+	return GetNamespaceAtPositionFromContent(content, line, character)
 }
 
 func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, error) {
@@ -840,7 +892,7 @@ func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, 
 	// Handle refactor.rename - namespace renaming
 	if shouldIncludeRename {
 		// Check if cursor is on a namespace declaration
-		namespace, err := GetNamespaceAtPosition(filePath, int(params.Range.Start.Line), int(params.Range.Start.Character))
+		namespace, err := GetNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Range.Start.Line), int(params.Range.Start.Character))
 		if err == nil && namespace != "" {
 			log.Printf("Found namespace at position: %s", namespace)
 
@@ -1460,12 +1512,7 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		}
 
 		base := strings.TrimSuffix(filepath.Base(path), ".php")
-		classRe := regexp.MustCompile(`(?m)^\s*(?:final\s+|abstract\s+)?(?:class|interface|trait|enum)\s+([A-Za-z_][A-Za-z0-9_]*)`)
-		m := classRe.FindSubmatch(b)
-		className := ""
-		if len(m) >= 2 {
-			className = string(m[1])
-		}
+		className := analysis.ExtractFirstClassLikeName(b)
 		if className == "" {
 			className = base
 		}
@@ -1521,73 +1568,10 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 			continue
 		}
 
-		// namespace declaration
-		nsDeclRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
-		loc := nsDeclRe.FindSubmatchIndex(b)
-		if len(loc) >= 6 {
-			nsStart := loc[2]
-			nsEnd := loc[3]
-			nsVal := strings.Trim(strings.TrimSpace(string(b[nsStart:nsEnd])), "\\")
-			if nsVal == oldBase || strings.HasPrefix(nsVal, oldBase+"\\") {
-				relTail := strings.TrimPrefix(nsVal, oldBase)
-				relTail = strings.TrimPrefix(relTail, "\\")
-				newNsVal := newBase
-				if relTail != "" {
-					newNsVal = newNsVal + "\\" + relTail
-				}
-				sl, sc := offsetToPoint(b, nsStart)
-				el, ec := offsetToPoint(b, nsEnd)
-				r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
-				addEdit(p, r, newNsVal)
-			}
-		}
-
-		// use statements (simple and aliased)
-		useRe := regexp.MustCompile(`(?m)^(\s*use\s+\\?)` + regexp.QuoteMeta(oldBase) + `(\\[^;{\s]+(?:\\[^;{\s]+)*)`)
-		useLocs := useRe.FindAllSubmatchIndex(b, -1)
-		for _, ul := range useLocs {
-			if len(ul) < 6 {
-				continue
-			}
-			// Replace only the oldBase portion after the optional leading backslash.
-			// ul[2]: start of group1, ul[3]: end of group1
-			start := ul[3]
-			end := start + len(oldBase)
-			if start < 0 || end < start || end > len(b) {
-				continue
-			}
-			sl, sc := offsetToPoint(b, start)
-			el, ec := offsetToPoint(b, end)
-			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
-			addEdit(p, r, newBase)
-		}
-
-		// group use base: use OldBase\Something\{A,B};
-		groupRe := regexp.MustCompile(`(?m)^(\s*use\s+)(\\?)` + regexp.QuoteMeta(oldBase) + `(\\[^;{]+\\)\{`)
-		groupLocs := groupRe.FindAllSubmatchIndex(b, -1)
-		for _, gl := range groupLocs {
-			if len(gl) < 8 {
-				continue
-			}
-			// Replace only the oldBase portion; it's located after group1+group2.
-			start := gl[5]
-			end := start + len(oldBase)
-			if start < 0 || end < start || end > len(b) {
-				continue
-			}
-			sl, sc := offsetToPoint(b, start)
-			el, ec := offsetToPoint(b, end)
-			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
-			addEdit(p, r, newBase)
-		}
-
-		// fully-qualified occurrences
-		fqRe := regexp.MustCompile(`\\` + regexp.QuoteMeta(oldBase) + `\\`)
-		fqLocs := fqRe.FindAllIndex(b, -1)
-		for _, fl := range fqLocs {
-			// skip leading backslash itself
-			start := fl[0] + 1
-			end := fl[1] - 1
+		locs := analysis.FindNamespaceBaseReplacements(b, oldBase)
+		for _, loc := range locs {
+			start := loc[0]
+			end := loc[1]
 			sl, sc := offsetToPoint(b, start)
 			el, ec := offsetToPoint(b, end)
 			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
@@ -1621,11 +1605,181 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 	// Collect old directories that will become empty after file moves
 	oldDirs := make(map[string]bool)
 
+	// Build a set of PSR-4 root directories to avoid renaming/deleting them
+	psr4Roots := make(map[string]bool)
+	for _, m := range mappings {
+		for _, dir := range m.Dirs {
+			rootPath := filepath.Join(workspaceRoot, dir)
+			psr4Roots[filepath.Clean(rootPath)] = true
+		}
+	}
+
+	// Directory renames (when safe) to avoid leaving old folder structure behind.
+	movedFiles := map[string]string{}
 	for _, pl := range plans {
 		if !pl.MoveFile {
 			continue
 		}
 		if filepath.Clean(pl.OldExp) == filepath.Clean(pl.NewExp) {
+			continue
+		}
+		movedFiles[filepath.Clean(pl.OldExp)] = filepath.Clean(pl.NewExp)
+	}
+
+	coveredByDirRename := map[string]bool{}
+	dirRenames := make([]protocol.RenameFile, 0)
+	if len(movedFiles) > 0 {
+		isUnder := func(path string, dir string) bool {
+			dir = filepath.Clean(dir)
+			path = filepath.Clean(path)
+			if dir == "." || dir == "" {
+				return false
+			}
+			if path == dir {
+				return true
+			}
+			prefix := dir + string(filepath.Separator)
+			return strings.HasPrefix(path, prefix)
+		}
+
+		isDirRenameSafe := func(oldDir string, newDir string) bool {
+			oldDir = filepath.Clean(oldDir)
+			newDir = filepath.Clean(newDir)
+			if oldDir == "" || oldDir == "." || oldDir == workspaceRoot {
+				return false
+			}
+			if oldDir == newDir {
+				return false
+			}
+			if psr4Roots[oldDir] || psr4Roots[newDir] {
+				return false
+			}
+
+			// If target directory already exists, do not attempt a directory rename.
+			// Workspace edits typically can't "merge" directories; fall back to per-file renames.
+			if st, err := os.Stat(newDir); err == nil && st.IsDir() {
+				return false
+			}
+
+			// Verify that oldDir contains only moved files (no extra files).
+			var bad bool
+			_ = filepath.WalkDir(oldDir, func(p string, d os.DirEntry, err error) error {
+				if err != nil {
+					bad = true
+					return err
+				}
+				if d.IsDir() {
+					return nil
+				}
+				cp := filepath.Clean(p)
+				if _, ok := movedFiles[cp]; !ok {
+					bad = true
+					return fmt.Errorf("extra file in dir")
+				}
+				return nil
+			})
+			if bad {
+				return false
+			}
+			return true
+		}
+
+		// Build candidate set from moved files' directories and their parents.
+		candidates := map[string]string{}
+		for oldFile, newFile := range movedFiles {
+			oldDir := filepath.Dir(oldFile)
+			if oldDir == "" || oldDir == "." {
+				continue
+			}
+			current := oldDir
+			for current != "" && current != "." && current != workspaceRoot {
+				if psr4Roots[filepath.Clean(current)] {
+					break
+				}
+				rel := strings.TrimPrefix(oldFile, filepath.Clean(current)+string(filepath.Separator))
+				if rel == oldFile {
+					break
+				}
+				candNewDir := strings.TrimSuffix(newFile, rel)
+				candNewDir = filepath.Clean(candNewDir)
+				if prev, ok := candidates[filepath.Clean(current)]; ok {
+					if prev != candNewDir {
+						candidates[filepath.Clean(current)] = ""
+					}
+				} else {
+					candidates[filepath.Clean(current)] = candNewDir
+				}
+				current = filepath.Dir(current)
+			}
+		}
+
+		// Evaluate candidates (deepest first) and pick non-overlapping renames.
+		candDirs := make([]string, 0, len(candidates))
+		for dir := range candidates {
+			candDirs = append(candDirs, dir)
+		}
+		sort.Slice(candDirs, func(i, j int) bool {
+			return strings.Count(candDirs[i], string(filepath.Separator)) > strings.Count(candDirs[j], string(filepath.Separator))
+		})
+
+		chosenOldDirs := make([]string, 0)
+		for _, oldDir := range candDirs {
+			newDir := candidates[oldDir]
+			if newDir == "" {
+				continue
+			}
+			// Verify mapping consistency for all moved files under oldDir.
+			ok := true
+			for oldFile, newFile := range movedFiles {
+				if !isUnder(oldFile, oldDir) {
+					continue
+				}
+				rel := strings.TrimPrefix(oldFile, filepath.Clean(oldDir)+string(filepath.Separator))
+				if filepath.Clean(filepath.Join(newDir, rel)) != filepath.Clean(newFile) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			// Avoid overlapping directory renames.
+			for _, ch := range chosenOldDirs {
+				if isUnder(oldDir, ch) || isUnder(ch, oldDir) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			if !isDirRenameSafe(oldDir, newDir) {
+				continue
+			}
+
+			dirRenames = append(dirRenames, protocol.RenameFile{
+				Kind:   "rename",
+				OldURI: protocol.DocumentUri(pathToURI(oldDir)),
+				NewURI: protocol.DocumentUri(pathToURI(newDir)),
+			})
+			chosenOldDirs = append(chosenOldDirs, oldDir)
+
+			for oldFile := range movedFiles {
+				if isUnder(oldFile, oldDir) {
+					coveredByDirRename[oldFile] = true
+				}
+			}
+		}
+	}
+
+	for _, pl := range plans {
+		if !pl.MoveFile {
+			continue
+		}
+		if filepath.Clean(pl.OldExp) == filepath.Clean(pl.NewExp) {
+			continue
+		}
+		if coveredByDirRename[filepath.Clean(pl.OldExp)] {
 			continue
 		}
 		documentChanges = append(documentChanges, protocol.RenameFile{
@@ -1641,6 +1795,10 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		}
 	}
 
+	for _, dr := range dirRenames {
+		documentChanges = append(documentChanges, dr)
+	}
+
 	// Add delete operations for empty directories
 	// We need to check from deepest to shallowest to handle nested empty dirs
 	dirsToCheck := make([]string, 0, len(oldDirs))
@@ -1652,15 +1810,6 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 	sort.Slice(dirsToCheck, func(i, j int) bool {
 		return strings.Count(dirsToCheck[i], string(filepath.Separator)) > strings.Count(dirsToCheck[j], string(filepath.Separator))
 	})
-
-	// Build a set of PSR-4 root directories to avoid deleting them
-	psr4Roots := make(map[string]bool)
-	for _, m := range mappings {
-		for _, dir := range m.Dirs {
-			rootPath := filepath.Join(workspaceRoot, dir)
-			psr4Roots[filepath.Clean(rootPath)] = true
-		}
-	}
 
 	checkedDirs := make(map[string]bool)
 	for _, dir := range dirsToCheck {
@@ -1763,11 +1912,8 @@ func buildMoveClassWorkspaceEdit(
 
 	defContent, err := readContent(oldDefinitionFile)
 	if err == nil {
-		nsRe := regexp.MustCompile(`(?m)^\s*namespace\s+([^;{]+)([;{])`)
-		loc := nsRe.FindSubmatchIndex(defContent)
-		if len(loc) >= 6 {
-			start := loc[2]
-			end := loc[3]
+		start, end, ok := analysis.ExtractNamespaceNameByteRange(defContent)
+		if ok {
 			before := defContent[:start]
 			line := bytes.Count(before, []byte("\n"))
 			col := start
@@ -1888,83 +2034,12 @@ func buildMoveClassWorkspaceEdit(
 		if err != nil {
 			return
 		}
-		useLineRe := regexp.MustCompile(`(?m)^\s*use\s+([^;]+);`)
-		matches := useLineRe.FindAllSubmatchIndex(content, -1)
-		if len(matches) == 0 {
-			return
-		}
 		oldNS := namespaceOf(oldFullName)
 		newNS := namespaceOf(newFullName)
-		short := shortSymbolName(oldFullName)
 
-		for _, m := range matches {
-			if len(m) < 4 {
-				continue
-			}
-			bodyStart := m[2]
-			bodyEnd := m[3]
-			body := string(content[bodyStart:bodyEnd])
-			body = strings.TrimPrefix(strings.TrimSpace(body), "\\")
-			i := strings.Index(body, "{")
-			j := strings.LastIndex(body, "}")
-			if i < 0 || j <= i {
-				continue
-			}
-			base := strings.TrimSpace(body[:i])
-			items := strings.TrimSpace(body[i+1 : j])
-			contains := false
-			for _, rawItem := range strings.Split(items, ",") {
-				item := strings.TrimSpace(rawItem)
-				if item == "" {
-					continue
-				}
-				namePart := item
-				if asIdx := strings.LastIndex(strings.ToLower(item), " as "); asIdx >= 0 {
-					namePart = strings.TrimSpace(item[:asIdx])
-				}
-				full := namePart
-				if base != "" {
-					full = strings.TrimSuffix(base, "\\") + "\\" + strings.TrimPrefix(namePart, "\\")
-				}
-				full = strings.TrimPrefix(full, "\\")
-				if full == oldFullName {
-					contains = true
-					break
-				}
-			}
-			if !contains {
-				continue
-			}
-			baseNorm := strings.TrimSuffix(base, "\\")
-			if baseNorm != oldNS {
-				continue
-			}
-			if !strings.Contains(items, short) {
-				continue
-			}
-
-			baseTrimmed := strings.TrimSpace(body[:i])
-			offStart := bodyStart + strings.Index(string(content[bodyStart:bodyEnd]), baseTrimmed)
-			if offStart < bodyStart {
-				continue
-			}
-			offEnd := offStart + len(baseTrimmed)
-
-			before := content[:offStart]
-			line := bytes.Count(before, []byte("\n"))
-			col := offStart
-			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
-				col = offStart - lastNL - 1
-			}
-			repl := newNS
-			if strings.HasSuffix(baseTrimmed, "\\") {
-				repl = repl + "\\"
-			}
-			r := protocol.Range{
-				Start: protocol.Position{Line: uint32(line), Character: uint32(col)},
-				End:   protocol.Position{Line: uint32(line), Character: uint32(col + (offEnd - offStart))},
-			}
-			addEdit(path, r, repl)
+		ranges := analysis.FindGroupUseBaseRanges(content, oldNS, oldFullName)
+		for _, rg := range ranges {
+			addReplaceOffsetEdit(path, rg[0], rg[1], newNS)
 		}
 	}
 
@@ -1981,14 +2056,8 @@ func buildMoveClassWorkspaceEdit(
 		if err != nil {
 			return
 		}
-		pat := `(?m)^\s*use\s+\\?` + regexp.QuoteMeta(definitionSymbol.Name) + `[ \t]*;[ \t]*(?:\r?\n|$)`
-		re := regexp.MustCompile(pat)
-		locs := re.FindAllIndex(content, -1)
+		locs := analysis.FindSimpleUseDeclarationByteRanges(content, definitionSymbol.Name)
 		for _, loc := range locs {
-			line := string(content[loc[0]:loc[1]])
-			if strings.Contains(strings.ToLower(line), " as ") {
-				continue
-			}
 			addDeleteLineEdit(path, loc[0], loc[1])
 		}
 	}
@@ -1997,40 +2066,9 @@ func buildMoveClassWorkspaceEdit(
 		if err != nil {
 			return
 		}
-		pat := `(?m)^([ \t]*use\s+\\?)` + regexp.QuoteMeta(definitionSymbol.Name) + `([ \t]*)(;[ \t]*(?:\r?\n|$))`
-		re := regexp.MustCompile(pat)
-		locs := re.FindAllSubmatchIndex(content, -1)
+		locs := analysis.FindUseClauseNameRanges(content, definitionSymbol.Name)
 		for _, loc := range locs {
-			if len(loc) < 8 {
-				continue
-			}
-			// Replace the matched FQN portion between group1 end and group2 start
-			fqnStart := loc[3]
-			fqnEnd := loc[4]
-			if fqnStart < 0 || fqnEnd < fqnStart {
-				continue
-			}
-			addReplaceOffsetEdit(path, fqnStart, fqnEnd, newFullName)
-		}
-	}
-	updateAliasedUse := func(path string) {
-		content, err := readContent(path)
-		if err != nil {
-			return
-		}
-		pat := `(?m)^([ \t]*use\s+\\?)` + regexp.QuoteMeta(definitionSymbol.Name) + `([ \t]+as[ \t]+[^;]+)([ \t]*)(;[ \t]*(?:\r?\n|$))`
-		re := regexp.MustCompile(pat)
-		locs := re.FindAllSubmatchIndex(content, -1)
-		for _, loc := range locs {
-			if len(loc) < 10 {
-				continue
-			}
-			fqnStart := loc[3]
-			fqnEnd := loc[4]
-			if fqnStart < 0 || fqnEnd < fqnStart {
-				continue
-			}
-			addReplaceOffsetEdit(path, fqnStart, fqnEnd, newFullName)
+			addReplaceOffsetEdit(path, loc[0], loc[1], newFullName)
 		}
 	}
 	updateFullyQualified := func(path string) {
@@ -2038,11 +2076,9 @@ func buildMoveClassWorkspaceEdit(
 		if err != nil {
 			return
 		}
-		pat := `\\` + regexp.QuoteMeta(definitionSymbol.Name)
-		re := regexp.MustCompile(pat)
-		locs := re.FindAllIndex(content, -1)
+		locs := analysis.FindFullyQualifiedNameRanges(content, definitionSymbol.Name)
 		for _, loc := range locs {
-			addReplaceOffsetEdit(path, loc[0]+1, loc[1], newFullName)
+			addReplaceOffsetEdit(path, loc[0], loc[1], newFullName)
 		}
 	}
 
@@ -2053,7 +2089,6 @@ func buildMoveClassWorkspaceEdit(
 	}
 	for path := range affected {
 		updateSimpleUse(path)
-		updateAliasedUse(path)
 		updateFullyQualified(path)
 		ensureGroupUseEdits(path)
 		deleteRedundantUse(path)
@@ -2090,7 +2125,8 @@ func buildMoveClassWorkspaceEdit(
 			lineEnd = start + lineEnd
 		}
 		lineText := string(content[lineStart:lineEnd])
-		if regexp.MustCompile(`^\s*use\b`).MatchString(lineText) {
+		_ = lineText
+		if analysis.IsOffsetInsideUseDeclaration(content, start) {
 			continue
 		}
 		if inTargetNamespace {
@@ -2150,6 +2186,54 @@ func buildMoveClassWorkspaceEdit(
 			OldURI: protocol.DocumentUri(pathToURI(oldDefinitionFile)),
 			NewURI: protocol.DocumentUri(pathToURI(newDefinitionFile)),
 		})
+
+		mappings, err := parsePSR4Mappings(workspaceRoot)
+		if err == nil {
+			psr4Roots := make(map[string]bool)
+			for _, m := range mappings {
+				for _, dir := range m.Dirs {
+					rootPath := filepath.Join(workspaceRoot, dir)
+					psr4Roots[filepath.Clean(rootPath)] = true
+				}
+			}
+
+			movedFileName := filepath.Base(oldDefinitionFile)
+			curDir := filepath.Dir(oldDefinitionFile)
+			for curDir != "" && curDir != "." && curDir != workspaceRoot {
+				if psr4Roots[filepath.Clean(curDir)] {
+					break
+				}
+
+				entries, err := os.ReadDir(curDir)
+				if err != nil {
+					break
+				}
+				isEmptyAfterMove := true
+				for _, e := range entries {
+					if e.Name() == movedFileName {
+						continue
+					}
+					// Any other entry means directory will not be empty.
+					isEmptyAfterMove = false
+					break
+				}
+
+				if !isEmptyAfterMove {
+					break
+				}
+
+				documentChanges = append(documentChanges, protocol.DeleteFile{
+					Kind: "delete",
+					URI:  protocol.DocumentUri(pathToURI(curDir)),
+					Options: &protocol.DeleteFileOptions{
+						Recursive:         boolPtr(false),
+						IgnoreIfNotExists: boolPtr(true),
+					},
+				})
+
+				curDir = filepath.Dir(curDir)
+			}
+		}
 	}
 
 	if len(documentChanges) == 0 {

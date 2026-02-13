@@ -53,8 +53,10 @@ class TestClass
 		t.Fatalf("Failed to create test file: %v", err)
 	}
 
+	uri := protocol.DocumentUri("file://" + testFile)
+
 	// Test position on namespace
-	namespace, err := GetNamespaceAtPosition(testFile, 2, 10) // Line 2, character 10 (on "namespace")
+	namespace, err := GetNamespaceAtPosition(uri, testFile, 2, 10) // Line 2, character 10 (on "namespace")
 	if err != nil {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
@@ -63,7 +65,7 @@ class TestClass
 	}
 
 	// Test position on namespace name
-	namespace, err = GetNamespaceAtPosition(testFile, 2, 20) // Line 2, character 20 (on namespace name)
+	namespace, err = GetNamespaceAtPosition(uri, testFile, 2, 20) // Line 2, character 20 (on namespace name)
 	if err != nil {
 		t.Fatalf("Expected no error, got: %v", err)
 	}
@@ -72,7 +74,7 @@ class TestClass
 	}
 
 	// Test position not on namespace
-	_, err = GetNamespaceAtPosition(testFile, 4, 5) // Line 4, character 5 (on class)
+	_, err = GetNamespaceAtPosition(uri, testFile, 4, 5) // Line 4, character 5 (on class)
 	if err == nil {
 		t.Fatal("Expected error for position not on namespace")
 	}

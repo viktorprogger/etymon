@@ -118,3 +118,97 @@ function helper(): void {
 		t.Fatalf("expected function symbol for App\\Support\\helper")
 	}
 }
+
+func TestExtractNamespaceAndAliases_TreeSitter(t *testing.T) {
+	src := []byte(`<?php
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use App\Contracts\HasName as NameContract;
+use App\Foo\{Bar, Baz as Qux};
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+	t.Logf("AST: %s", doc.Tree.RootNode().ToSexp())
+
+	info := ExtractNamespaceAndAliases(src)
+	if info == nil {
+		t.Fatalf("expected namespace info")
+	}
+	if info.Namespace != "App\\Models" {
+		t.Fatalf("unexpected namespace: %q", info.Namespace)
+	}
+
+	if got := info.Aliases["Model"]; got != "Illuminate\\Database\\Eloquent\\Model" {
+		t.Fatalf("unexpected alias Model -> %q", got)
+	}
+	if got := info.Aliases["NameContract"]; got != "App\\Contracts\\HasName" {
+		t.Fatalf("unexpected alias NameContract -> %q", got)
+	}
+	if got := info.Aliases["Bar"]; got != "App\\Foo\\Bar" {
+		t.Fatalf("unexpected alias Bar -> %q", got)
+	}
+	if got := info.Aliases["Qux"]; got != "App\\Foo\\Baz" {
+		t.Fatalf("unexpected alias Qux -> %q", got)
+	}
+}
+
+func TestExtractFirstClassLikeName(t *testing.T) {
+	src := []byte(`<?php
+namespace A;
+
+trait T {}
+
+class C {}
+`)
+
+	name := ExtractFirstClassLikeName(src)
+	if name != "T" {
+		t.Fatalf("unexpected first class-like name: %q", name)
+	}
+}
+
+func TestExtractNamespaceNameByteRange(t *testing.T) {
+	src := []byte("<?php\n\nnamespace App\\Models;\n\nclass X {}\n")
+
+	start, end, ok := ExtractNamespaceNameByteRange(src)
+	if !ok {
+		t.Fatalf("expected range")
+	}
+	if start < 0 || end <= start || end > len(src) {
+		t.Fatalf("invalid range: %d..%d", start, end)
+	}
+	if got := string(src[start:end]); got != "App\\Models" {
+		t.Fatalf("unexpected namespace text: %q", got)
+	}
+}
+
+func TestFindNamespaceBaseReplacements(t *testing.T) {
+	src := []byte("<?php\n" +
+		"namespace App\\Foo\\Bar;\n" +
+		"use App\\Foo\\Baz;\n" +
+		"use App\\Foo\\Qux as QQ;\n" +
+		"use App\\Foo\\{A, B as C};\n" +
+		"$x = \\App\\Foo\\Bar\\Z::class;\n")
+
+	locs := FindNamespaceBaseReplacements(src, "App\\Foo")
+	if len(locs) == 0 {
+		t.Fatalf("expected replacements")
+	}
+
+	for _, loc := range locs {
+		if loc[0] < 0 || loc[1] <= loc[0] || loc[1] > len(src) {
+			t.Fatalf("invalid loc: %#v", loc)
+		}
+		if got := string(src[loc[0]:loc[1]]); got != "App\\Foo" {
+			t.Fatalf("unexpected match: %q", got)
+		}
+	}
+}

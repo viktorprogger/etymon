@@ -1,10 +1,10 @@
 package analysis
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"log"
-	"regexp"
 	"strings"
 	"sync"
 	"unsafe"
@@ -35,6 +35,562 @@ type Symbol struct {
 	Interfaces []string
 	Range      Range
 	FilePath   string
+}
+
+func IsOffsetInsideUseDeclaration(content []byte, offset int) bool {
+	if len(content) == 0 || offset < 0 || offset > len(content) {
+		return false
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return false
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return false
+	}
+
+	found := false
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			r := n.Range()
+			start := int(r.StartByte)
+			end := int(r.EndByte)
+			if start <= offset && offset <= end {
+				found = true
+				return
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+			if found {
+				return
+			}
+		}
+	}
+
+	walk(root)
+	return found
+}
+
+func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
+	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
+	if len(content) == 0 || fullName == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 8)
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_clause" {
+			nameNode := n.ChildByFieldName("name")
+			if nameNode == nil {
+				for i := uint(0); i < n.NamedChildCount(); i++ {
+					c := n.NamedChild(i)
+					if c == nil {
+						continue
+					}
+					if c.Kind() == "qualified_name" || c.Kind() == "name" || c.Kind() == "namespace_name" {
+						nameNode = c
+						break
+					}
+				}
+			}
+			if nameNode != nil {
+				text := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
+				if text == fullName {
+					r := nameNode.Range()
+					start := int(r.StartByte)
+					end := int(r.EndByte)
+					if start >= 0 && end >= start && end <= len(content) {
+						if start < len(content) && content[start] == '\\' {
+							start++
+						}
+						// Use the matched text length for stability; EndByte can be inconsistent on some nodes.
+						stableEnd := start + len(fullName)
+						if stableEnd <= len(content) {
+							out = append(out, [2]int{start, stableEnd})
+						}
+					}
+				}
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+func FindSimpleUseDeclarationByteRanges(content []byte, fullName string) [][2]int {
+	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
+	if len(content) == 0 || fullName == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 4)
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			var clause *treesitter.Node
+			var group *treesitter.Node
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "namespace_use_group" {
+					group = c
+				}
+				if c.Kind() == "namespace_use_clause" {
+					clause = c
+				}
+			}
+			if group != nil || clause == nil {
+				goto children
+			}
+			if clause.ChildByFieldName("alias") != nil {
+				goto children
+			}
+			nameNode := clause.ChildByFieldName("name")
+			if nameNode == nil {
+				for i := uint(0); i < clause.NamedChildCount(); i++ {
+					c := clause.NamedChild(i)
+					if c == nil {
+						continue
+					}
+					if c.Kind() == "qualified_name" || c.Kind() == "name" || c.Kind() == "namespace_name" {
+						nameNode = c
+						break
+					}
+				}
+			}
+			if nameNode != nil {
+				text := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
+				if text == fullName {
+					r := n.Range()
+					start := int(r.StartByte)
+					end := int(r.EndByte)
+					if start >= 0 && end >= start && end <= len(content) {
+						for end < len(content) {
+							if content[end] == '\n' {
+								end++
+								break
+							}
+							if content[end] == '\r' {
+								end++
+								continue
+							}
+							break
+						}
+						out = append(out, [2]int{start, end})
+					}
+				}
+			}
+		}
+	children:
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+func FindGroupUseBaseRanges(content []byte, oldNS string, fullName string) [][2]int {
+	oldNS = strings.TrimPrefix(strings.TrimSpace(oldNS), "\\")
+	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
+	if len(content) == 0 || oldNS == "" || fullName == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 4)
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			var baseNode *treesitter.Node
+			var group *treesitter.Node
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "namespace_use_group" {
+					group = c
+				}
+				if baseNode == nil && (c.Kind() == "namespace_name" || c.Kind() == "qualified_name") {
+					baseNode = c
+				}
+			}
+			if group == nil || baseNode == nil {
+				goto children
+			}
+			baseText := strings.TrimPrefix(strings.TrimSpace(nodeText(baseNode, content)), "\\")
+			if baseText != oldNS {
+				goto children
+			}
+			contains := false
+			for i := uint(0); i < group.NamedChildCount(); i++ {
+				clause := group.NamedChild(i)
+				if clause == nil || clause.Kind() != "namespace_use_clause" {
+					continue
+				}
+				nameNode := clause.ChildByFieldName("name")
+				if nameNode == nil {
+					for j := uint(0); j < clause.NamedChildCount(); j++ {
+						c := clause.NamedChild(j)
+						if c == nil {
+							continue
+						}
+						if c.Kind() == "qualified_name" || c.Kind() == "name" {
+							nameNode = c
+							break
+						}
+					}
+				}
+				nameText := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
+				if nameText == "" {
+					continue
+				}
+				full := strings.TrimSuffix(baseText, "\\") + "\\" + strings.TrimPrefix(nameText, "\\")
+				full = strings.TrimPrefix(full, "\\")
+				if full == fullName {
+					contains = true
+					break
+				}
+			}
+			if contains {
+				r := baseNode.Range()
+				start := int(r.StartByte)
+				end := int(r.EndByte)
+				if start >= 0 && end >= start && end <= len(content) {
+					if start < len(content) && content[start] == '\\' {
+						start++
+					}
+					out = append(out, [2]int{start, end})
+				}
+			}
+		}
+	children:
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+func FindFullyQualifiedNameRanges(content []byte, fullName string) [][2]int {
+	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
+	if len(content) == 0 || fullName == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	seen := map[[2]int]struct{}{}
+	out := make([][2]int, 0, 16)
+	add := func(start, end int) {
+		if start < 0 || end < start || end > len(content) {
+			return
+		}
+		key := [2]int{start, end}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+
+	matchNode := func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		r := n.Range()
+		nStart := int(r.StartByte)
+		nEnd := int(r.EndByte)
+		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
+			return
+		}
+		text := bytesToString(content[nStart:nEnd])
+		if !strings.HasPrefix(text, "\\") {
+			return
+		}
+		if 1+len(fullName) > len(text) {
+			return
+		}
+		if text[1:1+len(fullName)] != fullName {
+			return
+		}
+		if 1+len(fullName) < len(text) {
+			next := text[1+len(fullName)]
+			if next == '\\' {
+				return
+			}
+		}
+		add(nStart+1, nStart+1+len(fullName))
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "qualified_name" || n.Kind() == "namespace_name" {
+			matchNode(n)
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
+	info := &NamespaceInfo{Aliases: make(map[string]string)}
+	if doc == nil || doc.Tree == nil {
+		return info
+	}
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return info
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+
+		switch n.Kind() {
+		case "namespace_definition":
+			if info.Namespace == "" {
+				nameNode := n.ChildByFieldName("name")
+				if nameNode != nil {
+					info.Namespace = strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, doc.Content), "\\"))
+				}
+			}
+		case "namespace_use_declaration":
+			extractUseAliasesFromUseDeclaration(n, doc.Content, info.Aliases)
+		}
+
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			child := n.NamedChild(i)
+			walk(child)
+		}
+	}
+
+	walk(root)
+	return info
+}
+
+func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byte, out map[string]string) {
+	if useDecl == nil {
+		return
+	}
+
+	groupBase := ""
+	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
+		c := useDecl.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+			groupBase = strings.TrimSpace(strings.TrimPrefix(nodeText(c, content), "\\"))
+			break
+		}
+	}
+
+	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
+		child := useDecl.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		switch child.Kind() {
+		case "namespace_use_clause":
+			extractUseAliasFromUseClause(child, content, out, "")
+		case "namespace_use_group":
+			baseNode := child.ChildByFieldName("prefix")
+			if baseNode == nil {
+				baseNode = child.ChildByFieldName("name")
+			}
+			if baseNode == nil {
+				for j := uint(0); j < child.NamedChildCount(); j++ {
+					c := child.NamedChild(j)
+					if c == nil {
+						continue
+					}
+					if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+						baseNode = c
+						break
+					}
+				}
+			}
+			base := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
+			if base == "" {
+				base = groupBase
+			}
+			for j := uint(0); j < child.NamedChildCount(); j++ {
+				clause := child.NamedChild(j)
+				if clause == nil {
+					continue
+				}
+				if clause.Kind() == "namespace_use_clause" {
+					extractUseAliasFromUseClause(clause, content, out, base)
+				}
+			}
+		}
+	}
+}
+
+func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out map[string]string, basePrefix string) {
+	if clause == nil {
+		return
+	}
+
+	nameNode := clause.ChildByFieldName("name")
+	aliasNode := clause.ChildByFieldName("alias")
+	if nameNode == nil {
+		for i := uint(0); i < clause.NamedChildCount(); i++ {
+			c := clause.NamedChild(i)
+			if c == nil {
+				continue
+			}
+			if c.Kind() == "qualified_name" || c.Kind() == "name" {
+				nameNode = c
+				break
+			}
+		}
+	}
+	if aliasNode == nil {
+		for i := uint(0); i < clause.NamedChildCount(); i++ {
+			c := clause.NamedChild(i)
+			if c == nil {
+				continue
+			}
+			if c.Kind() == "name" && c != nameNode {
+				aliasNode = c
+				break
+			}
+		}
+	}
+
+	full := strings.TrimSpace(nodeText(nameNode, content))
+	full = strings.TrimPrefix(full, "\\")
+	if basePrefix != "" {
+		full = strings.TrimSuffix(basePrefix, "\\") + "\\" + strings.TrimPrefix(full, "\\")
+		full = strings.TrimPrefix(full, "\\")
+	}
+	if full == "" {
+		return
+	}
+
+	alias := strings.TrimSpace(nodeText(aliasNode, content))
+	if alias == "" {
+		parts := strings.Split(full, "\\")
+		alias = parts[len(parts)-1]
+	}
+	if alias == "" {
+		return
+	}
+	out[alias] = full
+}
+
+func extractFirstClassLikeNameFromDoc(doc *Document) string {
+	if doc == nil || doc.Tree == nil {
+		return ""
+	}
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return ""
+	}
+
+	var found string
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found != "" {
+			return
+		}
+		switch n.Kind() {
+		case "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration":
+			nameNode := n.ChildByFieldName("name")
+			found = strings.TrimSpace(nodeText(nameNode, doc.Content))
+			return
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+			if found != "" {
+				return
+			}
+		}
+	}
+
+	walk(root)
+	return found
 }
 
 type Range struct {
@@ -68,9 +624,6 @@ var (
 	kindName                 uint16
 	kindNamespaceUseDecl     uint16
 	kindNamespaceUseClause   uint16
-
-	namespaceRegex = regexp.MustCompile(`namespace\s+([^;{]+)`)
-	useLineRegex   = regexp.MustCompile(`(?m)^\s*use\s+([^;]+);`)
 )
 
 func initKindIDs() {
@@ -118,88 +671,174 @@ func initQueries() error {
 }
 
 func buildNamespaceInfoFromContent(content []byte) *NamespaceInfo {
-	info := &NamespaceInfo{
-		Aliases: make(map[string]string),
+	if len(content) == 0 {
+		return &NamespaceInfo{Aliases: map[string]string{}}
 	}
 
-	if matches := namespaceRegex.FindSubmatch(content); len(matches) > 1 {
-		info.Namespace = strings.TrimSpace(string(matches[1]))
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return &NamespaceInfo{Aliases: map[string]string{}}
 	}
+	defer doc.Tree.Close()
 
-	for alias, fullName := range extractUseAliases(bytesToString(content)) {
-		info.Aliases[alias] = fullName
-	}
-
-	return info
-}
-
-func extractUseAliases(content string) map[string]string {
-	out := map[string]string{}
-
-	matches := useLineRegex.FindAllStringSubmatch(content, -1)
-	for _, match := range matches {
-		if len(match) < 2 {
-			continue
-		}
-		body := strings.TrimSpace(match[1])
-		if body == "" {
-			continue
-		}
-		body = strings.TrimPrefix(body, "\\")
-
-		if i := strings.Index(body, "{"); i >= 0 {
-			j := strings.LastIndex(body, "}")
-			if j > i {
-				base := strings.TrimSpace(body[:i])
-				items := strings.TrimSpace(body[i+1 : j])
-				for _, rawItem := range strings.Split(items, ",") {
-					item := strings.TrimSpace(rawItem)
-					if item == "" {
-						continue
-					}
-					namePart := item
-					aliasPart := ""
-					if asIdx := strings.LastIndex(strings.ToLower(item), " as "); asIdx >= 0 {
-						namePart = strings.TrimSpace(item[:asIdx])
-						aliasPart = strings.TrimSpace(item[asIdx+4:])
-					}
-
-					full := namePart
-					if base != "" {
-						full = strings.TrimSuffix(base, "\\") + "\\" + strings.TrimPrefix(namePart, "\\")
-					}
-					full = strings.TrimPrefix(full, "\\")
-					alias := aliasPart
-					if alias == "" {
-						parts := strings.Split(full, "\\")
-						alias = parts[len(parts)-1]
-					}
-					out[alias] = full
-				}
-				continue
-			}
-		}
-
-		namePart := body
-		aliasPart := ""
-		if asIdx := strings.LastIndex(strings.ToLower(body), " as "); asIdx >= 0 {
-			namePart = strings.TrimSpace(body[:asIdx])
-			aliasPart = strings.TrimSpace(body[asIdx+4:])
-		}
-		namePart = strings.TrimPrefix(namePart, "\\")
-		alias := aliasPart
-		if alias == "" {
-			parts := strings.Split(namePart, "\\")
-			alias = parts[len(parts)-1]
-		}
-		out[alias] = namePart
-	}
-
-	return out
+	return buildNamespaceInfoFromDoc(doc)
 }
 
 func ExtractNamespaceAndAliases(content []byte) *NamespaceInfo {
 	return buildNamespaceInfoFromContent(content)
+}
+
+func ExtractNamespaceNameByteRange(content []byte) (int, int, bool) {
+	if len(content) == 0 {
+		return 0, 0, false
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return 0, 0, false
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return 0, 0, false
+	}
+
+	var start, end int
+	var found bool
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind() == "namespace_definition" {
+			nameNode := n.ChildByFieldName("name")
+			if nameNode != nil {
+				r := nameNode.Range()
+				start = int(r.StartByte)
+				end = int(r.EndByte)
+				found = start >= 0 && end >= start && end <= len(content)
+			}
+			return
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+			if found {
+				return
+			}
+		}
+	}
+
+	walk(root)
+	return start, end, found
+}
+
+func FindNamespaceBaseReplacements(content []byte, oldBase string) [][2]int {
+	oldBase = strings.Trim(oldBase, "\\")
+	if len(content) == 0 || oldBase == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	seen := map[[2]int]struct{}{}
+	out := make([][2]int, 0, 16)
+	add := func(start, end int) {
+		if start < 0 || end < start || end > len(content) {
+			return
+		}
+		key := [2]int{start, end}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+
+	matchNode := func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		r := n.Range()
+		nStart := int(r.StartByte)
+		nEnd := int(r.EndByte)
+		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
+			return
+		}
+		text := bytesToString(content[nStart:nEnd])
+		baseStart := 0
+		if strings.HasPrefix(text, "\\") {
+			baseStart = 1
+		}
+		if baseStart+len(oldBase) > len(text) {
+			return
+		}
+		if text[baseStart:baseStart+len(oldBase)] != oldBase {
+			return
+		}
+		if baseStart+len(oldBase) < len(text) {
+			next := text[baseStart+len(oldBase)]
+			if next != '\\' {
+				return
+			}
+		}
+		add(nStart+baseStart, nStart+baseStart+len(oldBase))
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+
+		switch n.Kind() {
+		case "namespace_definition":
+			nameNode := n.ChildByFieldName("name")
+			matchNode(nameNode)
+		case "namespace_use_declaration":
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+					matchNode(c)
+				}
+			}
+		case "qualified_name", "namespace_name":
+			matchNode(n)
+		}
+
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+func ExtractFirstClassLikeName(content []byte) string {
+	if len(content) == 0 {
+		return ""
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return ""
+	}
+	defer doc.Tree.Close()
+
+	return extractFirstClassLikeNameFromDoc(doc)
 }
 
 func bytesToString(b []byte) string {
@@ -238,7 +877,7 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		return nil, fmt.Errorf("document tree is nil")
 	}
 
-	nsInfo := buildNamespaceInfoFromContent(doc.Content)
+	nsInfo := buildNamespaceInfoFromDoc(doc)
 	qc := queryCursorPool.Get().(*treesitter.QueryCursor)
 	defer queryCursorPool.Put(qc)
 
