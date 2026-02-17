@@ -717,6 +717,10 @@ func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error)
 	return i.storage.FindSymbolByName(symbolName)
 }
 
+func (i *Indexer) FindClassLikeSymbolsByShortName(shortName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindClassLikeSymbolsByShortName(shortName)
+}
+
 func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
 	// First check if we're on a usage - if so, find the definition
 	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)

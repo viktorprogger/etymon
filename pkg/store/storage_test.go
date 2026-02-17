@@ -189,3 +189,75 @@ func TestFindSymbolsByFile(t *testing.T) {
 		t.Errorf("Expected 0 symbols for nonexistent file, got %d", len(result))
 	}
 }
+
+func TestFindClassLikeSymbolsByShortName(t *testing.T) {
+	dbPath := "/tmp/test_find_by_short_name.db"
+	defer os.Remove(dbPath)
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "App\\A",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: "/test/a.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+		{
+			Name:     "App\\B",
+			Kind:     analysis.SymbolKindInterface,
+			FilePath: "/test/b.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+		{
+			Name:     "App\\Foo",
+			Kind:     analysis.SymbolKindTrait,
+			FilePath: "/test/foo.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+		{
+			Name:     "App\\Ignored",
+			Kind:     analysis.SymbolKindMethod,
+			FilePath: "/test/ignored.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("Failed to index symbols: %v", err)
+	}
+
+	res, err := storage.FindClassLikeSymbolsByShortName("A")
+	if err != nil {
+		t.Fatalf("FindClassLikeSymbolsByShortName returned error: %v", err)
+	}
+	if len(res) != 1 {
+		t.Fatalf("Expected 1 result for A, got %d", len(res))
+	}
+	if res[0].Name != "App\\A" {
+		t.Fatalf("Expected App\\A, got %q", res[0].Name)
+	}
+
+	res, err = storage.FindClassLikeSymbolsByShortName("B")
+	if err != nil {
+		t.Fatalf("FindClassLikeSymbolsByShortName returned error: %v", err)
+	}
+	if len(res) != 1 {
+		t.Fatalf("Expected 1 result for B, got %d", len(res))
+	}
+	if res[0].Name != "App\\B" {
+		t.Fatalf("Expected App\\B, got %q", res[0].Name)
+	}
+
+	res, err = storage.FindClassLikeSymbolsByShortName("")
+	if err != nil {
+		t.Fatalf("FindClassLikeSymbolsByShortName returned error: %v", err)
+	}
+	if len(res) != 0 {
+		t.Fatalf("Expected 0 results for empty short name, got %d", len(res))
+	}
+}

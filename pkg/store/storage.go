@@ -61,6 +61,38 @@ type UsageInfo struct {
 	EndCol     int
 }
 
+func (s *Storage) FindClassLikeSymbolsByShortName(shortName string) ([]SymbolInfo, error) {
+	shortName = strings.TrimSpace(shortName)
+	if shortName == "" {
+		return nil, nil
+	}
+
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols
+		WHERE (name = ? OR name LIKE ?)
+		AND kind IN ('class', 'interface', 'trait', 'enum')
+		ORDER BY name
+	`
+
+	rows, err := s.db.Query(query, shortName, "%\\"+shortName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SymbolInfo
+	for rows.Next() {
+		var sym SymbolInfo
+		if err := rows.Scan(&sym.ID, &sym.Name, &sym.Kind, &sym.FilePath, &sym.Line, &sym.Col, &sym.EndLine, &sym.EndCol, &sym.ParentName); err != nil {
+			return nil, err
+		}
+		out = append(out, sym)
+	}
+
+	return out, nil
+}
+
 func NewStorage(dbPath string) (*Storage, error) {
 	db, err := sql.Open("sqlite3", dbPath+"?cache=shared&mode=rwc")
 	if err != nil {

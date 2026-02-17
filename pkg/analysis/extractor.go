@@ -5,6 +5,8 @@ import (
 	"embed"
 	"fmt"
 	"log"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"unsafe"
@@ -142,6 +144,234 @@ func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
 	}
 
 	walk(root)
+	return out
+}
+
+type SimpleUseDeclaration struct {
+	FullName string
+	Alias    string
+	Start    int
+	End      int
+}
+
+func FindSimpleUseDeclarations(content []byte) []SimpleUseDeclaration {
+	if len(content) == 0 {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	seen := map[string]struct{}{}
+	out := make([]SimpleUseDeclaration, 0, 16)
+	add := func(fullName, alias string, start, end int) {
+		if fullName == "" || alias == "" {
+			return
+		}
+		key := fullName + "|" + alias
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, SimpleUseDeclaration{FullName: fullName, Alias: alias, Start: start, End: end})
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			extractSimpleUseDeclarationsFromUseDeclaration(n, content, add)
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+func extractSimpleUseDeclarationsFromUseDeclaration(useDecl *treesitter.Node, content []byte, add func(fullName, alias string, start, end int)) {
+	if useDecl == nil {
+		return
+	}
+
+	// Skip group-use declarations
+	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
+		c := useDecl.NamedChild(i)
+		if c != nil && c.Kind() == "namespace_use_group" {
+			return
+		}
+	}
+
+	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
+		child := useDecl.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		if child.Kind() == "namespace_use_clause" {
+			extractSimpleUseFromClause(child, content, add)
+		}
+	}
+}
+
+func extractSimpleUseFromClause(clause *treesitter.Node, content []byte, add func(fullName, alias string, start, end int)) {
+	if clause == nil {
+		return
+	}
+
+	nameNode := clause.ChildByFieldName("name")
+	aliasNode := clause.ChildByFieldName("alias")
+	if nameNode == nil {
+		for i := uint(0); i < clause.NamedChildCount(); i++ {
+			c := clause.NamedChild(i)
+			if c != nil && (c.Kind() == "qualified_name" || c.Kind() == "name") {
+				nameNode = c
+				break
+			}
+		}
+	}
+	if aliasNode == nil {
+		for i := uint(0); i < clause.NamedChildCount(); i++ {
+			c := clause.NamedChild(i)
+			if c != nil && c.Kind() == "name" && c != nameNode {
+				aliasNode = c
+				break
+			}
+		}
+	}
+
+	full := strings.TrimSpace(nodeText(nameNode, content))
+	full = strings.TrimPrefix(full, "\\")
+	if full == "" {
+		return
+	}
+
+	alias := strings.TrimSpace(nodeText(aliasNode, content))
+	if alias == "" {
+		parts := strings.Split(full, "\\")
+		alias = parts[len(parts)-1]
+	}
+
+	r := clause.Range()
+	add(full, alias, int(r.StartByte), int(r.EndByte))
+}
+
+func FindUseInsertionOffset(content []byte) int {
+	if len(content) == 0 {
+		return 0
+	}
+
+	decls := FindSimpleUseDeclarations(content)
+	if len(decls) > 0 {
+		last := decls[len(decls)-1]
+		if last.End >= 0 && last.End <= len(content) {
+			return last.End
+		}
+	}
+
+	start, end, ok := ExtractNamespaceNameByteRange(content)
+	if ok {
+		if end >= 0 && end <= len(content) {
+			off := end
+			for off < len(content) {
+				b := content[off]
+				if b == '\n' {
+					off++
+					break
+				}
+				if b == '\r' {
+					off++
+					continue
+				}
+				off++
+			}
+			return off
+		}
+	}
+
+	_ = start
+	return 0
+}
+
+var classLikeNameRe = regexp.MustCompile(`^[A-Z][A-Za-z0-9_]*$`)
+
+func ExtractUnqualifiedNames(content []byte) []string {
+	if len(content) == 0 {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 32)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if !classLikeNameRe.MatchString(s) {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		r := n.Range()
+		start := int(r.StartByte)
+		if start >= 0 && start <= len(content) {
+			if IsOffsetInsideUseDeclaration(content, start) {
+				return
+			}
+		}
+
+		if n.Kind() == "name" {
+			parent := n.Parent()
+			if parent != nil && parent.Kind() == "namespace_definition" {
+				goto children
+			}
+			text := nodeText(n, content)
+			if strings.Contains(text, "\\") || strings.HasPrefix(text, "\\") {
+				goto children
+			}
+			add(text)
+		}
+
+	children:
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	sort.Strings(out)
 	return out
 }
 
@@ -504,6 +734,328 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 				}
 			}
 		}
+	}
+}
+
+// UseKind distinguishes between class, function, and constant uses.
+type UseKind int
+
+const (
+	UseKindClass UseKind = iota
+	UseKindFunction
+	UseKindConstant
+)
+
+// UnqualifiedName represents a short name used in code with its kind and context.
+type UnqualifiedName struct {
+	Name  string
+	Kind  UseKind
+	Alias string // if present in use statement
+}
+
+// UseDeclaration represents a parsed use declaration (simple or group).
+type UseDeclaration struct {
+	Kind       UseKind // class/function/constant
+	IsGroup    bool
+	BasePrefix string // for group-use, e.g. "Some\Ns"
+	Members    []UseMember
+	Range      [2]int // byte range of the entire declaration
+}
+
+// UseMember is a single member inside a use declaration.
+type UseMember struct {
+	FullName string // e.g. "Some\Ns\Foo"
+	Alias    string // e.g. "Foo" or "Bar"
+	Range    [2]int // byte range of this member (for group members)
+}
+
+// ExtractUnqualifiedNamesWithKind extracts all unqualified class-like, function, and constant names from content,
+// distinguishing their kind (class/function/constant) and context (use function/use const).
+func ExtractUnqualifiedNamesWithKind(content []byte) []UnqualifiedName {
+	if len(content) == 0 {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	seen := map[string]struct{}{}
+	out := make([]UnqualifiedName, 0, 32)
+	add := func(name string, kind UseKind) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		// For functions and constants, don't require class-like naming
+		if kind == UseKindClass && !classLikeNameRe.MatchString(name) {
+			return
+		}
+		key := name + string(rune(kind+'0'))
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, UnqualifiedName{Name: name, Kind: kind})
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		r := n.Range()
+		start := int(r.StartByte)
+		if start >= 0 && start <= len(content) {
+			if IsOffsetInsideUseDeclaration(content, start) {
+				goto children
+			}
+		}
+
+		switch n.Kind() {
+		case "name":
+			parent := n.Parent()
+			if parent != nil {
+				// Skip names in declarations
+				if parent.Kind() == "namespace_definition" ||
+					parent.Kind() == "class_declaration" ||
+					parent.Kind() == "interface_declaration" ||
+					parent.Kind() == "trait_declaration" ||
+					parent.Kind() == "enum_declaration" ||
+					parent.Kind() == "function_definition" ||
+					parent.Kind() == "method_declaration" {
+					goto children
+				}
+			}
+			text := nodeText(n, content)
+			if strings.Contains(text, "\\") || strings.HasPrefix(text, "\\") {
+				goto children
+			}
+
+			// Check context based on parent
+			if parent != nil {
+				switch parent.Kind() {
+				case "object_creation_expression": // new Foo()
+					add(text, UseKindClass)
+				case "function_call_expression": // foo()
+					add(text, UseKindFunction)
+				case "echo_statement": // echo FOO (when it's a name)
+					add(text, UseKindConstant)
+				case "assignment_expression": // $x = FOO (when right side is a name)
+					// Check if this name is the right side of assignment
+					if parent.ChildByFieldName("right") == n {
+						add(text, UseKindConstant)
+					}
+				case "scoped_call_expression": // Foo::method()
+					// Check if this name is the receiver (class part)
+					if parent.ChildByFieldName("name") == n {
+						add(text, UseKindClass)
+					}
+				case "scoped_property_access_expression": // Foo::$prop
+					// Check if this name is the receiver (class part)
+					if parent.ChildByFieldName("name") == n {
+						add(text, UseKindClass)
+					}
+				}
+			}
+		case "class_constant_access_expression":
+			// Handle class constants like Foo::BAR (excluding ::class)
+			// The AST has two name children: first is class, second is constant
+			if n.NamedChildCount() >= 2 {
+				// First name is the class
+				classNameNode := n.NamedChild(0)
+				if classNameNode != nil && classNameNode.Kind() == "name" {
+					classText := nodeText(classNameNode, content)
+					// Skip self, parent, static as they don't need imports
+					if classText == "self" || classText == "parent" || classText == "static" {
+						goto children
+					}
+					if !strings.Contains(classText, "\\") && !strings.HasPrefix(classText, "\\") {
+						add(classText, UseKindClass)
+					}
+				}
+				// Second name is the constant
+				constNameNode := n.NamedChild(1)
+				if constNameNode != nil && constNameNode.Kind() == "name" {
+					constText := nodeText(constNameNode, content)
+					if constText != "class" && !strings.Contains(constText, "\\") && !strings.HasPrefix(constText, "\\") {
+						// Only add constants that are not from self/parent/static
+						if classNameNode != nil && classNameNode.Kind() == "name" {
+							classText := nodeText(classNameNode, content)
+							if classText != "self" && classText != "parent" && classText != "static" {
+								add(constText, UseKindConstant)
+							}
+						}
+					}
+				}
+			}
+		}
+
+	children:
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+// FindUseDeclarations parses all use declarations in the file, distinguishing simple vs group and class/function/constant.
+func FindUseDeclarations(content []byte) []UseDeclaration {
+	if len(content) == 0 {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	var out []UseDeclaration
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			if decl := parseUseDeclaration(n, content); decl != nil {
+				out = append(out, *decl)
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+// parseUseDeclaration parses a single namespace_use_declaration node.
+func parseUseDeclaration(useDecl *treesitter.Node, content []byte) *UseDeclaration {
+	if useDecl == nil {
+		return nil
+	}
+
+	// Determine kind by looking for function/const keywords in the text content
+	// Sometimes they're not separate AST nodes, so check the text
+	declText := strings.ToLower(strings.TrimSpace(nodeText(useDecl, content)))
+	kind := UseKindClass
+	if strings.Contains(declText, "use function") {
+		kind = UseKindFunction
+	} else if strings.Contains(declText, "use const") {
+		kind = UseKindConstant
+	}
+
+	r := useDecl.Range()
+	decl := &UseDeclaration{
+		Kind:  kind,
+		Range: [2]int{int(r.StartByte), int(r.EndByte)},
+	}
+
+	// Check if this is a group use declaration and extract base prefix
+	hasGroup := false
+	var basePrefix string
+	var groupNode *treesitter.Node
+
+	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
+		c := useDecl.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		if c.Kind() == "namespace_use_group" {
+			hasGroup = true
+			groupNode = c
+		} else if c.Kind() == "namespace_name" {
+			// This is the base prefix for group use
+			basePrefix = strings.TrimSpace(strings.TrimPrefix(nodeText(c, content), "\\"))
+		} else if c.Kind() == "namespace_use_clause" && !hasGroup {
+			// Simple use declaration
+			if member := parseUseClause(c, content, ""); member != nil {
+				decl.Members = append(decl.Members, *member)
+			}
+		}
+	}
+
+	// If we have a group, parse its clauses
+	if hasGroup && groupNode != nil {
+		for j := uint(0); j < groupNode.NamedChildCount(); j++ {
+			clause := groupNode.NamedChild(j)
+			if clause != nil && clause.Kind() == "namespace_use_clause" {
+				if member := parseUseClause(clause, content, basePrefix); member != nil {
+					decl.Members = append(decl.Members, *member)
+				}
+			}
+		}
+	}
+
+	decl.IsGroup = hasGroup
+	decl.BasePrefix = basePrefix
+	return decl
+}
+
+// parseUseClause parses a namespace_use_clause node.
+func parseUseClause(clause *treesitter.Node, content []byte, basePrefix string) *UseMember {
+	if clause == nil {
+		return nil
+	}
+
+	nameNode := clause.ChildByFieldName("name")
+	aliasNode := clause.ChildByFieldName("alias")
+	if nameNode == nil {
+		for i := uint(0); i < clause.NamedChildCount(); i++ {
+			c := clause.NamedChild(i)
+			if c != nil && (c.Kind() == "qualified_name" || c.Kind() == "name") {
+				nameNode = c
+				break
+			}
+		}
+	}
+	if aliasNode == nil {
+		for i := uint(0); i < clause.NamedChildCount(); i++ {
+			c := clause.NamedChild(i)
+			if c != nil && c.Kind() == "name" && c != nameNode {
+				aliasNode = c
+				break
+			}
+		}
+	}
+
+	full := strings.TrimSpace(nodeText(nameNode, content))
+	full = strings.TrimPrefix(full, "\\")
+	if basePrefix != "" {
+		full = strings.TrimSuffix(basePrefix, "\\") + "\\" + strings.TrimPrefix(full, "\\")
+		full = strings.TrimPrefix(full, "\\")
+	}
+	if full == "" {
+		return nil
+	}
+
+	alias := strings.TrimSpace(nodeText(aliasNode, content))
+	if alias == "" {
+		parts := strings.Split(full, "\\")
+		alias = parts[len(parts)-1]
+	}
+
+	r := clause.Range()
+	return &UseMember{
+		FullName: full,
+		Alias:    alias,
+		Range:    [2]int{int(r.StartByte), int(r.EndByte)},
 	}
 }
 

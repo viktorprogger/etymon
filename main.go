@@ -2028,6 +2028,7 @@ func buildMoveClassWorkspaceEdit(
 
 	oldFullName := definitionSymbol.Name
 	newShortName := shortSymbolName(newFullName)
+	cleanNewNamespace := strings.Trim(strings.TrimSpace(newNamespace), "\\")
 
 	ensureGroupUseEdits := func(path string) {
 		content, err := readContent(path)
@@ -2082,6 +2083,142 @@ func buildMoveClassWorkspaceEdit(
 		}
 	}
 
+	organizeUsesForMovedFile := func(path string) {
+		if indexerInstance == nil {
+			return
+		}
+		if strings.TrimSpace(cleanNewNamespace) == "" {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+
+		// Only the moved class' own file is guaranteed to be in the new namespace after the edit.
+		usedNames := analysis.ExtractUnqualifiedNames(content)
+		if len(usedNames) == 0 {
+			return
+		}
+
+		// Remove the class' own name from consideration; it appears in the declaration.
+		filtered := make([]string, 0, len(usedNames))
+		for _, n := range usedNames {
+			if n == newShortName {
+				continue
+			}
+			filtered = append(filtered, n)
+		}
+		usedNames = filtered
+		if len(usedNames) == 0 {
+			return
+		}
+
+		// Existing aliases/imports.
+		nsInfo := analysis.ExtractNamespaceAndAliases(content)
+		aliasMap := map[string]string{}
+		if nsInfo != nil {
+			for a, f := range nsInfo.Aliases {
+				aliasMap[a] = f
+			}
+		}
+
+		existingUses := analysis.FindSimpleUseDeclarations(content)
+		existingByFull := map[string]struct{}{}
+		for _, u := range existingUses {
+			existingByFull[strings.TrimPrefix(strings.TrimSpace(u.FullName), "\\")] = struct{}{}
+		}
+
+		usedAlias := map[string]bool{}
+		desiredFull := map[string]struct{}{}
+		for _, name := range usedNames {
+			if resolved, ok := aliasMap[name]; ok && strings.TrimSpace(resolved) != "" {
+				usedAlias[name] = true
+				continue
+			}
+
+			cands, err := indexerInstance.FindClassLikeSymbolsByShortName(name)
+			if err != nil {
+				continue
+			}
+			if len(cands) != 1 {
+				continue
+			}
+			full := strings.TrimPrefix(strings.TrimSpace(cands[0].Name), "\\")
+			if full == "" {
+				continue
+			}
+			// Do not import from the same namespace.
+			if namespaceOf(full) == cleanNewNamespace {
+				continue
+			}
+			desiredFull[full] = struct{}{}
+		}
+
+		// Remove unused simple use declarations (keep group uses / aliased uses intact).
+		for _, u := range existingUses {
+			if usedAlias[u.Alias] {
+				continue
+			}
+			// If the alias name is referenced, keep it.
+			for _, n := range usedNames {
+				if n == u.Alias {
+					usedAlias[u.Alias] = true
+					break
+				}
+			}
+			if usedAlias[u.Alias] {
+				continue
+			}
+			addDeleteLineEdit(path, u.Start, u.End)
+		}
+
+		// Add missing imports at the end of the existing use block.
+		toAdd := make([]string, 0, len(desiredFull))
+		for full := range desiredFull {
+			if _, ok := existingByFull[full]; ok {
+				continue
+			}
+			// Avoid importing the moved symbol itself.
+			if full == strings.TrimPrefix(strings.TrimSpace(newFullName), "\\") {
+				continue
+			}
+			toAdd = append(toAdd, full)
+		}
+		if len(toAdd) == 0 {
+			return
+		}
+		sort.Strings(toAdd)
+
+		insertOff := analysis.FindUseInsertionOffset(content)
+		// Convert offset to position.
+		offsetToPoint := func(b []byte, off int) (int, int) {
+			if off < 0 {
+				off = 0
+			}
+			if off > len(b) {
+				off = len(b)
+			}
+			before := b[:off]
+			line := bytes.Count(before, []byte("\n"))
+			col := off
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = off - lastNL - 1
+			}
+			return line, col
+		}
+		sl, sc := offsetToPoint(content, insertOff)
+		r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(sl), Character: uint32(sc)}}
+
+		var b strings.Builder
+		for _, full := range toAdd {
+			b.WriteString("use ")
+			b.WriteString(full)
+			b.WriteString(";\n")
+		}
+		addEdit(path, r, b.String())
+	}
+
 	affected := map[string]struct{}{}
 	affected[oldDefinitionFile] = struct{}{}
 	for _, ref := range references {
@@ -2093,6 +2230,9 @@ func buildMoveClassWorkspaceEdit(
 		ensureGroupUseEdits(path)
 		deleteRedundantUse(path)
 	}
+
+	// Recalculate imports for the moved class file.
+	organizeUsesForMovedFile(oldDefinitionFile)
 
 	for _, ref := range references {
 		path := ref.FilePath
