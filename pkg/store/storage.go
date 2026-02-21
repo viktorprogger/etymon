@@ -500,14 +500,17 @@ func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 }
 
 func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
+	normalized := strings.TrimPrefix(strings.TrimSpace(symbolName), "\\")
+	withLeading := "\\" + normalized
+
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages 
-		WHERE symbol_name = ?
+		WHERE symbol_name = ? OR symbol_name = ?
 		ORDER BY file_path, line
 	`
 
-	rows, err := s.db.Query(query, symbolName)
+	rows, err := s.db.Query(query, normalized, withLeading)
 	if err != nil {
 		return nil, err
 	}

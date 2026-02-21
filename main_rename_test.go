@@ -246,3 +246,366 @@ func TestBuildRenameWorkspaceEdit_UseAsAliasNotRenamedInCode(t *testing.T) {
 		t.Fatalf("did not expect alias 'X' to be renamed in code")
 	}
 }
+
+func TestBuildRenameWorkspaceEdit_RenameKinds_ProduceRenameFile(t *testing.T) {
+	tmp := t.TempDir()
+	filePath := filepath.Join(tmp, "Foo.php")
+
+	content := strings.Join([]string{
+		"<?php",
+		"namespace A;",
+		"class Foo {}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	kinds := []string{"class", "interface", "trait", "enum"}
+	for _, kind := range kinds {
+		t.Run(kind, func(t *testing.T) {
+			definition := &store.SymbolInfo{
+				Name:     "A\\Foo",
+				Kind:     kind,
+				FilePath: filePath,
+				Line:     3,
+				Col:      strings.Index(content, "Foo"),
+				EndLine:  3,
+				EndCol:   strings.Index(content, "Foo") + len("Foo"),
+			}
+
+			edit, err := buildRenameWorkspaceEdit(filePath, definition, nil, "A\\Bar", "Bar")
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if edit == nil {
+				t.Fatalf("expected edit")
+			}
+
+			foundRenameOp := false
+			for _, dc := range edit.DocumentChanges {
+				if _, ok := dc.(protocol.RenameFile); ok {
+					foundRenameOp = true
+					break
+				}
+			}
+			if !foundRenameOp {
+				t.Fatalf("expected rename file operation")
+			}
+		})
+	}
+}
+
+func TestBuildRenameWorkspaceEdit_UseAndShortNameUsage_Renamed(t *testing.T) {
+	tmp := t.TempDir()
+	defPath := filepath.Join(tmp, "Foo.php")
+	usePath := filepath.Join(tmp, "Use.php")
+
+	defContent := strings.Join([]string{
+		"<?php",
+		"namespace A;",
+		"class Foo {}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(defPath, []byte(defContent), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	useLines := []string{
+		"<?php",
+		"use A\\Foo;",
+		"$x = new Foo();",
+		"$y = new \\A\\Foo();",
+	}
+	useContent := strings.Join(useLines, "\n") + "\n"
+	if err := os.WriteFile(usePath, []byte(useContent), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	findCol := func(line string, needle string) int {
+		idx := strings.Index(line, needle)
+		if idx < 0 {
+			t.Fatalf("needle %q not found in line %q", needle, line)
+		}
+		return idx
+	}
+
+	definition := &store.SymbolInfo{
+		Name:     "A\\Foo",
+		Kind:     "class",
+		FilePath: defPath,
+		Line:     3,
+		Col:      findCol("class Foo {}", "Foo"),
+		EndLine:  3,
+		EndCol:   findCol("class Foo {}", "Foo") + len("Foo"),
+	}
+
+	refs := []store.UsageInfo{
+		{
+			SymbolName: "A\\Foo",
+			FilePath:   usePath,
+			Line:       2,
+			Col:        findCol(useLines[1], "A\\Foo"),
+			EndLine:    2,
+			EndCol:     findCol(useLines[1], "A\\Foo") + len("A\\Foo"),
+		},
+		{
+			SymbolName: "A\\Foo",
+			FilePath:   usePath,
+			Line:       3,
+			Col:        findCol(useLines[2], "Foo"),
+			EndLine:    3,
+			EndCol:     findCol(useLines[2], "Foo") + len("Foo"),
+		},
+		{
+			SymbolName: "A\\Foo",
+			FilePath:   usePath,
+			Line:       4,
+			Col:        findCol(useLines[3], "\\A\\Foo"),
+			EndLine:    4,
+			EndCol:     findCol(useLines[3], "\\A\\Foo") + len("\\A\\Foo"),
+		},
+	}
+
+	edit, err := buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if edit == nil {
+		t.Fatalf("expected edit")
+	}
+
+	var (
+		seenUseFqn bool
+		seenShort  bool
+		seenAbsFqn bool
+	)
+	for _, dc := range edit.DocumentChanges {
+		v, ok := dc.(protocol.TextDocumentEdit)
+		if !ok {
+			continue
+		}
+		for _, e := range v.Edits {
+			te, ok := e.(protocol.TextEdit)
+			if !ok {
+				continue
+			}
+			switch te.NewText {
+			case "A\\Bar":
+				seenUseFqn = true
+			case "Bar":
+				seenShort = true
+			case "\\A\\Bar":
+				seenAbsFqn = true
+			}
+		}
+	}
+	if !seenUseFqn {
+		t.Fatalf("expected use statement to be updated")
+	}
+	if !seenShort {
+		t.Fatalf("expected short name usage to be updated")
+	}
+	if !seenAbsFqn {
+		t.Fatalf("expected fully-qualified usage to be updated")
+	}
+}
+
+func TestBuildRenameWorkspaceEdit_UseWithExplicitAlias_AliasNotRenamed(t *testing.T) {
+	tmp := t.TempDir()
+	defPath := filepath.Join(tmp, "Foo.php")
+	usePath := filepath.Join(tmp, "Use.php")
+
+	defContent := strings.Join([]string{
+		"<?php",
+		"namespace A;",
+		"class Foo {}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(defPath, []byte(defContent), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	useLines := []string{
+		"<?php",
+		"use A\\Foo as X;",
+		"$x = new X();",
+	}
+	useContent := strings.Join(useLines, "\n") + "\n"
+	if err := os.WriteFile(usePath, []byte(useContent), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	findCol := func(line string, needle string) int {
+		idx := strings.Index(line, needle)
+		if idx < 0 {
+			t.Fatalf("needle %q not found in line %q", needle, line)
+		}
+		return idx
+	}
+
+	definition := &store.SymbolInfo{
+		Name:     "A\\Foo",
+		Kind:     "class",
+		FilePath: defPath,
+		Line:     3,
+		Col:      findCol("class Foo {}", "Foo"),
+		EndLine:  3,
+		EndCol:   findCol("class Foo {}", "Foo") + len("Foo"),
+	}
+
+	refs := []store.UsageInfo{
+		{
+			SymbolName: "A\\Foo",
+			FilePath:   usePath,
+			Line:       2,
+			Col:        findCol(useLines[1], "A\\Foo"),
+			EndLine:    2,
+			EndCol:     findCol(useLines[1], "A\\Foo") + len("A\\Foo"),
+		},
+		{
+			SymbolName: "A\\Foo",
+			FilePath:   usePath,
+			Line:       3,
+			Col:        findCol(useLines[2], "X"),
+			EndLine:    3,
+			EndCol:     findCol(useLines[2], "X") + len("X"),
+		},
+	}
+
+	edit, err := buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if edit == nil {
+		t.Fatalf("expected edit")
+	}
+
+	var (
+		seenUseUpdate bool
+		seenXUpdate   bool
+	)
+	for _, dc := range edit.DocumentChanges {
+		v, ok := dc.(protocol.TextDocumentEdit)
+		if !ok {
+			continue
+		}
+		if string(v.TextDocument.URI) != pathToURI(usePath) {
+			continue
+		}
+		for _, e := range v.Edits {
+			te, ok := e.(protocol.TextEdit)
+			if !ok {
+				continue
+			}
+			if te.NewText == "A\\Bar" {
+				seenUseUpdate = true
+			}
+			if te.NewText == "Bar" {
+				seenXUpdate = true
+			}
+		}
+	}
+	if !seenUseUpdate {
+		t.Fatalf("expected use statement update")
+	}
+	if seenXUpdate {
+		t.Fatalf("did not expect alias 'X' to be renamed")
+	}
+}
+
+func TestBuildRenameWorkspaceEdit_FullyQualifiedNewName_Propagates(t *testing.T) {
+	tmp := t.TempDir()
+	defPath := filepath.Join(tmp, "Foo.php")
+	usePath := filepath.Join(tmp, "Use.php")
+
+	defContent := strings.Join([]string{
+		"<?php",
+		"namespace A;",
+		"class Foo {}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(defPath, []byte(defContent), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	useLines := []string{
+		"<?php",
+		"use A\\Foo;",
+		"$x = new Foo();",
+	}
+	useContent := strings.Join(useLines, "\n") + "\n"
+	if err := os.WriteFile(usePath, []byte(useContent), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	findCol := func(line string, needle string) int {
+		idx := strings.Index(line, needle)
+		if idx < 0 {
+			t.Fatalf("needle %q not found in line %q", needle, line)
+		}
+		return idx
+	}
+
+	definition := &store.SymbolInfo{
+		Name:     "A\\Foo",
+		Kind:     "class",
+		FilePath: defPath,
+		Line:     3,
+		Col:      findCol("class Foo {}", "Foo"),
+		EndLine:  3,
+		EndCol:   findCol("class Foo {}", "Foo") + len("Foo"),
+	}
+
+	refs := []store.UsageInfo{
+		{
+			SymbolName: "A\\Foo",
+			FilePath:   usePath,
+			Line:       2,
+			Col:        findCol(useLines[1], "A\\Foo"),
+			EndLine:    2,
+			EndCol:     findCol(useLines[1], "A\\Foo") + len("A\\Foo"),
+		},
+		{
+			SymbolName: "A\\Foo",
+			FilePath:   usePath,
+			Line:       3,
+			Col:        findCol(useLines[2], "Foo"),
+			EndLine:    3,
+			EndCol:     findCol(useLines[2], "Foo") + len("Foo"),
+		},
+	}
+
+	edit, err := buildRenameWorkspaceEdit(defPath, definition, refs, "Other\\Baz", "Baz")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if edit == nil {
+		t.Fatalf("expected edit")
+	}
+
+	var (
+		seenUseUpdate bool
+		seenShort     bool
+	)
+	for _, dc := range edit.DocumentChanges {
+		v, ok := dc.(protocol.TextDocumentEdit)
+		if !ok {
+			continue
+		}
+		for _, e := range v.Edits {
+			te, ok := e.(protocol.TextEdit)
+			if !ok {
+				continue
+			}
+			if te.NewText == "Other\\Baz" {
+				seenUseUpdate = true
+			}
+			if te.NewText == "Baz" {
+				seenShort = true
+			}
+		}
+	}
+	if !seenUseUpdate {
+		t.Fatalf("expected use statement to be updated to fully qualified new name")
+	}
+	if !seenShort {
+		t.Fatalf("expected short name usage to be updated")
+	}
+}

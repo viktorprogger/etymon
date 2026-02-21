@@ -429,8 +429,41 @@ func prepareRename(context *glsp.Context, params *protocol.PrepareRenameParams) 
 		}
 	}
 
+	// VS Code will block rename if prepareRename returns nil while server advertises PrepareProvider.
+	// So for class-like symbols we must return a valid range.
+	if indexerInstance != nil {
+		symbol, err := indexerInstance.GetSymbolAtPosition(
+			filePath,
+			int(params.Position.Line),
+			int(params.Position.Character),
+		)
+		if err == nil && symbol != nil {
+			if symbol.Kind == string(analysis.SymbolKindClass) ||
+				symbol.Kind == string(analysis.SymbolKindInterface) ||
+				symbol.Kind == string(analysis.SymbolKindEnum) ||
+				symbol.Kind == string(analysis.SymbolKindTrait) {
+				return buildPrepareRenameResponseForSymbol(symbol), nil
+			}
+		}
+	}
+
 	// For other symbols, return nil to use default behavior
 	return nil, nil
+}
+
+func buildPrepareRenameResponseForSymbol(symbol *store.SymbolInfo) any {
+	if symbol == nil {
+		return nil
+	}
+
+	placeholder := shortSymbolName(symbol.Name)
+	return map[string]any{
+		"range": protocol.Range{
+			Start: protocol.Position{Line: uint32(symbol.Line - 1), Character: uint32(symbol.Col)},
+			End:   protocol.Position{Line: uint32(symbol.EndLine - 1), Character: uint32(symbol.EndCol)},
+		},
+		"placeholder": placeholder,
+	}
 }
 
 func rename(context *glsp.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
@@ -618,7 +651,11 @@ func buildRenameWorkspaceEdit(
 		} else {
 			if resolved, ok := aliasMap[oldText]; ok && resolved != "" {
 				if resolved == definitionSymbol.Name {
-					continue
+					// If oldText is an explicit alias (use A\Foo as X), we must not rename X usages.
+					// But if oldText is the natural short name imported by `use A\Foo;`, it should be renamed.
+					if oldText != shortSymbolName(definitionSymbol.Name) {
+						continue
+					}
 				}
 			}
 		}

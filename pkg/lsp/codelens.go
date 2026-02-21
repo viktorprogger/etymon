@@ -204,38 +204,13 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			lenses = append(lenses, *extendsLens)
 		}
 
-		// Original usage lens
 		refs, err := idx.FindReferences(sym.Name)
 		if err != nil {
 			log.Printf("Failed to find references for %s: %v", sym.Name, err)
 			continue
 		}
 
-		// For methods, also search by short name (without class) to find dynamic calls like $obj->method()
-		var additionalRefs []store.UsageInfo
-		if sym.Kind == analysis.SymbolKindMethod && strings.Contains(sym.Name, "::") {
-			shortMethodName := strings.Split(sym.Name, "::")[1]
-			additionalRefs, err = idx.FindReferences(shortMethodName)
-			if err != nil {
-				log.Printf("Failed to find references for short method name %s: %v", shortMethodName, err)
-			} else {
-				// Filter out self-references (the method definition itself)
-				filteredRefs := []store.UsageInfo{}
-				for _, ref := range additionalRefs {
-					// Skip if this reference is the method definition itself
-					if ref.FilePath == sym.FilePath && ref.Line == int(sym.Range.StartPoint.Row)+1 {
-						continue
-					}
-					filteredRefs = append(filteredRefs, ref)
-				}
-				additionalRefs = filteredRefs
-				log.Printf("CodeLens for %s: %d additional references for short name %s", sym.Name, len(additionalRefs), shortMethodName)
-			}
-		}
-
-		// Combine all references
-		refs = append(refs, additionalRefs...)
-		log.Printf("CodeLens for %s: %d total references from indexer", sym.Name, len(refs))
+		log.Printf("CodeLens for %s: %d references from indexer", sym.Name, len(refs))
 
 		count := len(refs)
 		label := fmt.Sprintf("%d usages", count)
