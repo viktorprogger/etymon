@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -14,7 +15,7 @@ func debugSymbolsMain() {
 		log.Fatal(err)
 	}
 
-	doc, err := analysis.Parse(nil, content, "test_debug.php")
+	doc, err := analysis.Parse(context.TODO(), content, "test_debug.php")
 	if err != nil {
 		log.Fatal(err)
 	}

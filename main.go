@@ -667,6 +667,68 @@ func buildRenameWorkspaceEdit(
 		addEdit(path, r, replacement)
 	}
 
+	// PHPDoc edits for affected files (resolvable refs only)
+	affectedFiles := map[string]struct{}{}
+	affectedFiles[definitionFile] = struct{}{}
+	for _, ref := range references {
+		affectedFiles[ref.FilePath] = struct{}{}
+	}
+	_ = filepath.WalkDir(workspaceRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d == nil {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(path), ".php") {
+			return nil
+		}
+		if _, ok := affectedFiles[path]; ok {
+			return nil
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return nil
+		}
+		if analysis.PhpDocHasTypeReference(content, definitionSymbol.Name) {
+			affectedFiles[path] = struct{}{}
+		}
+		return nil
+	})
+	for path := range affectedFiles {
+		content, err := readContent(path)
+		if err != nil {
+			continue
+		}
+		edits := analysis.FindPhpDocEditsForSymbol(content, definitionSymbol.Name, newFullName)
+		for _, e := range edits {
+			r := protocol.Range{
+				Start: protocol.Position{Line: uint32(0), Character: uint32(0)},
+				End:   protocol.Position{Line: uint32(0), Character: uint32(0)},
+			}
+			// reuse local helper
+			offsetToPoint := func(b []byte, off int) (int, int) {
+				if off < 0 {
+					off = 0
+				}
+				if off > len(b) {
+					off = len(b)
+				}
+				before := b[:off]
+				line := bytes.Count(before, []byte("\n"))
+				col := off
+				if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+					col = off - lastNL - 1
+				}
+				return line, col
+			}
+			sl, sc := offsetToPoint(content, e.Start)
+			el, ec := offsetToPoint(content, e.End)
+			r = protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			addEdit(path, r, e.Text)
+		}
+	}
+
 	var documentChanges []any
 	for uriStr, edits := range byFile {
 		sort.Slice(edits, func(i, j int) bool {
@@ -1303,6 +1365,13 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 		return nil, err
 	}
 
+	// Not supported: multiple namespace blocks in a single file.
+	if b, err := os.ReadFile(filePath); err == nil {
+		if analysis.CountNamespaceDefinitions(b) > 1 {
+			return nil, fmt.Errorf("move class not supported for files with multiple namespace blocks")
+		}
+	}
+
 	symbol, err := indexerInstance.GetSymbolAtPosition(filePath, int(line), int(ch))
 	if err != nil || symbol == nil {
 		log.Printf("Failed to get symbol at position: %v", err)
@@ -1613,6 +1682,26 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 			el, ec := offsetToPoint(b, end)
 			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
 			addEdit(p, r, newBase)
+		}
+
+		relLocs, newRel := analysis.FindGroupUseClauseRelativeBaseRanges(b, oldBase, newBase)
+		if len(relLocs) > 0 && newRel != "" {
+			for _, loc := range relLocs {
+				start := loc[0]
+				end := loc[1]
+				sl, sc := offsetToPoint(b, start)
+				el, ec := offsetToPoint(b, end)
+				r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+				addEdit(p, r, newRel)
+			}
+		}
+
+		phpDocEdits := analysis.FindPhpDocEditsForNamespaceBase(b, oldBase, newBase)
+		for _, e := range phpDocEdits {
+			sl, sc := offsetToPoint(b, e.Start)
+			el, ec := offsetToPoint(b, e.End)
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			addEdit(p, r, e.Text)
 		}
 	}
 
@@ -2065,6 +2154,7 @@ func buildMoveClassWorkspaceEdit(
 
 	oldFullName := definitionSymbol.Name
 	newShortName := shortSymbolName(newFullName)
+	noOpMove := strings.TrimSpace(namespaceOf(oldFullName)) == strings.TrimSpace(newNamespace)
 
 	ensureGroupUseEdits := func(path string) {
 		content, err := readContent(path)
@@ -2083,6 +2173,9 @@ func buildMoveClassWorkspaceEdit(
 	ensureGroupUseEdits(oldDefinitionFile)
 
 	deleteRedundantUse := func(path string) {
+		if noOpMove {
+			return
+		}
 		if strings.TrimSpace(newNamespace) == "" {
 			return
 		}
@@ -2124,10 +2217,166 @@ func buildMoveClassWorkspaceEdit(
 	for _, ref := range references {
 		affected[ref.FilePath] = struct{}{}
 	}
+	aliasedPhpDocByFile := map[string]string{}
+	// Include phpdoc-only files: if phpdoc contains a resolvable short type reference to the symbol,
+	// it participates in import/update decisions.
+	for path := range affected {
+		// already included
+		_ = path
+	}
+	// Expand via scanning other files in workspace root for phpdoc-only references.
+	// Keep it conservative: only add files that have resolvable short type refs.
+	// This enables updating/adding use statements for phpdoc-only usages.
+	_ = filepath.WalkDir(workspaceRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d == nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == "vendor" || name == ".git" || name == ".idea" || name == ".vscode" || name == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".php") {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		if analysis.PhpDocHasTypeReference(b, oldFullName) {
+			affected[path] = struct{}{}
+		}
+		return nil
+	})
+
+	ensureUseForPhpDocShort := func(path string) {
+		if noOpMove {
+			return
+		}
+		if strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		info := analysis.ExtractNamespaceAndAliases(content)
+		if info == nil {
+			return
+		}
+		fileNS := strings.Trim(strings.TrimSpace(info.Namespace), "\\")
+		if strings.TrimSpace(fileNS) == strings.TrimSpace(newNamespace) {
+			return
+		}
+		// If the file already imports the new target, nothing to do.
+		for _, loc := range analysis.FindUseClauseNameRanges(content, newFullName) {
+			_ = loc
+			return
+		}
+		aliasMap := getAliasMap(path)
+
+		// If short name is occupied by another symbol, add an aliased import and rewrite phpdoc FQN to the alias.
+		if resolved, ok := aliasMap[newShortName]; ok && resolved != "" && resolved != oldFullName {
+			// Only do this if the phpdoc has a fully-qualified reference to the moved symbol.
+			if !analysis.PhpDocHasTypeReference(content, oldFullName) {
+				return
+			}
+			base := newShortName + "Alias"
+			alias := base
+			if _, ok := aliasMap[alias]; ok {
+				for i := 2; ; i++ {
+					cand := fmt.Sprintf("%s%d", base, i)
+					if _, exists := aliasMap[cand]; !exists {
+						alias = cand
+						break
+					}
+				}
+			}
+
+			insertText := "use " + newFullName + " as " + alias + ";\n"
+			off := 0
+			lines := bytes.SplitAfter(content, []byte("\n"))
+			pos := 0
+			afterNamespace := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("namespace ")) {
+					afterNamespace = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if afterNamespace > 0 {
+				off = afterNamespace
+			}
+			pos = 0
+			lastUseEnd := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("use ")) {
+					lastUseEnd = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if lastUseEnd > off {
+				off = lastUseEnd
+			}
+			addReplaceOffsetEdit(path, off, off, insertText)
+
+			// Rewrite PHPDoc fully-qualified ref to the alias token.
+			aliasedPhpDocByFile[path] = alias
+			phpDocAliasEdits := analysis.FindPhpDocEditsForFullyQualifiedSymbolReplacement(content, oldFullName, alias)
+			for _, e := range phpDocAliasEdits {
+				addReplaceOffsetEdit(path, e.Start, e.End, e.Text)
+			}
+			return
+		}
+
+		// Only add non-aliased import if phpdoc contains resolvable short reference.
+		if !analysis.PhpDocHasResolvableShortTypeReference(content, oldFullName) {
+			return
+		}
+		// Insert `use <newFullName>;` after namespace declaration and after any existing use declarations.
+		// We do a simple line-based scan to find the last `use` line.
+		off := 0
+		lines := bytes.SplitAfter(content, []byte("\n"))
+		pos := 0
+		afterNamespace := 0
+		for _, ln := range lines {
+			trim := bytes.TrimLeft(ln, " \t\r")
+			if bytes.HasPrefix(trim, []byte("namespace ")) {
+				afterNamespace = pos + len(ln)
+			}
+			pos += len(ln)
+		}
+		if afterNamespace > 0 {
+			off = afterNamespace
+		}
+		pos = 0
+		lastUseEnd := 0
+		for _, ln := range lines {
+			trim := bytes.TrimLeft(ln, " \t\r")
+			if bytes.HasPrefix(trim, []byte("use ")) {
+				lastUseEnd = pos + len(ln)
+			}
+			pos += len(ln)
+		}
+		if lastUseEnd > off {
+			off = lastUseEnd
+		}
+		// Ensure we insert at a line boundary.
+		insertText := "use " + newFullName + ";\n"
+		addReplaceOffsetEdit(path, off, off, insertText)
+	}
 	for path := range affected {
 		updateSimpleUse(path)
 		updateFullyQualified(path)
 		ensureGroupUseEdits(path)
+		ensureUseForPhpDocShort(path)
 		deleteRedundantUse(path)
 	}
 
@@ -2190,6 +2439,22 @@ func buildMoveClassWorkspaceEdit(
 			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
 		}
 		addEdit(path, r, replacement)
+	}
+
+	// PHPDoc edits for affected files (resolvable refs only)
+	for path := range affected {
+		if _, ok := aliasedPhpDocByFile[path]; ok {
+			// Already handled via explicit alias rewrite; do not rewrite to new FQN.
+			continue
+		}
+		content, err := readContent(path)
+		if err != nil {
+			continue
+		}
+		edits := analysis.FindPhpDocEditsForSymbol(content, oldFullName, newFullName)
+		for _, e := range edits {
+			addReplaceOffsetEdit(path, e.Start, e.End, e.Text)
+		}
 	}
 
 	var documentChanges []any

@@ -32,6 +32,101 @@ func renameNamespaceAndApply(t *testing.T, filePath string, line float64, ch flo
 	return wsEdit
 }
 
+func TestRenameNamespace_Positive_UpdatesUseFunctionAndConst(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+	defOld := filepath.Join(root, "src", "Foo", "Bar.php")
+	consumer := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, defOld, "<?php\nnamespace App\\Foo;\nfunction f() {}\nconst C = 1;\n")
+	writeFile(t, consumer, "<?php\nnamespace App;\nuse function App\\Foo\\f;\nuse const App\\Foo\\C;\n$f = f();\n$x = C;\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, defOld, consumer)
+
+	renameNamespaceAndApply(t, defOld, float64(1), float64(14), "App\\Bar")
+
+	b, err := os.ReadFile(consumer)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use function App\\Bar\\f;") {
+		t.Fatalf("expected updated use function, got: %q", got)
+	}
+	if !strings.Contains(got, "use const App\\Bar\\C;") {
+		t.Fatalf("expected updated use const, got: %q", got)
+	}
+}
+
+func TestRenameNamespace_Negative_DoesNotTouchSimilarPrefix(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+	fooOld := filepath.Join(root, "src", "Foo", "Foo.php")
+	barOld := filepath.Join(root, "src", "FooBar", "Z.php")
+	consumer := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, fooOld, "<?php\nnamespace App\\Foo;\nclass Foo {}\n")
+	writeFile(t, barOld, "<?php\nnamespace App\\FooBar;\nclass Z {}\n")
+	writeFile(t, consumer, "<?php\nnamespace App;\nuse App\\FooBar\\Z;\n$x = new Z();\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooOld, barOld, consumer)
+
+	renameNamespaceAndApply(t, fooOld, float64(1), float64(14), "App\\Bar")
+
+	b, err := os.ReadFile(consumer)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if strings.Contains(got, "App\\BarBar") || strings.Contains(got, "use App\\Bar\\") {
+		t.Fatalf("did not expect FooBar to be modified, got: %q", got)
+	}
+	if !strings.Contains(got, "use App\\FooBar\\Z;") {
+		t.Fatalf("expected FooBar import unchanged, got: %q", got)
+	}
+}
+
+func TestRenameNamespace_Positive_MidSegmentRename_MovesFolderAndUpdates(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"A\\":"src/"}}}`)
+
+	classOld := filepath.Join(root, "src", "B", "C", "K.php")
+	consumer := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, classOld, "<?php\nnamespace A\\B\\C;\nclass K {}\n")
+	writeFile(t, consumer, "<?php\nnamespace A;\nuse A\\B\\C\\K;\n$x = new K();\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, classOld, consumer)
+
+	// Rename A\B\C -> A\X\C (B changed in the middle)
+	renameNamespaceAndApply(t, classOld, float64(1), float64(14), "A\\X\\C")
+
+	classNew := filepath.Join(root, "src", "X", "C", "K.php")
+	if _, err := os.Stat(classNew); err != nil {
+		t.Fatalf("expected moved class at %s: %v", classNew, err)
+	}
+	if _, err := os.Stat(classOld); err == nil {
+		t.Fatalf("expected old class path to not exist")
+	}
+
+	b, err := os.ReadFile(consumer)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use A\\X\\C\\K;") {
+		t.Fatalf("expected updated import, got: %q", got)
+	}
+}
+
 func TestGetNamespaceAtPosition(t *testing.T) {
 	// Create a temporary test file
 	tmpDir := t.TempDir()

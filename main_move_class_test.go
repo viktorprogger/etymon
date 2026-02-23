@@ -22,6 +22,27 @@ func writeFile(t *testing.T, path string, content string) {
 	}
 }
 
+func TestMoveClass_Negative_MultipleNamespaceBlocks_NotSupported(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\nnamespace App\\Other;\nclass Bar {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath)
+
+	params := &protocol.ExecuteCommandParams{
+		Command:   moveClassCommand,
+		Arguments: []any{"file://" + fooPath, float64(2), float64(6), "App2"},
+	}
+	_, err := executeMoveClassCommand(params)
+	if err == nil {
+		t.Fatalf("expected error for multiple namespace blocks")
+	}
+}
+
 func startIndexerForRoot(t *testing.T, root string) *indexer.Indexer {
 	t.Helper()
 	dbPath := filepath.Join(root, "php-lsp.db")

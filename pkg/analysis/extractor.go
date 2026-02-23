@@ -145,6 +145,121 @@ func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
+// FindGroupUseClauseRelativeBaseRanges finds ranges for the *relative* base segment inside group use clauses,
+// when the group base is a prefix of oldBase.
+// Example: oldBase=App\Foo, newBase=App\Bar, and file contains: use App\{Foo\Foo, Foo\Foo as X};
+// It will return ranges corresponding to the leading "Foo" inside each clause name, to be replaced with "Bar".
+func FindGroupUseClauseRelativeBaseRanges(content []byte, oldBase string, newBase string) ([][2]int, string) {
+	oldBase = strings.TrimPrefix(strings.TrimSpace(oldBase), "\\")
+	newBase = strings.TrimPrefix(strings.TrimSpace(newBase), "\\")
+	if len(content) == 0 || oldBase == "" || newBase == "" {
+		return nil, ""
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil, ""
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil, ""
+	}
+
+	out := make([][2]int, 0, 8)
+	seen := map[[2]int]struct{}{}
+	add := func(start, end int) {
+		if start < 0 || end < start || end > len(content) {
+			return
+		}
+		key := [2]int{start, end}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+
+	newRel := ""
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			var group *treesitter.Node
+			var baseNode *treesitter.Node
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "namespace_use_group" {
+					group = c
+				}
+				if baseNode == nil && (c.Kind() == "namespace_name" || c.Kind() == "qualified_name") {
+					baseNode = c
+				}
+			}
+			if group != nil && baseNode != nil {
+				baseText := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
+				if baseText != "" && strings.HasPrefix(oldBase, baseText+"\\") && strings.HasPrefix(newBase, baseText+"\\") {
+					oldRel := strings.TrimPrefix(oldBase, baseText+"\\")
+					newRel = strings.TrimPrefix(newBase, baseText+"\\")
+					if oldRel != "" && newRel != "" {
+						for j := uint(0); j < group.NamedChildCount(); j++ {
+							clause := group.NamedChild(j)
+							if clause == nil || clause.Kind() != "namespace_use_clause" {
+								continue
+							}
+							nameNode := clause.ChildByFieldName("name")
+							if nameNode == nil {
+								for k := uint(0); k < clause.NamedChildCount(); k++ {
+									cc := clause.NamedChild(k)
+									if cc == nil {
+										continue
+									}
+									if cc.Kind() == "qualified_name" || cc.Kind() == "namespace_name" || cc.Kind() == "name" {
+										nameNode = cc
+										break
+									}
+								}
+							}
+							if nameNode == nil {
+								continue
+							}
+							r := nameNode.Range()
+							start := int(r.StartByte)
+							end := int(r.EndByte)
+							if start < 0 || end <= start || end > len(content) {
+								continue
+							}
+							text := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+							if strings.HasPrefix(text, oldRel) {
+								if len(text) == len(oldRel) || (len(text) > len(oldRel) && text[len(oldRel)] == '\\') {
+									// Replace only the relative base prefix.
+									add(start, start+len(oldRel))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	if len(out) == 0 {
+		return nil, ""
+	}
+	return out, newRel
+}
+
 func FindSimpleUseDeclarationByteRanges(content []byte, fullName string) [][2]int {
 	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
 	if len(content) == 0 || fullName == "" {
@@ -686,6 +801,39 @@ func buildNamespaceInfoFromContent(content []byte) *NamespaceInfo {
 
 func ExtractNamespaceAndAliases(content []byte) *NamespaceInfo {
 	return buildNamespaceInfoFromContent(content)
+}
+
+func CountNamespaceDefinitions(content []byte) int {
+	if len(content) == 0 {
+		return 0
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return 0
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return 0
+	}
+
+	count := 0
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_definition" {
+			count++
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return count
 }
 
 func ExtractNamespaceNameByteRange(content []byte) (int, int, bool) {
