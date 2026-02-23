@@ -5,11 +5,15 @@ import (
 	_ "embed"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
 )
+
+const IndexFormatVersion = 1
 
 //go:embed schema.sql
 var schemaSQL string
@@ -62,6 +66,12 @@ type UsageInfo struct {
 }
 
 func NewStorage(dbPath string) (*Storage, error) {
+	_, statErr := os.Stat(dbPath)
+	fileExisted := statErr == nil
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("failed to stat database file: %w", statErr)
+	}
+
 	db, err := sql.Open("sqlite3", dbPath+"?cache=shared&mode=rwc")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
@@ -79,8 +89,87 @@ func NewStorage(dbPath string) (*Storage, error) {
 	if err := storage.initSchema(); err != nil {
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
 	}
+	if err := storage.ensureIndexFormatVersion(dbPath, fileExisted); err != nil {
+		return nil, err
+	}
 
 	return storage, nil
+}
+
+func (s *Storage) ensureIndexFormatVersion(dbPath string, fileExisted bool) error {
+	version, err := s.getUserVersion()
+	if err != nil {
+		return fmt.Errorf("failed to read database user_version: %w", err)
+	}
+	if version == IndexFormatVersion {
+		return nil
+	}
+
+	if !fileExisted && version == 0 {
+		if err := s.setUserVersion(IndexFormatVersion); err != nil {
+			return fmt.Errorf("failed to set database user_version: %w", err)
+		}
+		return nil
+	}
+
+	if err := s.db.Close(); err != nil {
+		return fmt.Errorf("failed to close database: %w", err)
+	}
+	if err := removeSQLiteFiles(dbPath); err != nil {
+		return fmt.Errorf("failed to remove database: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return fmt.Errorf("failed to recreate db directory: %w", err)
+	}
+
+	db, err := sql.Open("sqlite3", dbPath+"?cache=shared&mode=rwc")
+	if err != nil {
+		return fmt.Errorf("failed to open database after recreation: %w", err)
+	}
+	// Keep single connection for consistent PRAGMA behavior
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.Ping(); err != nil {
+		return fmt.Errorf("failed to ping database after recreation: %w", err)
+	}
+
+	s.db = db
+	if err := s.initSchema(); err != nil {
+		return fmt.Errorf("failed to initialize schema after recreation: %w", err)
+	}
+	if err := s.setUserVersion(IndexFormatVersion); err != nil {
+		return fmt.Errorf("failed to set database user_version after recreation: %w", err)
+	}
+
+	return nil
+}
+
+func (s *Storage) getUserVersion() (int, error) {
+	row := s.db.QueryRow("PRAGMA user_version")
+	var v int
+	if err := row.Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (s *Storage) setUserVersion(v int) error {
+	_, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", v))
+	return err
+}
+
+func removeSQLiteFiles(dbPath string) error {
+	if dbPath == ":memory:" {
+		return fmt.Errorf("cannot remove in-memory database")
+	}
+
+	paths := []string{dbPath, dbPath + "-wal", dbPath + "-shm"}
+	for _, p := range paths {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Storage) DropIndexes() error {

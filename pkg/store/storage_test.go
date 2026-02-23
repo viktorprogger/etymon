@@ -1,11 +1,70 @@
 package store
 
 import (
+	"database/sql"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
 )
+
+func TestIndexFormatVersionMismatch_RecreatesDatabase(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_version_mismatch.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "TestClass",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: "/test/file.php",
+			Range: analysis.Range{
+				StartPoint: analysis.Point{Row: 0, Column: 0},
+				EndPoint:   analysis.Point{Row: 10, Column: 0},
+			},
+		},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		_ = storage.Close()
+		t.Fatalf("Failed to index symbols: %v", err)
+	}
+
+	if _, err := storage.db.Exec("PRAGMA user_version = 999"); err != nil {
+		_ = storage.Close()
+		t.Fatalf("Failed to set user_version: %v", err)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatalf("Failed to close storage: %v", err)
+	}
+
+	storage, err = NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to reopen storage: %v", err)
+	}
+	defer storage.Close()
+
+	allSymbols, err := storage.GetAllSymbols()
+	if err != nil {
+		t.Fatalf("Failed to get all symbols: %v", err)
+	}
+	if len(allSymbols) != 0 {
+		t.Fatalf("Expected 0 symbols after version mismatch recreation, got %d", len(allSymbols))
+	}
+
+	row := storage.db.QueryRow("PRAGMA user_version")
+	var gotVersion sql.NullInt64
+	if err := row.Scan(&gotVersion); err != nil {
+		t.Fatalf("Failed to read user_version: %v", err)
+	}
+	if !gotVersion.Valid || int(gotVersion.Int64) != IndexFormatVersion {
+		t.Fatalf("Expected user_version %d, got %v", IndexFormatVersion, gotVersion)
+	}
+}
 
 func TestFileStateUpToDate(t *testing.T) {
 	dbPath := "/tmp/test_filestate.db"

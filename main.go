@@ -130,9 +130,53 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 		return nil, fmt.Errorf("failed to create db directory: %w", err)
 	}
 
+	lspContext = context
+	autoIndexProgressToken := "php-lsp-index"
+	var autoIndexBeginOnce sync.Once
+	var autoIndexEndOnce sync.Once
+
 	config := indexer.IndexerConfig{
 		RootPath: rootPath,
 		DBPath:   dbPath,
+		StartupProgressCallback: func(current, total int, message string) {
+			autoIndexBeginOnce.Do(func() {
+				context.Notify(protocol.MethodProgress, protocol.ProgressParams{
+					Token: protocol.ProgressToken{Value: autoIndexProgressToken},
+					Value: protocol.WorkDoneProgressBegin{
+						Kind:        "begin",
+						Title:       "Indexing PHP project",
+						Cancellable: boolPtr(false),
+						Message:     stringPtr("Scanning files..."),
+						Percentage:  uintPtr(0),
+					},
+				})
+			})
+
+			percentage := uint32(0)
+			if total > 0 {
+				percentage = uint32((current * 100) / total)
+			}
+			context.Notify(protocol.MethodProgress, protocol.ProgressParams{
+				Token: protocol.ProgressToken{Value: autoIndexProgressToken},
+				Value: protocol.WorkDoneProgressReport{
+					Kind:       "report",
+					Message:    stringPtr(fmt.Sprintf("%d/%d: %s", current, total, message)),
+					Percentage: &percentage,
+				},
+			})
+
+			if total <= 0 || current >= total {
+				autoIndexEndOnce.Do(func() {
+					context.Notify(protocol.MethodProgress, protocol.ProgressParams{
+						Token: protocol.ProgressToken{Value: autoIndexProgressToken},
+						Value: protocol.WorkDoneProgressEnd{
+							Kind:    "end",
+							Message: stringPtr("Indexing completed"),
+						},
+					})
+				})
+			}
+		},
 	}
 
 	var errInit error
@@ -1122,7 +1166,7 @@ func executeReindexCommand(ctx *glsp.Context) (any, error) {
 
 	lspContext = ctx
 	lsp.ClearCodeLensCache()
-	progressToken := "php-lsp-reindex"
+	progressToken := "php-lsp-index"
 
 	log.Println("Starting reindex command")
 

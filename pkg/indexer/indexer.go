@@ -19,20 +19,24 @@ import (
 )
 
 type Indexer struct {
-	storage      *store.Storage
-	rootPath     string
-	workers      int
-	fileQueue    chan string
-	ctx          context.Context
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
-	mu           sync.RWMutex
-	indexedFiles map[string]bool
-	profile      bool
-	profileStats profilingStats
-	batchMu      sync.Mutex
-	batchFiles   []store.FileSymbols
-	batchSize    int
+	storage           *store.Storage
+	rootPath          string
+	workers           int
+	fileQueue         chan string
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	mu                sync.RWMutex
+	indexedFiles      map[string]bool
+	profile           bool
+	profileStats      profilingStats
+	batchMu           sync.Mutex
+	batchFiles        []store.FileSymbols
+	batchSize         int
+	startupProgressCb ProgressCallback
+	startupTotal      int32
+	startupDone       int32
+	startupEndOnce    sync.Once
 }
 
 type profilingStats struct {
@@ -159,8 +163,9 @@ func (i *Indexer) logProfileSummary(totalFiles int, totalDuration time.Duration)
 }
 
 type IndexerConfig struct {
-	RootPath string
-	DBPath   string
+	RootPath                string
+	DBPath                  string
+	StartupProgressCallback ProgressCallback
 }
 
 func maxProcsFromRuntime() int {
@@ -198,15 +203,16 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &Indexer{
-		storage:      storage,
-		rootPath:     config.RootPath,
-		workers:      workers,
-		fileQueue:    make(chan string, workers*2),
-		ctx:          ctx,
-		cancel:       cancel,
-		indexedFiles: make(map[string]bool),
-		profile:      parseProfileEnabled(),
-		batchSize:    parseBatchSize(),
+		storage:           storage,
+		rootPath:          config.RootPath,
+		workers:           workers,
+		fileQueue:         make(chan string, workers*2),
+		ctx:               ctx,
+		cancel:            cancel,
+		indexedFiles:      make(map[string]bool),
+		profile:           parseProfileEnabled(),
+		batchSize:         parseBatchSize(),
+		startupProgressCb: config.StartupProgressCallback,
 	}, nil
 }
 
@@ -307,11 +313,32 @@ func (i *Indexer) worker() {
 			if err := i.indexFile(filePath); err != nil {
 				log.Printf("Failed to index file %s: %v", filePath, err)
 			}
+			i.reportStartupProgress(filePath)
 		}
 	}
 }
 
+func (i *Indexer) reportStartupProgress(filePath string) {
+	cb := i.startupProgressCb
+	if cb == nil {
+		return
+	}
+	total := int(atomic.LoadInt32(&i.startupTotal))
+	if total <= 0 {
+		return
+	}
+
+	current := int(atomic.AddInt32(&i.startupDone, 1))
+	cb(current, total, filepath.Base(filePath))
+	if current >= total {
+		i.startupEndOnce.Do(func() {
+			cb(total, total, "done")
+		})
+	}
+}
+
 func (i *Indexer) scanProject() {
+	var files []string
 	err := filepath.Walk(i.rootPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -325,11 +352,7 @@ func (i *Indexer) scanProject() {
 		}
 
 		if i.shouldIndexFile(path) {
-			select {
-			case i.fileQueue <- path:
-			case <-i.ctx.Done():
-				return fmt.Errorf("indexer stopped")
-			}
+			files = append(files, path)
 		}
 
 		return nil
@@ -339,6 +362,26 @@ func (i *Indexer) scanProject() {
 		log.Printf("Error scanning project: %v", err)
 	} else {
 		log.Println("Project scanning completed")
+	}
+
+	if err != nil {
+		return
+	}
+
+	total := len(files)
+	atomic.StoreInt32(&i.startupTotal, int32(total))
+	if i.startupProgressCb != nil {
+		atomic.StoreInt32(&i.startupDone, 0)
+		i.startupEndOnce = sync.Once{}
+		i.startupProgressCb(0, total, "Starting indexing...")
+	}
+
+	for _, p := range files {
+		select {
+		case i.fileQueue <- p:
+		case <-i.ctx.Done():
+			return
+		}
 	}
 }
 
