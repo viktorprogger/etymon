@@ -15,7 +15,6 @@ func renameNamespaceAndApply(t *testing.T, filePath string, line float64, ch flo
 		Command:   renameNamespaceCommand,
 		Arguments: []any{"file://" + filePath, line, ch, newNS},
 	}
-
 	resAny, err := executeRenameNamespaceCommand(params)
 	if err != nil {
 		t.Fatalf("executeRenameNamespaceCommand: %v", err)
@@ -30,6 +29,126 @@ func renameNamespaceAndApply(t *testing.T, filePath string, line float64, ch flo
 	}
 	applyWorkspaceEditOnDisk(t, wsEdit)
 	return wsEdit
+}
+
+func TestRenameNamespace_MixedHierarchy_MovesOnlyPSR4AndKeepsProblematicDirs(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+	goodAppOld := filepath.Join(root, "src", "Foo", "Application", "ClassA.php")
+	goodInfraOld := filepath.Join(root, "src", "Foo", "Infrastructure", "Persistence", "ClassB.php")
+	badNonPsr4Old := filepath.Join(root, "src", "Foo", "BadNonPsr4", "Weird.php")
+	badSyntaxOld := filepath.Join(root, "src", "Foo", "Broken", "Broken.php")
+	badMultiNsOld := filepath.Join(root, "src", "Foo", "Multi", "Multi.php")
+	goodInBadNonPsr4Old := filepath.Join(root, "src", "Foo", "BadNonPsr4", "Ok1.php")
+	goodInBrokenOld := filepath.Join(root, "src", "Foo", "Broken", "Ok2.php")
+	goodInMultiOld := filepath.Join(root, "src", "Foo", "Multi", "Ok3.php")
+
+	writeFile(t, goodAppOld, "<?php\nnamespace App\\Foo\\Application;\nclass ClassA {}\n")
+	writeFile(t, goodInfraOld, "<?php\nnamespace App\\Foo\\Infrastructure\\Persistence;\nclass ClassB {}\n")
+	writeFile(t, badNonPsr4Old, "<?php\nnamespace App\\Foo\\Bad;\nclass Weird {}\n")
+	writeFile(t, badSyntaxOld, "<?php\nnamespace \\nclass Broken {}\n")
+	writeFile(t, badMultiNsOld, "<?php\nnamespace App\\Foo\\Multi { class A {} }\nnamespace App\\Foo\\Multi2 { class B {} }\n")
+	writeFile(t, goodInBadNonPsr4Old, "<?php\nnamespace App\\Foo\\BadNonPsr4;\nclass Ok1 {}\n")
+	writeFile(t, goodInBrokenOld, "<?php\nnamespace App\\Foo\\Broken;\nclass Ok2 {}\n")
+	writeFile(t, goodInMultiOld, "<?php\nnamespace App\\Foo\\Multi;\nclass Ok3 {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, goodAppOld, goodInfraOld, badNonPsr4Old, badSyntaxOld, badMultiNsOld, goodInBadNonPsr4Old, goodInBrokenOld, goodInMultiOld)
+
+	renameNamespaceAndApply(t, goodAppOld, float64(1), float64(14), "App\\Bar\\Application")
+
+	goodAppNew := filepath.Join(root, "src", "Bar", "Application", "ClassA.php")
+	goodInfraNew := filepath.Join(root, "src", "Bar", "Infrastructure", "Persistence", "ClassB.php")
+	goodInBadNonPsr4New := filepath.Join(root, "src", "Bar", "BadNonPsr4", "Ok1.php")
+	goodInBrokenNew := filepath.Join(root, "src", "Bar", "Broken", "Ok2.php")
+	goodInMultiNew := filepath.Join(root, "src", "Bar", "Multi", "Ok3.php")
+
+	if _, err := os.Stat(goodAppNew); err != nil {
+		t.Fatalf("expected moved file at %s: %v", goodAppNew, err)
+	}
+	if _, err := os.Stat(goodInfraNew); err != nil {
+		t.Fatalf("expected moved file at %s: %v", goodInfraNew, err)
+	}
+	if _, err := os.Stat(goodAppOld); err == nil {
+		t.Fatalf("expected old path to not exist: %s", goodAppOld)
+	}
+	if _, err := os.Stat(goodInfraOld); err == nil {
+		t.Fatalf("expected old path to not exist: %s", goodInfraOld)
+	}
+	if _, err := os.Stat(goodInBadNonPsr4New); err != nil {
+		t.Fatalf("expected moved file at %s: %v", goodInBadNonPsr4New, err)
+	}
+	if _, err := os.Stat(goodInBrokenNew); err != nil {
+		t.Fatalf("expected moved file at %s: %v", goodInBrokenNew, err)
+	}
+	if _, err := os.Stat(goodInMultiNew); err != nil {
+		t.Fatalf("expected moved file at %s: %v", goodInMultiNew, err)
+	}
+	if _, err := os.Stat(goodInBadNonPsr4Old); err == nil {
+		t.Fatalf("expected old path to not exist: %s", goodInBadNonPsr4Old)
+	}
+	if _, err := os.Stat(goodInBrokenOld); err == nil {
+		t.Fatalf("expected old path to not exist: %s", goodInBrokenOld)
+	}
+	if _, err := os.Stat(goodInMultiOld); err == nil {
+		t.Fatalf("expected old path to not exist: %s", goodInMultiOld)
+	}
+
+	if _, err := os.Stat(badNonPsr4Old); err != nil {
+		t.Fatalf("expected non-psr4 file to remain: %v", err)
+	}
+	if _, err := os.Stat(badSyntaxOld); err != nil {
+		t.Fatalf("expected syntax-error file to remain: %v", err)
+	}
+	if _, err := os.Stat(badMultiNsOld); err != nil {
+		t.Fatalf("expected multi-namespace file to remain: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Dir(badNonPsr4Old)); err != nil {
+		t.Fatalf("expected problematic dir to remain: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(badSyntaxOld)); err != nil {
+		t.Fatalf("expected problematic dir to remain: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(badMultiNsOld)); err != nil {
+		t.Fatalf("expected problematic dir to remain: %v", err)
+	}
+}
+
+func TestRenameNamespace_Positive_TargetDirAlreadyExists_DeletesOldEmptyDirs(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+	oldPath := filepath.Join(root, "src", "Foo", "A", "ClassA.php")
+	writeFile(t, oldPath, "<?php\nnamespace App\\Foo\\A;\nclass ClassA {}\n")
+
+	preExistingTarget := filepath.Join(root, "src", "Bar")
+	if err := os.MkdirAll(preExistingTarget, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeFile(t, filepath.Join(preExistingTarget, "Keep.php"), "<?php\nnamespace App\\Bar;\nclass Keep {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, oldPath, filepath.Join(preExistingTarget, "Keep.php"))
+
+	renameNamespaceAndApply(t, oldPath, float64(1), float64(14), "App\\Bar\\A")
+
+	newPath := filepath.Join(root, "src", "Bar", "A", "ClassA.php")
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatalf("expected moved file at %s: %v", newPath, err)
+	}
+	if _, err := os.Stat(oldPath); err == nil {
+		t.Fatalf("expected old path to not exist: %s", oldPath)
+	}
+	if _, err := os.Stat(filepath.Join(root, "src", "Foo")); err == nil {
+		t.Fatalf("expected old root dir to be deleted: %s", filepath.Join(root, "src", "Foo"))
+	}
+	if _, err := os.Stat(filepath.Join(preExistingTarget, "Keep.php")); err != nil {
+		t.Fatalf("expected pre-existing file to remain: %v", err)
+	}
 }
 
 func TestRenameNamespace_Positive_UpdatesUseFunctionAndConst(t *testing.T) {

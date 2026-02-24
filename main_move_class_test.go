@@ -76,7 +76,56 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 		return
 	}
 
-	// apply text edits first
+	renameOldToNew := map[string]string{}
+	renameNewToOld := map[string]string{}
+	for _, dc := range wsEdit.DocumentChanges {
+		rf, ok := dc.(protocol.RenameFile)
+		if !ok {
+			continue
+		}
+		oldPath, err := uriToPath(string(rf.OldURI))
+		if err != nil {
+			t.Fatalf("old uriToPath: %v", err)
+		}
+		newPath, err := uriToPath(string(rf.NewURI))
+		if err != nil {
+			t.Fatalf("new uriToPath: %v", err)
+		}
+		oldPath = filepath.Clean(oldPath)
+		newPath = filepath.Clean(newPath)
+		renameOldToNew[oldPath] = newPath
+		renameNewToOld[newPath] = oldPath
+	}
+
+	// apply file renames first
+	for _, dc := range wsEdit.DocumentChanges {
+		rf, ok := dc.(protocol.RenameFile)
+		if !ok {
+			continue
+		}
+		oldUriPath, err := uriToPath(string(rf.OldURI))
+		if err != nil {
+			t.Fatalf("old uriToPath: %v", err)
+		}
+		oldUriPath = filepath.Clean(oldUriPath)
+		oldPath := filepath.Clean(renameNewToOld[filepath.Clean(renameOldToNew[oldUriPath])])
+		if oldPath == "" {
+			oldPath = oldUriPath
+		}
+		newPath, err := uriToPath(string(rf.NewURI))
+		if err != nil {
+			t.Fatalf("new uriToPath: %v", err)
+		}
+		newPath = filepath.Clean(newPath)
+		if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Rename(oldPath, newPath); err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+	}
+
+	// then apply text edits
 	for _, dc := range wsEdit.DocumentChanges {
 		v, ok := dc.(protocol.TextDocumentEdit)
 		if !ok {
@@ -85,6 +134,16 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 		p, err := uriToPath(string(v.TextDocument.URI))
 		if err != nil {
 			t.Fatalf("uriToPath: %v", err)
+		}
+		p = filepath.Clean(p)
+		if _, err := os.Stat(p); err != nil {
+			if os.IsNotExist(err) {
+				if alt, ok := renameNewToOld[p]; ok {
+					p = filepath.Clean(alt)
+				} else if alt, ok := renameOldToNew[p]; ok {
+					p = filepath.Clean(alt)
+				}
+			}
 		}
 		var edits []protocol.TextEdit
 		for _, raw := range v.Edits {
@@ -103,28 +162,6 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 			}
 		}
 		applyTextEditsToFile(t, p, edits)
-	}
-
-	// then apply file renames
-	for _, dc := range wsEdit.DocumentChanges {
-		rf, ok := dc.(protocol.RenameFile)
-		if !ok {
-			continue
-		}
-		oldPath, err := uriToPath(string(rf.OldURI))
-		if err != nil {
-			t.Fatalf("old uriToPath: %v", err)
-		}
-		newPath, err := uriToPath(string(rf.NewURI))
-		if err != nil {
-			t.Fatalf("new uriToPath: %v", err)
-		}
-		if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
-			t.Fatalf("mkdir: %v", err)
-		}
-		if err := os.Rename(oldPath, newPath); err != nil {
-			t.Fatalf("rename: %v", err)
-		}
 	}
 
 	// then apply deletes (e.g. empty directories)

@@ -1618,6 +1618,9 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 
 	plans := map[string]*filePlan{}
 	allPHP := []string{}
+	// Collect text edits keyed by original on-disk path. We'll remap them to final URIs
+	// after we decide which directories/files are renamed.
+	byPath := map[string][]protocol.TextEdit{}
 
 	shouldSkipDir := func(name string) bool {
 		return name == "vendor" || name == ".git" || name == ".idea" || name == ".vscode" || name == "node_modules"
@@ -1638,11 +1641,14 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".php") {
 			return nil
 		}
-		allPHP = append(allPHP, path)
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return nil
 		}
+		if analysis.CountNamespaceDefinitions(b) > 1 {
+			return nil
+		}
+		allPHP = append(allPHP, path)
 		nsInfo := analysis.ExtractNamespaceAndAliases(b)
 		if nsInfo == nil {
 			return nil
@@ -1689,10 +1695,8 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		return nil, walkErr
 	}
 
-	byFile := map[string][]protocol.TextEdit{}
 	addEdit := func(path string, r protocol.Range, newText string) {
-		uri := protocol.DocumentUri(pathToURI(path))
-		byFile[string(uri)] = append(byFile[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+		byPath[filepath.Clean(path)] = append(byPath[filepath.Clean(path)], protocol.TextEdit{Range: r, NewText: newText})
 	}
 
 	offsetToPoint := func(b []byte, off int) (int, int) {
@@ -1750,27 +1754,6 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 	}
 
 	var documentChanges []any
-	for uriStr, edits := range byFile {
-		sort.Slice(edits, func(i, j int) bool {
-			ai := edits[i].Range.Start
-			aj := edits[j].Range.Start
-			if ai.Line != aj.Line {
-				return ai.Line < aj.Line
-			}
-			return ai.Character < aj.Character
-		})
-		editsAny := make([]any, 0, len(edits))
-		for _, e := range edits {
-			editsAny = append(editsAny, e)
-		}
-		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
-			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
-				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)},
-				Version:                nil,
-			},
-			Edits: editsAny,
-		})
-	}
 
 	// Collect old directories that will become empty after file moves
 	oldDirs := make(map[string]bool)
@@ -1784,7 +1767,6 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		}
 	}
 
-	// Directory renames (when safe) to avoid leaving old folder structure behind.
 	movedFiles := map[string]string{}
 	for _, pl := range plans {
 		if !pl.MoveFile {
@@ -1795,6 +1777,10 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		}
 		movedFiles[filepath.Clean(pl.OldExp)] = filepath.Clean(pl.NewExp)
 	}
+
+	// Directory renames (when safe) to avoid leaving old folder structure behind.
+	// Build a map oldDir->newDir for later URI remapping.
+	dirRenameMap := map[string]string{}
 
 	coveredByDirRename := map[string]bool{}
 	dirRenames := make([]protocol.RenameFile, 0)
@@ -1888,8 +1874,12 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		for dir := range candidates {
 			candDirs = append(candDirs, dir)
 		}
+		// Prefer higher-level directory renames first.
+		// This helps avoid cases where we rename a nested directory (e.g. .../Persistence/Legacy)
+		// but still need to move a file into a parent directory (e.g. .../Persistence) that would
+		// not exist in the target location, causing VSCode to fail applying the workspace edit.
 		sort.Slice(candDirs, func(i, j int) bool {
-			return strings.Count(candDirs[i], string(filepath.Separator)) > strings.Count(candDirs[j], string(filepath.Separator))
+			return strings.Count(candDirs[i], string(filepath.Separator)) < strings.Count(candDirs[j], string(filepath.Separator))
 		})
 
 		chosenOldDirs := make([]string, 0)
@@ -1932,6 +1922,7 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 				OldURI: protocol.DocumentUri(pathToURI(oldDir)),
 				NewURI: protocol.DocumentUri(pathToURI(newDir)),
 			})
+			dirRenameMap[filepath.Clean(oldDir)] = filepath.Clean(newDir)
 			chosenOldDirs = append(chosenOldDirs, oldDir)
 
 			for oldFile := range movedFiles {
@@ -1942,6 +1933,19 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		}
 	}
 
+	// IMPORTANT: Emit renames first, then text edits.
+	// VSCode can treat the triggering (open) file specially and may fail to apply
+	// text edits if they target an old URI that has already been renamed.
+	for _, dr := range dirRenames {
+		documentChanges = append(documentChanges, dr)
+
+		oldDir, err := uriToPath(string(dr.OldURI))
+		if err == nil && oldDir != "" && oldDir != "." && oldDir != workspaceRoot {
+			oldDirs[oldDir] = true
+		}
+	}
+
+	fileRenames := make([]protocol.RenameFile, 0)
 	for _, pl := range plans {
 		if !pl.MoveFile {
 			continue
@@ -1952,21 +1956,68 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		if coveredByDirRename[filepath.Clean(pl.OldExp)] {
 			continue
 		}
-		documentChanges = append(documentChanges, protocol.RenameFile{
+		fileRenames = append(fileRenames, protocol.RenameFile{
 			Kind:   "rename",
 			OldURI: protocol.DocumentUri(pathToURI(pl.OldExp)),
 			NewURI: protocol.DocumentUri(pathToURI(pl.NewExp)),
 		})
 
-		// Track the old directory
 		oldDir := filepath.Dir(pl.OldExp)
 		if oldDir != "" && oldDir != "." && oldDir != workspaceRoot {
 			oldDirs[oldDir] = true
 		}
 	}
+	for _, rf := range fileRenames {
+		documentChanges = append(documentChanges, rf)
+	}
 
-	for _, dr := range dirRenames {
-		documentChanges = append(documentChanges, dr)
+	mapPathAfterRenames := func(p string) string {
+		p = filepath.Clean(p)
+		if newP, ok := movedFiles[p]; ok && !coveredByDirRename[p] {
+			return filepath.Clean(newP)
+		}
+		bestOld := ""
+		bestNew := ""
+		for oldDir, newDir := range dirRenameMap {
+			oldDir = filepath.Clean(oldDir)
+			prefix := oldDir + string(filepath.Separator)
+			if strings.HasPrefix(p, prefix) {
+				if len(oldDir) > len(bestOld) {
+					bestOld = oldDir
+					bestNew = newDir
+				}
+			}
+		}
+		if bestOld != "" {
+			rel := strings.TrimPrefix(p, bestOld+string(filepath.Separator))
+			return filepath.Clean(filepath.Join(bestNew, rel))
+		}
+		return p
+	}
+
+	// Emit text edits targeting final URIs.
+	for p, edits := range byPath {
+		finalPath := mapPathAfterRenames(p)
+		uriStr := pathToURI(finalPath)
+		editsAny := make([]any, 0, len(edits))
+		sort.Slice(edits, func(i, j int) bool {
+			ai := edits[i].Range.Start
+			aj := edits[j].Range.Start
+			if ai.Line != aj.Line {
+				return ai.Line < aj.Line
+			}
+			return ai.Character < aj.Character
+		})
+		for _, e := range edits {
+			editsAny = append(editsAny, e)
+		}
+		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
+			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)},
+				Version:                nil,
+			},
+			Edits: editsAny,
+		})
 	}
 
 	// Add delete operations for empty directories
@@ -1982,6 +2033,63 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 	})
 
 	checkedDirs := make(map[string]bool)
+	// When checking whether an existing directory entry will disappear after applying the workspace edit,
+	// only treat directory entries as moved if we have an explicit directory rename for them.
+	// Per-file renames do not necessarily make the containing directory empty.
+	dirRenameOldDirs := make(map[string]bool, len(dirRenames))
+	for _, dr := range dirRenames {
+		p, err := uriToPath(string(dr.OldURI))
+		if err == nil {
+			dirRenameOldDirs[filepath.Clean(p)] = true
+		}
+	}
+
+	movedOldFiles := make(map[string]bool, len(movedFiles))
+	for oldPath := range movedFiles {
+		movedOldFiles[filepath.Clean(oldPath)] = true
+	}
+
+	dirEmptyMemo := map[string]bool{}
+	dirEmptySeen := map[string]bool{}
+	var dirBecomesEmpty func(dir string) bool
+	dirBecomesEmpty = func(dir string) bool {
+		dir = filepath.Clean(dir)
+		if v, ok := dirEmptyMemo[dir]; ok {
+			return v
+		}
+		if dirEmptySeen[dir] {
+			return false
+		}
+		dirEmptySeen[dir] = true
+
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			dirEmptyMemo[dir] = false
+			return false
+		}
+		for _, entry := range entries {
+			entryPath := filepath.Join(dir, entry.Name())
+			entryPath = filepath.Clean(entryPath)
+			if entry.IsDir() {
+				if dirRenameOldDirs[entryPath] {
+					continue
+				}
+				if dirBecomesEmpty(entryPath) {
+					continue
+				}
+				dirEmptyMemo[dir] = false
+				return false
+			}
+			if movedOldFiles[entryPath] {
+				continue
+			}
+			dirEmptyMemo[dir] = false
+			return false
+		}
+
+		dirEmptyMemo[dir] = true
+		return true
+	}
 	for _, dir := range dirsToCheck {
 		// Check this directory and all parent directories up to workspace root
 		currentDir := dir
@@ -1998,29 +2106,7 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 			}
 
 			// Check if directory is empty (or will be empty after the rename operations)
-			entries, err := os.ReadDir(currentDir)
-			if err != nil {
-				break
-			}
-
-			isEmpty := true
-			for _, entry := range entries {
-				entryPath := filepath.Join(currentDir, entry.Name())
-				// Skip if this file/dir will be moved
-				willBeMoved := false
-				for _, pl := range plans {
-					if pl.MoveFile && strings.HasPrefix(pl.OldExp, entryPath) {
-						willBeMoved = true
-						break
-					}
-				}
-				if !willBeMoved {
-					isEmpty = false
-					break
-				}
-			}
-
-			if isEmpty {
+			if dirBecomesEmpty(currentDir) {
 				log.Printf("Scheduling deletion of empty directory: %s", currentDir)
 				documentChanges = append(documentChanges, protocol.DeleteFile{
 					Kind: "delete",
@@ -2041,6 +2127,20 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 
 	if len(documentChanges) == 0 {
 		return nil, nil
+	}
+
+	// Debug: log workspace edit changes to diagnose VSCode applyEdit failures.
+	for idx, dc := range documentChanges {
+		switch c := dc.(type) {
+		case protocol.RenameFile:
+			log.Printf("WorkspaceEdit[%d]: rename %s -> %s", idx, c.OldURI, c.NewURI)
+		case protocol.DeleteFile:
+			log.Printf("WorkspaceEdit[%d]: delete %s", idx, c.URI)
+		case protocol.TextDocumentEdit:
+			log.Printf("WorkspaceEdit[%d]: textEdit %s", idx, c.TextDocument.URI)
+		default:
+			log.Printf("WorkspaceEdit[%d]: %T", idx, dc)
+		}
 	}
 
 	_ = line
