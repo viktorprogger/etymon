@@ -1618,6 +1618,7 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 
 	plans := map[string]*filePlan{}
 	allPHP := []string{}
+	multiNamespaceFiles := []string{}
 	// Collect text edits keyed by original on-disk path. We'll remap them to final URIs
 	// after we decide which directories/files are renamed.
 	byPath := map[string][]protocol.TextEdit{}
@@ -1646,6 +1647,7 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 			return nil
 		}
 		if analysis.CountNamespaceDefinitions(b) > 1 {
+			multiNamespaceFiles = append(multiNamespaceFiles, path)
 			return nil
 		}
 		allPHP = append(allPHP, path)
@@ -1715,6 +1717,35 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 		return line, col
 	}
 
+	addDeleteLineEdit := func(path string, startOffset int, endOffset int) {
+		if startOffset < 0 || endOffset < startOffset {
+			return
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		sl, sc := offsetToPoint(content, startOffset)
+		el, ec := offsetToPoint(content, endOffset)
+		r := protocol.Range{
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+		}
+		addEdit(path, r, "")
+	}
+	addInsertOffsetEdit := func(path string, off int, newText string) {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		sl, sc := offsetToPoint(content, off)
+		r := protocol.Range{
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+			End:   protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+		}
+		addEdit(path, r, newText)
+	}
+
 	// Update declarations and usages in all PHP files
 	for _, p := range allPHP {
 		b, err := os.ReadFile(p)
@@ -1750,6 +1781,165 @@ func executeRenameNamespaceCommand(params *protocol.ExecuteCommandParams) (any, 
 			el, ec := offsetToPoint(b, e.End)
 			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
 			addEdit(p, r, e.Text)
+		}
+	}
+
+	// Multi-namespace files are skipped (not renamed/moved), but moved files may still reference their symbols.
+	// When a file is moved to a different namespace, short references to skipped symbols must become imported via `use`.
+	if indexerInstance != nil && len(multiNamespaceFiles) > 0 {
+		untouchedSymbols := map[string]struct{}{}
+		for _, mf := range multiNamespaceFiles {
+			b, err := os.ReadFile(mf)
+			if err != nil {
+				continue
+			}
+			nsInfo := analysis.ExtractNamespaceAndAliases(b)
+			if nsInfo == nil {
+				continue
+			}
+			ns := strings.Trim(strings.TrimSpace(nsInfo.Namespace), "\\")
+			if ns == "" {
+				continue
+			}
+			if ns != oldBase && !strings.HasPrefix(ns, oldBase+"\\") {
+				continue
+			}
+			symbols, err := indexerInstance.FindSymbolsByFile(mf)
+			if err != nil {
+				continue
+			}
+			for _, s := range symbols {
+				if s.Kind != string(analysis.SymbolKindClass) &&
+					s.Kind != string(analysis.SymbolKindInterface) &&
+					s.Kind != string(analysis.SymbolKindTrait) &&
+					s.Kind != string(analysis.SymbolKindEnum) {
+					continue
+				}
+				full := strings.Trim(strings.TrimSpace(s.Name), "\\")
+				if full == "" {
+					continue
+				}
+				sNS := strings.Trim(strings.TrimSpace(namespaceOf(full)), "\\")
+				if sNS == "" {
+					continue
+				}
+				if sNS != oldBase && !strings.HasPrefix(sNS, oldBase+"\\") {
+					continue
+				}
+				untouchedSymbols[full] = struct{}{}
+			}
+		}
+
+		neededImportsByFile := map[string]map[string]struct{}{}
+		for full := range untouchedSymbols {
+			refs, err := indexerInstance.FindReferences(full)
+			if err != nil {
+				continue
+			}
+			depNS := strings.Trim(strings.TrimSpace(namespaceOf(full)), "\\")
+			if depNS == "" {
+				continue
+			}
+			for _, r := range refs {
+				pl, ok := plans[r.FilePath]
+				if !ok {
+					continue
+				}
+				if !pl.MoveFile {
+					continue
+				}
+				fileNS := strings.Trim(strings.TrimSpace(pl.NewNS), "\\")
+				if fileNS == "" {
+					continue
+				}
+				if fileNS == depNS {
+					continue
+				}
+				m, ok := neededImportsByFile[pl.Path]
+				if !ok {
+					m = map[string]struct{}{}
+					neededImportsByFile[pl.Path] = m
+				}
+				m[full] = struct{}{}
+			}
+		}
+
+		for path, deps := range neededImportsByFile {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+
+			// Find insertion offset: after namespace declaration and after last existing use line.
+			off := 0
+			lines := bytes.SplitAfter(b, []byte("\n"))
+			pos := 0
+			afterNamespace := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("namespace ")) {
+					afterNamespace = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if afterNamespace > 0 {
+				off = afterNamespace
+			}
+			pos = 0
+			lastUseEnd := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("use ")) {
+					lastUseEnd = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if lastUseEnd > off {
+				off = lastUseEnd
+			}
+
+			toInsert := make([]string, 0, len(deps))
+			for full := range deps {
+				if len(analysis.FindUseClauseNameRanges(b, full)) > 0 {
+					continue
+				}
+				toInsert = append(toInsert, full)
+			}
+			sort.Strings(toInsert)
+			for _, full := range toInsert {
+				addInsertOffsetEdit(path, off, "use "+full+";\n")
+				off += len("use " + full + ";\n")
+			}
+		}
+	}
+
+	// Remove redundant simple `use` statements when the imported symbol is in the same namespace
+	// as the file after the rename (common when moving a file into another namespace).
+	for p, pl := range plans {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		info := analysis.ExtractNamespaceAndAliases(b)
+		if info == nil {
+			continue
+		}
+		fileNS := strings.Trim(strings.TrimSpace(pl.NewNS), "\\")
+		if fileNS == "" {
+			continue
+		}
+		for _, full := range info.Aliases {
+			cleanFull := strings.Trim(strings.TrimSpace(full), "\\")
+			if cleanFull == "" {
+				continue
+			}
+			if strings.Trim(strings.TrimSpace(namespaceOf(cleanFull)), "\\") != fileNS {
+				continue
+			}
+			locs := analysis.FindSimpleUseDeclarationByteRanges(b, cleanFull)
+			for _, loc := range locs {
+				addDeleteLineEdit(p, loc[0], loc[1])
+			}
 		}
 	}
 

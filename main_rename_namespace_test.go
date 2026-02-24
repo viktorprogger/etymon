@@ -465,3 +465,132 @@ func TestTextDocumentRename_Positive_OnNamespaceDeclaration_RenamesNamespace(t *
 		t.Fatalf("expected Baz namespace updated, got: %q", string(b))
 	}
 }
+
+func TestRenameNamespace_Negative_MultiNamespaceFile_IsNotTouched(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+	trigger := filepath.Join(root, "src", "Foo", "Trigger.php")
+	multi := filepath.Join(root, "src", "Foo", "Multi.php")
+
+	writeFile(t, trigger, "<?php\nnamespace App\\Foo;\nclass Trigger {}\n")
+	writeFile(t, multi, "<?php\nnamespace App\\Foo { class A {} }\nnamespace App\\Foo\\Other { class B {} }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, trigger, multi)
+
+	original, err := os.ReadFile(multi)
+	if err != nil {
+		t.Fatalf("read multi: %v", err)
+	}
+
+	renameNamespaceAndApply(t, trigger, float64(1), float64(14), "App\\Bar")
+
+	// File must remain on its original path (multi-namespace files are skipped).
+	if _, err := os.Stat(multi); err != nil {
+		t.Fatalf("expected multi-namespace file to remain at %s: %v", multi, err)
+	}
+
+	after, err := os.ReadFile(multi)
+	if err != nil {
+		t.Fatalf("read multi after: %v", err)
+	}
+	if string(after) != string(original) {
+		t.Fatalf("expected multi-namespace file content unchanged, got: %q", string(after))
+	}
+	if strings.Contains(string(after), "App\\Bar") {
+		t.Fatalf("did not expect multi-namespace file to be rewritten, got: %q", string(after))
+	}
+}
+
+func TestRenameNamespace_Positive_RemovesRedundantUseWhenSameNamespaceAfterMove(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+	oldA := filepath.Join(root, "src", "Foo", "A.php")
+	barB := filepath.Join(root, "src", "Bar", "B.php")
+
+	writeFile(t, barB, "<?php\nnamespace App\\Bar;\nclass B {}\n")
+	writeFile(t, oldA, "<?php\nnamespace App\\Foo;\nuse App\\Bar\\B;\nclass A { public function f(): B { return new B(); } }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, oldA, barB)
+
+	renameNamespaceAndApply(t, oldA, float64(1), float64(14), "App\\Bar")
+
+	newA := filepath.Join(root, "src", "Bar", "A.php")
+	if _, err := os.Stat(newA); err != nil {
+		t.Fatalf("expected moved A at %s: %v", newA, err)
+	}
+	if _, err := os.Stat(oldA); err == nil {
+		t.Fatalf("expected old A path to not exist")
+	}
+
+	b, err := os.ReadFile(newA)
+	if err != nil {
+		t.Fatalf("read new A: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "namespace App\\Bar;") {
+		t.Fatalf("expected namespace updated, got: %q", got)
+	}
+	if strings.Contains(got, "use App\\Bar\\B") {
+		t.Fatalf("expected redundant use removed (same namespace), got: %q", got)
+	}
+	if !strings.Contains(got, "new B()") {
+		t.Fatalf("expected short usage to remain, got: %q", got)
+	}
+}
+
+func TestRenameNamespace_Positive_AddsUseForClassInUntouchedMultiNamespaceFile(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+	// Both files are in App\Foo. One is PSR-4 compliant and will be moved.
+	// The other contains 2+ namespace blocks and is skipped by renameNamespace, so its App\Foo\Dep class stays.
+	multi := filepath.Join(root, "src", "Foo", "Multi.php")
+	consumerOld := filepath.Join(root, "src", "Foo", "Consumer.php")
+
+	writeFile(t, multi, "<?php\nnamespace App\\Foo { class Dep {} }\nnamespace App\\Foo\\Other { class X {} }\n")
+	writeFile(t, consumerOld, "<?php\nnamespace App\\Foo;\nclass Consumer { public function f(): Dep { return new Dep(); } }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, multi, consumerOld)
+
+	renameNamespaceAndApply(t, consumerOld, float64(1), float64(14), "App\\Bar")
+
+	consumerNew := filepath.Join(root, "src", "Bar", "Consumer.php")
+	if _, err := os.Stat(consumerNew); err != nil {
+		t.Fatalf("expected moved consumer at %s: %v", consumerNew, err)
+	}
+	if _, err := os.Stat(consumerOld); err == nil {
+		t.Fatalf("expected old consumer path to not exist")
+	}
+
+	// Multi-namespace file must remain unchanged and in place.
+	if _, err := os.Stat(multi); err != nil {
+		t.Fatalf("expected multi-namespace file to remain at %s: %v", multi, err)
+	}
+	multiContent, _ := os.ReadFile(multi)
+	if strings.Contains(string(multiContent), "App\\Bar") {
+		t.Fatalf("did not expect multi file to be rewritten, got: %q", string(multiContent))
+	}
+
+	b, err := os.ReadFile(consumerNew)
+	if err != nil {
+		t.Fatalf("read consumer new: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "namespace App\\Bar;") {
+		t.Fatalf("expected consumer namespace updated, got: %q", got)
+	}
+	if !strings.Contains(got, "use App\\Foo\\Dep;") {
+		t.Fatalf("expected use to be added for Dep from untouched file, got: %q", got)
+	}
+	if !strings.Contains(got, "new Dep()") {
+		t.Fatalf("expected short usage Dep to remain, got: %q", got)
+	}
+}
