@@ -42,7 +42,7 @@ func TestFileMove_DifferentNamespace_UpdatesNamespaceAndReferences(t *testing.T)
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newContent, err := os.ReadFile(newPath)
 	if err != nil {
@@ -92,7 +92,7 @@ func TestFileMove_ToSameNamespaceAsImporter_RemovesRedundantUse(t *testing.T) {
 		t.Fatalf("WorkspaceWillRenameFiles failed: %v", err)
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newContent, err := os.ReadFile(newPath)
 	if err != nil {
@@ -146,7 +146,7 @@ func TestFileMove_AcrossPSR4Roots_UpdatesCorrectly(t *testing.T) {
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newContent, err := os.ReadFile(newPath)
 	if err != nil {
@@ -232,7 +232,7 @@ func TestFileMove_WithRename_UpdatesBoth(t *testing.T) {
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newContent, err := os.ReadFile(newPath)
 	if err != nil {

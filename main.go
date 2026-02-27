@@ -72,6 +72,8 @@ func main() {
 		TextDocumentCodeAction:     codeAction,
 		CodeActionResolve:          resolveCodeAction,
 		WorkspaceExecuteCommand:    executeCommand,
+		WorkspaceWillRenameFiles:   WorkspaceWillRenameFiles,
+		WorkspaceDidRenameFiles:    WorkspaceDidRenameFiles,
 		TextDocumentCodeLens: func(ctx *glsp.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
 			if indexerInstance == nil {
 				return nil, fmt.Errorf("indexer not initialized")
@@ -215,6 +217,30 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 		CodeActionProvider: &protocol.CodeActionOptions{
 			CodeActionKinds: []protocol.CodeActionKind{"refactor.move", "refactor.rename"},
 			ResolveProvider: boolPtr(true),
+		},
+		Workspace: &protocol.ServerCapabilitiesWorkspace{
+			FileOperations: &protocol.ServerCapabilitiesWorkspaceFileOperations{
+				WillRename: &protocol.FileOperationRegistrationOptions{
+					Filters: []protocol.FileOperationFilter{
+						{
+							Scheme: stringPtr("file"),
+							Pattern: protocol.FileOperationPattern{
+								Glob: "**/*.php",
+							},
+						},
+					},
+				},
+				DidRename: &protocol.FileOperationRegistrationOptions{
+					Filters: []protocol.FileOperationFilter{
+						{
+							Scheme: stringPtr("file"),
+							Pattern: protocol.FileOperationPattern{
+								Glob: "**/*.php",
+							},
+						},
+					},
+				},
+			},
 		},
 	}
 

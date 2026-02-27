@@ -46,7 +46,7 @@ func TestFolderRename_ShallowFolder_UpdatesAllFiles(t *testing.T) {
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newUserPath := filepath.Join(newFolderPath, "User.php")
 	newProductPath := filepath.Join(newFolderPath, "Product.php")
@@ -122,7 +122,7 @@ func TestFolderRename_DeepHierarchy_UpdatesRecursively(t *testing.T) {
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newModelPath := filepath.Join(newFolderPath, "Models", "User.php")
 	newServicePath := filepath.Join(newFolderPath, "Services", "UserService.php")
@@ -190,7 +190,7 @@ func TestFolderRename_MixedPSR4AndNonPSR4_OnlyUpdatesPSR4(t *testing.T) {
 		t.Fatalf("WorkspaceWillRenameFiles failed: %v", err)
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newPsr4Path := filepath.Join(newFolderPath, "User.php")
 	newNonPsr4Path := filepath.Join(newFolderPath, "helper.php")
@@ -276,7 +276,7 @@ func TestFolderRename_WithMultiNamespaceFiles_SkipsThoseFiles(t *testing.T) {
 		t.Fatalf("WorkspaceWillRenameFiles failed: %v", err)
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newGoodPath := filepath.Join(newFolderPath, "User.php")
 	newMultiPath := filepath.Join(newFolderPath, "Multi.php")
@@ -335,7 +335,7 @@ func TestFolderMove_UpdatesAllNamespaces(t *testing.T) {
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	newUserPath := filepath.Join(newFolderPath, "User.php")
 	userContent, err := os.ReadFile(newUserPath)
@@ -395,7 +395,7 @@ func TestBatchOperation_MultipleFiles_AllUpdated(t *testing.T) {
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	customerContent, err := os.ReadFile(customerPath)
 	if err != nil {

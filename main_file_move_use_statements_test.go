@@ -151,7 +151,8 @@ class Controller {
 		t.Logf("Test passed! Content:\n%s", contentStr)
 	})
 
-	// Тест 2: При перемещении файла, use statements для классов из СТАРОГО неймспейса должны обновляться
+	// Тест 2: При перемещении файла, use statements для классов из СТАРОГО неймспейса не должны переписываться,
+	// если эти классы не перемещались вместе с файлом.
 	t.Run("Old_Namespace_Class_Updates_Use", func(t *testing.T) {
 		root := t.TempDir()
 		workspaceRoot = root
@@ -281,13 +282,13 @@ class UserValidator {
 			t.Errorf("Expected namespace to be updated to App\\Services\\v2, got:\n%s", contentStr)
 		}
 
-		// Use statements должны указывать на новый неймспейс
-		if !strings.Contains(contentStr, "use App\\Services\\v2\\UserRepository;") {
-			t.Errorf("Expected use statement for UserRepository to point to new namespace, got:\n%s", contentStr)
+		// Use statements должны оставаться указывать на старый неймспейс (классы не перемещались)
+		if !strings.Contains(contentStr, "use App\\Services\\v1\\UserRepository;") {
+			t.Errorf("Expected use statement for UserRepository to remain in old namespace, got:\n%s", contentStr)
 		}
 
-		if !strings.Contains(contentStr, "use App\\Services\\v2\\UserValidator;") {
-			t.Errorf("Expected use statement for UserValidator to point to new namespace, got:\n%s", contentStr)
+		if !strings.Contains(contentStr, "use App\\Services\\v1\\UserValidator;") {
+			t.Errorf("Expected use statement for UserValidator to remain in old namespace, got:\n%s", contentStr)
 		}
 
 		t.Logf("Test passed! Content:\n%s", contentStr)

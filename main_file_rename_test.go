@@ -42,7 +42,7 @@ func TestFileRename_PSR4_SingleClass_UpdatesClassNameAndReferences(t *testing.T)
 		t.Fatalf("expected workspace edit with changes")
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	barContent, err := os.ReadFile(barPath)
 	if err != nil {
@@ -160,7 +160,7 @@ func TestFileRename_WithAliasedImports_PreservesAlias(t *testing.T) {
 		t.Fatalf("WorkspaceWillRenameFiles failed: %v", err)
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	usageContent, err := os.ReadFile(usagePath)
 	if err != nil {
@@ -205,7 +205,7 @@ func TestFileRename_WithGroupUse_UpdatesGroupUse(t *testing.T) {
 		t.Fatalf("WorkspaceWillRenameFiles failed: %v", err)
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	usageContent, err := os.ReadFile(usagePath)
 	if err != nil {
@@ -246,7 +246,7 @@ func TestFileRename_WithPHPDocReferences_UpdatesPHPDoc(t *testing.T) {
 		t.Fatalf("WorkspaceWillRenameFiles failed: %v", err)
 	}
 
-	applyWorkspaceEditOnDisk(t, edit)
+	applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 	usageContent, err := os.ReadFile(usagePath)
 	if err != nil {
@@ -286,7 +286,7 @@ func TestFileRename_CaseOnlyChange_HandlesCorrectly(t *testing.T) {
 	}
 
 	if edit != nil && len(edit.DocumentChanges) > 0 {
-		applyWorkspaceEditOnDisk(t, edit)
+		applyWillRenameWorkspaceEditAndClientRename(t, edit, params)
 
 		content, err := os.ReadFile(FOOPath)
 		if err != nil {

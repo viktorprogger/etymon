@@ -193,7 +193,20 @@ func WorkspaceWillRenameFiles(context *glsp.Context, params *protocol.RenameFile
 		}
 	}
 
-	result := &protocol.WorkspaceEdit{DocumentChanges: allDocumentChanges}
+	// IMPORTANT: In workspace/willRenameFiles the client (VS Code) performs the actual rename.
+	// Returning resource operations (RenameFile/DeleteFile/CreateFile) here can cause recursive
+	// rename events. We only return text edits.
+	var filtered []any
+	for _, dc := range allDocumentChanges {
+		switch dc.(type) {
+		case protocol.TextDocumentEdit:
+			filtered = append(filtered, dc)
+		default:
+			continue
+		}
+	}
+
+	result := &protocol.WorkspaceEdit{DocumentChanges: filtered}
 	log.Printf("Returning WorkspaceEdit with %d document changes", len(result.DocumentChanges))
 
 	// Отладочный лог структуры

@@ -71,6 +71,96 @@ func indexFiles(t *testing.T, idx *indexer.Indexer, paths ...string) {
 	}
 }
 
+func applyWillRenameWorkspaceEditAndClientRename(t *testing.T, wsEdit *protocol.WorkspaceEdit, params *protocol.RenameFilesParams) {
+	t.Helper()
+	var renameOldToNew []struct {
+		old string
+		new string
+	}
+	if params != nil {
+		for _, fr := range params.Files {
+			oldPath, err := uriToPath(string(fr.OldURI))
+			if err != nil {
+				t.Fatalf("old uriToPath: %v", err)
+			}
+			newPath, err := uriToPath(string(fr.NewURI))
+			if err != nil {
+				t.Fatalf("new uriToPath: %v", err)
+			}
+			renameOldToNew = append(renameOldToNew, struct {
+				old string
+				new string
+			}{
+				old: filepath.Clean(oldPath),
+				new: filepath.Clean(newPath),
+			})
+		}
+	}
+
+	if wsEdit != nil {
+		for _, dc := range wsEdit.DocumentChanges {
+			v, ok := dc.(protocol.TextDocumentEdit)
+			if !ok {
+				continue
+			}
+			p, err := uriToPath(string(v.TextDocument.URI))
+			if err != nil {
+				t.Fatalf("uriToPath: %v", err)
+			}
+			p = filepath.Clean(p)
+			if _, err := os.Stat(p); err != nil {
+				if os.IsNotExist(err) {
+					for _, m := range renameOldToNew {
+						if strings.HasPrefix(p, m.new+string(filepath.Separator)) {
+							rest := strings.TrimPrefix(p, m.new)
+							p = filepath.Clean(m.old + rest)
+							break
+						}
+						if p == m.new {
+							p = m.old
+							break
+						}
+					}
+				}
+			}
+			var edits []protocol.TextEdit
+			for _, raw := range v.Edits {
+				te, ok := raw.(protocol.TextEdit)
+				if !ok {
+					continue
+				}
+				edits = append(edits, te)
+			}
+			if len(edits) == 0 {
+				continue
+			}
+			applyTextEditsToFile(t, p, edits)
+		}
+	}
+
+	if params == nil {
+		return
+	}
+	for _, fr := range params.Files {
+		oldPath, err := uriToPath(string(fr.OldURI))
+		if err != nil {
+			t.Fatalf("old uriToPath: %v", err)
+		}
+		newPath, err := uriToPath(string(fr.NewURI))
+		if err != nil {
+			t.Fatalf("new uriToPath: %v", err)
+		}
+		oldPath = filepath.Clean(oldPath)
+		newPath = filepath.Clean(newPath)
+		if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Rename(oldPath, newPath); err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+	}
+}
+
 func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 	t.Helper()
 	if wsEdit == nil {
