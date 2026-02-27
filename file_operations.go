@@ -13,6 +13,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+	treesitter "github.com/tree-sitter/go-tree-sitter"
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
 	"github.com/viktorprogger/php-lsp-go/pkg/store"
 )
@@ -300,6 +301,178 @@ func WorkspaceDidRenameFiles(context *glsp.Context, params *protocol.RenameFiles
 	return nil
 }
 
+// getFileContent получает актуальное содержимое файла из редактора или с диска
+func getFileContent(filePath string) ([]byte, error) {
+	uri := protocol.DocumentUri(pathToURI(filePath))
+	return readCurrentDocumentContent(uri, filePath)
+}
+
+// findUseStatementReplacements находит замены только в use statements, не в namespace_definition
+func findUseStatementReplacements(content []byte, oldBase string) [][2]int {
+	oldBase = strings.Trim(oldBase, "\\")
+	if len(content) == 0 || oldBase == "" {
+		return nil
+	}
+
+	doc, err := analysis.Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	seen := map[[2]int]struct{}{}
+	out := make([][2]int, 0, 16)
+	add := func(start, end int) {
+		if start < 0 || end < start || end > len(content) {
+			return
+		}
+		key := [2]int{start, end}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+
+	matchNode := func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		r := n.Range()
+		nStart := int(r.StartByte)
+		nEnd := int(r.EndByte)
+		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
+			return
+		}
+		text := strings.TrimPrefix(strings.TrimSpace(string(content[nStart:nEnd])), "\\")
+		if len(text) < len(oldBase) {
+			return
+		}
+		if text[:len(oldBase)] != oldBase {
+			return
+		}
+		if len(text) > len(oldBase) {
+			next := text[len(oldBase)]
+			if next != '\\' {
+				return
+			}
+		}
+		add(nStart, nStart+len(oldBase))
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+
+		// Ищем только use statements, не namespace definitions
+		if n.Kind() == "namespace_use_declaration" {
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+					matchNode(c)
+				}
+			}
+		}
+
+		// Рекурсивно обходим дочерние узлы
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+// findUseStatementReplacementsForClass находит замены для конкретного класса в use statements
+func findUseStatementReplacementsForClass(content []byte, oldFullName, newFullName string) [][2]int {
+	if len(content) == 0 || oldFullName == "" {
+		return nil
+	}
+
+	doc, err := analysis.Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	seen := map[[2]int]struct{}{}
+	out := make([][2]int, 0, 16)
+	add := func(start, end int) {
+		if start < 0 || end < start || end > len(content) {
+			return
+		}
+		key := [2]int{start, end}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+
+	matchNode := func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		r := n.Range()
+		nStart := int(r.StartByte)
+		nEnd := int(r.EndByte)
+		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
+			return
+		}
+		text := strings.TrimSpace(string(content[nStart:nEnd]))
+		// Сравниваем полное имя класса (без начального \)
+		text = strings.TrimPrefix(text, "\\")
+
+		if text == oldFullName {
+			add(nStart, nEnd)
+		}
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+
+		// Ищем только use statements, не namespace definitions
+		if n.Kind() == "namespace_use_declaration" {
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "namespace_use_clause" || c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+					matchNode(c)
+				}
+			}
+		}
+
+		// Рекурсивно обходим дочерние узлы
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
 func isDirectory(path string) bool {
 	info, err := os.Lstat(path) // Используем Lstat для проверки символических ссылок
 	if err != nil {
@@ -408,7 +581,7 @@ func handleFileRename(oldPath, newPath string) (*protocol.WorkspaceEdit, error) 
 }
 
 func handleFileRenameInPlace(oldPath, newPath, oldClassName, newClassName string) (*protocol.WorkspaceEdit, error) {
-	content, err := os.ReadFile(oldPath)
+	content, err := getFileContent(oldPath)
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +637,7 @@ func handleFileRenameInPlace(oldPath, newPath, oldClassName, newClassName string
 }
 
 func handleFileMove(oldPath, newPath, oldClassName, newClassName string) (*protocol.WorkspaceEdit, error) {
-	content, err := os.ReadFile(oldPath)
+	content, err := getFileContent(oldPath)
 	if err != nil {
 		return nil, err
 	}
@@ -719,7 +892,7 @@ func handleFolderRename(oldPath, newPath string) (*protocol.WorkspaceEdit, error
 
 	var filesToProcess []fileInfo
 	for _, oldFilePath := range allPhpFiles {
-		content, err := os.ReadFile(oldFilePath)
+		content, err := getFileContent(oldFilePath)
 		if err != nil {
 			continue
 		}
@@ -761,11 +934,8 @@ func handleFolderRename(oldPath, newPath string) (*protocol.WorkspaceEdit, error
 			continue
 		}
 
-		// Проверяем PSR-4 валидность для нового файла
-		expectedNew, okNew := psr4ExpectedPath(workspaceRoot, mappings, newFullName)
-		if !okNew || filepath.Clean(newFilePath) != expectedNew {
-			continue
-		}
+		// Не проверяем PSR-4 для нового файла - мы же собираемся обновить его неймспейс
+		// PSR-4 валидность будет обеспечена после обновления неймспейса
 
 		filesToProcess = append(filesToProcess, fileInfo{
 			OldPath:   oldFilePath,
@@ -780,118 +950,119 @@ func handleFolderRename(oldPath, newPath string) (*protocol.WorkspaceEdit, error
 
 	// Если есть PSR4 файлы для обработки, добавляем текстовые редакты для обновления неймспейсов
 	if len(filesToProcess) > 0 {
-		// Используем полные неймспейсы для замены
-		firstFile := filesToProcess[0]
-		oldBase := firstFile.OldNS
-		newBase := firstFile.NewNS
+		byPath := map[string][]protocol.TextEdit{}
+		addEdit := func(path string, r protocol.Range, newText string) {
+			byPath[filepath.Clean(path)] = append(byPath[filepath.Clean(path)], protocol.TextEdit{Range: r, NewText: newText})
+		}
 
-		if oldBase != "" && newBase != "" {
-			byPath := map[string][]protocol.TextEdit{}
-			addEdit := func(path string, r protocol.Range, newText string) {
-				byPath[filepath.Clean(path)] = append(byPath[filepath.Clean(path)], protocol.TextEdit{Range: r, NewText: newText})
+		offsetToPoint := func(b []byte, off int) (int, int) {
+			if off < 0 {
+				off = 0
+			}
+			if off > len(b) {
+				off = len(b)
+			}
+			before := b[:off]
+			line := bytes.Count(before, []byte("\n"))
+			col := off
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = off - lastNL - 1
+			}
+			return line, col
+		}
+
+		// Обновляем неймспейсы в каждом перемещенном PSR4 файле
+		for _, file := range filesToProcess {
+			// Читаем содержимое нового файла (куда перемещаем)
+			content, err := getFileContent(file.NewPath)
+			if err != nil {
+				// Если новый файл еще не существует, читаем из старого и будем применять к новому
+				content, err = getFileContent(file.OldPath)
+				if err != nil {
+					continue
+				}
 			}
 
-			offsetToPoint := func(b []byte, off int) (int, int) {
-				if off < 0 {
-					off = 0
-				}
-				if off > len(b) {
-					off = len(b)
-				}
-				before := b[:off]
-				line := bytes.Count(before, []byte("\n"))
-				col := off
-				if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
-					col = off - lastNL - 1
-				}
-				return line, col
+			replacements := analysis.FindNamespaceBaseReplacements(content, file.OldNS)
+			for _, r := range replacements {
+				sl, sc := offsetToPoint(content, r[0])
+				el, ec := offsetToPoint(content, r[1])
+				addEdit(file.NewPath, protocol.Range{
+					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+				}, file.NewNS)
 			}
+		}
 
-			// Обновляем неймспейсы в перемещенных PSR4 файлах
-			for _, file := range filesToProcess {
-				content, err := os.ReadFile(file.OldPath)
+		// Обновляем ссылки во всех PHP файлах проекта (кроме перемещенных)
+		allPHP, err := listPhpFilesRecursively(workspaceRoot)
+		if err == nil {
+			for _, path := range allPHP {
+				// Пропускаем перемещенные файлы
+				isProcessed := false
+				for _, file := range filesToProcess {
+					if path == file.NewPath {
+						isProcessed = true
+						break
+					}
+				}
+				if isProcessed {
+					continue
+				}
+
+				content, err := getFileContent(path)
 				if err != nil {
 					continue
 				}
 
-				replacements := analysis.FindNamespaceBaseReplacements(content, oldBase)
-				for _, r := range replacements {
-					sl, sc := offsetToPoint(content, r[0])
-					el, ec := offsetToPoint(content, r[1])
-					addEdit(file.NewPath, protocol.Range{
-						Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-						End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
-					}, newBase)
+				// Пропускаем multi-namespace файлы
+				if analysis.CountNamespaceDefinitions(content) > 1 {
+					continue
 				}
-			}
 
-			// Обновляем ссылки во всех PHP файлах проекта
-			allPHP, err := listPhpFilesRecursively(workspaceRoot)
-			if err == nil {
-				for _, path := range allPHP {
-					// Пропускаем уже обработанные файлы
-					isProcessed := false
-					for _, file := range filesToProcess {
-						if path == file.NewPath {
-							isProcessed = true
-							break
-						}
-					}
-					if isProcessed {
-						continue
-					}
-
-					content, err := os.ReadFile(path)
-					if err != nil {
-						continue
-					}
-
-					// Пропускаем multi-namespace файлы
-					if analysis.CountNamespaceDefinitions(content) > 1 {
-						continue
-					}
-
-					replacements := analysis.FindNamespaceBaseReplacements(content, oldBase)
+				// Обновляем use statements для всех перемещенных классов
+				for _, file := range filesToProcess {
+					replacements := findUseStatementReplacementsForClass(content, file.OldFull, file.NewFull)
 					for _, r := range replacements {
 						sl, sc := offsetToPoint(content, r[0])
 						el, ec := offsetToPoint(content, r[1])
 						addEdit(path, protocol.Range{
 							Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
 							End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
-						}, newBase)
+						}, file.NewFull)
 					}
 				}
 			}
+		}
 
-			for path, edits := range byPath {
-				if len(edits) == 0 {
-					continue
+		for path, edits := range byPath {
+			if len(edits) == 0 {
+				continue
+			}
+
+			sort.Slice(edits, func(i, j int) bool {
+				ai := edits[i].Range.Start
+				aj := edits[j].Range.Start
+				if ai.Line != aj.Line {
+					return ai.Line < aj.Line
 				}
+				return ai.Character < aj.Character
+			})
 
-				sort.Slice(edits, func(i, j int) bool {
-					ai := edits[i].Range.Start
-					aj := edits[j].Range.Start
-					if ai.Line != aj.Line {
-						return ai.Line < aj.Line
-					}
-					return ai.Character < aj.Character
-				})
+			editsAny := make([]any, 0, len(edits))
+			for _, e := range edits {
+				editsAny = append(editsAny, e)
+			}
 
-				editsAny := make([]any, 0, len(edits))
-				for _, e := range edits {
-					editsAny = append(editsAny, e)
-				}
-
-				documentChanges = append(documentChanges, protocol.TextDocumentEdit{
-					TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
-						TextDocumentIdentifier: protocol.TextDocumentIdentifier{
-							URI: protocol.DocumentUri(pathToURI(path)),
-						},
-						Version: nil,
+			documentChanges = append(documentChanges, protocol.TextDocumentEdit{
+				TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
+					TextDocumentIdentifier: protocol.TextDocumentIdentifier{
+						URI: protocol.DocumentUri(pathToURI(path)),
 					},
-					Edits: editsAny,
-				})
-			}
+					Version: nil,
+				},
+				Edits: editsAny,
+			})
 		}
 	}
 
@@ -918,7 +1089,7 @@ func buildMoveAndRenameClass(
 		if b, ok := fileContents[path]; ok {
 			return b, nil
 		}
-		b, err := os.ReadFile(path)
+		b, err := getFileContent(path)
 		if err != nil {
 			return nil, err
 		}

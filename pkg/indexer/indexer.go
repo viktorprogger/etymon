@@ -37,6 +37,7 @@ type Indexer struct {
 	startupTotal      int32
 	startupDone       int32
 	startupEndOnce    sync.Once
+	fileContentReader func(filePath string) ([]byte, error)
 }
 
 type profilingStats struct {
@@ -166,6 +167,7 @@ type IndexerConfig struct {
 	RootPath                string
 	DBPath                  string
 	StartupProgressCallback ProgressCallback
+	FileContentReader       func(filePath string) ([]byte, error)
 }
 
 func maxProcsFromRuntime() int {
@@ -213,6 +215,7 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		profile:           parseProfileEnabled(),
 		batchSize:         parseBatchSize(),
 		startupProgressCb: config.StartupProgressCallback,
+		fileContentReader: config.FileContentReader,
 	}, nil
 }
 
@@ -451,7 +454,12 @@ func (i *Indexer) indexFile(filePath string) error {
 	}
 
 	readStart := time.Now()
-	content, err := ioutil.ReadFile(filePath)
+	var content []byte
+	if i.fileContentReader != nil {
+		content, err = i.fileContentReader(filePath)
+	} else {
+		content, err = ioutil.ReadFile(filePath)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
@@ -510,7 +518,10 @@ func (i *Indexer) ReindexFile(filePath string) error {
 	delete(i.indexedFiles, filePath)
 	i.mu.Unlock()
 
-	return i.indexFile(filePath)
+	if err := i.indexFile(filePath); err != nil {
+		return err
+	}
+	return i.flushBatch()
 }
 
 type ProgressCallback func(current, total int, message string)
@@ -543,7 +554,12 @@ func (i *Indexer) buildReindexResult(filePath string) reindexResult {
 	}
 
 	readStart := time.Now()
-	content, err := ioutil.ReadFile(filePath)
+	var content []byte
+	if i.fileContentReader != nil {
+		content, err = i.fileContentReader(filePath)
+	} else {
+		content, err = ioutil.ReadFile(filePath)
+	}
 	if err != nil {
 		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to read file: %w", err)}
 	}

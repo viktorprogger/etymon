@@ -373,8 +373,6 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			}
 		}
 
-		log.Printf("buildExtendsLens: checking %s.%s for parent method (parent: %s, method: %s)", cleanParentName, cleanMethodName, cleanParentName, cleanMethodName)
-
 		// Find parent classes
 		parents, err := idx.FindParents(cleanParentName)
 		if err != nil {
@@ -382,7 +380,6 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			return nil
 		}
 
-		log.Printf("buildExtendsLens: found %d parents for %s", len(parents), cleanParentName)
 		if len(parents) == 0 {
 			return nil
 		}
@@ -393,7 +390,6 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			parentMethod, err := idx.FindSymbolByName(parent.Name + "::" + cleanMethodName)
 			if err == nil && parentMethod != nil {
 				parentMethods = append(parentMethods, *parentMethod)
-				log.Printf("buildExtendsLens: found parent method %s::%s", parent.Name, cleanMethodName)
 			}
 		}
 
@@ -494,15 +490,12 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		symbolName = sym.Name
 	}
 
-	log.Printf("buildExtendsLens: checking %s for parents", symbolName)
-
 	parents, err := idx.FindParents(symbolName)
 	if err != nil {
 		log.Printf("buildExtendsLens: FindParents error for %s: %v", symbolName, err)
 		return nil
 	}
 
-	log.Printf("buildExtendsLens: found %d parents for %s", len(parents), symbolName)
 	if len(parents) == 0 {
 		return nil
 	}

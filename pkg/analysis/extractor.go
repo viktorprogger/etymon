@@ -993,6 +993,51 @@ func ExtractNamespaceNameByteRange(content []byte) (int, int, bool) {
 	return start, end, found
 }
 
+func ExtractFirstClassNameByteRange(content []byte) (int, int, bool) {
+	if len(content) == 0 {
+		return 0, 0, false
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return 0, 0, false
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return 0, 0, false
+	}
+
+	var start, end int
+	found := false
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind() == "class_declaration" {
+			nameNode := n.ChildByFieldName("name")
+			if nameNode != nil {
+				r := nameNode.Range()
+				start = int(r.StartByte)
+				end = int(r.EndByte)
+				found = start >= 0 && end > start && end <= len(content)
+			}
+			return
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+			if found {
+				return
+			}
+		}
+	}
+
+	walk(root)
+	return start, end, found
+}
+
 func FindNamespaceBaseReplacements(content []byte, oldBase string) [][2]int {
 	oldBase = strings.Trim(oldBase, "\\")
 	if len(content) == 0 || oldBase == "" {
@@ -1162,11 +1207,12 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 
 func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
 	content := nodeText(&c.Node, doc.Content)
+	localNS := enclosingNamespace(&c.Node, doc)
 
 	switch captureName {
 	case "function_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindFunction,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1205,7 +1251,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindClass,
 			ParentName: parentName,
 			Interfaces: interfaces,
@@ -1215,7 +1261,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "interface_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindInterface,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1225,7 +1271,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "trait_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindTrait,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1235,7 +1281,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "enum_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindEnum,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1270,7 +1316,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "usage":
-		name := resolveQualifiedName(content, nsInfo)
+		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
 		if p := c.Node.Parent(); p != nil {
 			switch p.Kind() {
 			case "member_call_expression":
@@ -1306,6 +1352,10 @@ func isInsideUseDeclaration(node *treesitter.Node) bool {
 }
 
 func resolveQualifiedName(name string, nsInfo *NamespaceInfo) string {
+	return resolveQualifiedNameWithNamespace(name, nsInfo, "")
+}
+
+func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, namespace string) string {
 	if strings.Contains(name, "\\") {
 		return name
 	}
@@ -1315,11 +1365,46 @@ func resolveQualifiedName(name string, nsInfo *NamespaceInfo) string {
 		}
 	}
 
-	if nsInfo != nil && nsInfo.Namespace != "" && !strings.HasPrefix(name, "\\") {
-		return nsInfo.Namespace + "\\" + name
+	if namespace == "" && nsInfo != nil {
+		namespace = nsInfo.Namespace
+	}
+	if namespace != "" && !strings.HasPrefix(name, "\\") {
+		return namespace + "\\" + name
 	}
 
 	return name
+}
+
+func enclosingNamespace(node *treesitter.Node, doc *Document) string {
+	if node == nil || doc == nil || len(doc.Content) == 0 {
+		return ""
+	}
+
+	var parts []string
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		if p.Kind() != "namespace_definition" {
+			continue
+		}
+		nameNode := p.ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, doc.Content), "\\"))
+		if name == "" {
+			continue
+		}
+		parts = append(parts, name)
+	}
+
+	if len(parts) == 0 {
+		return ""
+	}
+
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+
+	return strings.Join(parts, "\\")
 }
 
 func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *NamespaceInfo) string {
