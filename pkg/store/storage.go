@@ -379,6 +379,9 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 	var inheritanceArgs []any
 	var implementationArgs []any
 
+	// Используем map для дедупликации usage
+	usageKeySet := make(map[string]bool)
+
 	flush := func() error {
 		if err := execBatchedInsert(tx, symbolInsertPrefix, symbolCols, symbolArgs); err != nil {
 			return err
@@ -397,6 +400,10 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		usageArgs = usageArgs[:0]
 		inheritanceArgs = inheritanceArgs[:0]
 		implementationArgs = implementationArgs[:0]
+		// Очищаем set для следующего батча
+		for k := range usageKeySet {
+			delete(usageKeySet, k)
+		}
 		return nil
 	}
 
@@ -424,14 +431,25 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 			}
 
 		case analysis.SymbolKindUsage:
-			usageArgs = append(usageArgs,
-				symbol.Name,
+			// Создаем уникальный ключ для дедупликации
+			usageKey := fmt.Sprintf("%s:%d:%d:%d:%d",
 				symbol.FilePath,
 				symbol.Range.StartPoint.Row+1,
 				symbol.Range.StartPoint.Column,
 				symbol.Range.EndPoint.Row+1,
-				symbol.Range.EndPoint.Column,
-			)
+				symbol.Range.EndPoint.Column)
+
+			if !usageKeySet[usageKey] {
+				usageKeySet[usageKey] = true
+				usageArgs = append(usageArgs,
+					symbol.Name,
+					symbol.FilePath,
+					symbol.Range.StartPoint.Row+1,
+					symbol.Range.StartPoint.Column,
+					symbol.Range.EndPoint.Row+1,
+					symbol.Range.EndPoint.Column,
+				)
+			}
 		}
 
 		if len(symbolArgs)/symbolCols >= sqliteInsertBatchSize ||
@@ -592,14 +610,20 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 	normalized := strings.TrimPrefix(strings.TrimSpace(symbolName), "\\")
 	withLeading := "\\" + normalized
 
+	// Извлекаем короткое имя для поиска
+	shortName := normalized
+	if lastBackslash := strings.LastIndex(normalized, "\\"); lastBackslash >= 0 {
+		shortName = normalized[lastBackslash+1:]
+	}
+
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages 
-		WHERE symbol_name = ? OR symbol_name = ?
+		WHERE symbol_name = ? OR symbol_name = ? OR symbol_name = ?
 		ORDER BY file_path, line
 	`
 
-	rows, err := s.db.Query(query, normalized, withLeading)
+	rows, err := s.db.Query(query, normalized, withLeading, shortName)
 	if err != nil {
 		return nil, err
 	}

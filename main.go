@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/tliron/glsp/server"
+	treesitter "github.com/tree-sitter/go-tree-sitter"
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
 	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
 	"github.com/viktorprogger/php-lsp-go/pkg/lsp"
@@ -1329,6 +1331,22 @@ func psr4ExpectedPath(root string, mappings []psr4Mapping, fullName string) (str
 	return "", false
 }
 
+func psr4ExpectedPaths(root string, mappings []psr4Mapping, fullName string) []string {
+	var paths []string
+	for _, m := range mappings {
+		if !strings.HasPrefix(fullName, m.Prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(fullName, m.Prefix)
+		rel := strings.ReplaceAll(rest, "\\", string(filepath.Separator)) + ".php"
+		for _, dir := range m.Dirs {
+			expected := filepath.Join(root, dir, rel)
+			paths = append(paths, filepath.Clean(expected))
+		}
+	}
+	return paths
+}
+
 func executeGetMoveClassInfoCommand(params *protocol.ExecuteCommandParams) (any, error) {
 	if indexerInstance == nil {
 		return nil, fmt.Errorf("indexer not initialized")
@@ -2422,38 +2440,7 @@ func buildMoveClassWorkspaceEdit(
 		namespaceByFile[path] = ns
 		return ns
 	}
-	addDeleteLineEdit := func(path string, startOffset int, endOffset int) {
-		if startOffset < 0 || endOffset < startOffset {
-			return
-		}
-		content, err := readContent(path)
-		if err != nil {
-			return
-		}
-		offsetToPoint := func(b []byte, off int) (int, int) {
-			if off < 0 {
-				off = 0
-			}
-			if off > len(b) {
-				off = len(b)
-			}
-			before := b[:off]
-			line := bytes.Count(before, []byte("\n"))
-			col := off
-			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
-				col = off - lastNL - 1
-			}
-			return line, col
-		}
 
-		sl, sc := offsetToPoint(content, startOffset)
-		el, ec := offsetToPoint(content, endOffset)
-		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
-		}
-		addEdit(path, r, "")
-	}
 	addReplaceOffsetEdit := func(path string, startOffset int, endOffset int, newText string) {
 		if startOffset < 0 || endOffset < startOffset {
 			return
@@ -2486,6 +2473,53 @@ func buildMoveClassWorkspaceEdit(
 		addEdit(path, r, newText)
 	}
 
+	addDeleteLineEdit := func(path string, startOffset int, endOffset int) {
+		if startOffset < 0 || endOffset < startOffset {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+
+		// Находим начало и конец строки для полного удаления
+		lineStart := startOffset
+		for lineStart > 0 && content[lineStart-1] != '\n' {
+			lineStart--
+		}
+
+		lineEnd := endOffset
+		for lineEnd < len(content) && content[lineEnd] != '\n' {
+			lineEnd++
+		}
+		if lineEnd < len(content) {
+			lineEnd++ // Включаем \n
+		}
+
+		offsetToPoint := func(b []byte, off int) (int, int) {
+			if off < 0 {
+				off = 0
+			}
+			if off > len(b) {
+				off = len(b)
+			}
+			before := b[:off]
+			line := bytes.Count(before, []byte("\n"))
+			col := off
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = off - lastNL - 1
+			}
+			return line, col
+		}
+		sl, sc := offsetToPoint(content, lineStart)
+		el, ec := offsetToPoint(content, lineEnd)
+		r := protocol.Range{
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+		}
+		addEdit(path, r, "")
+	}
+
 	oldFullName := definitionSymbol.Name
 	newShortName := shortSymbolName(newFullName)
 	noOpMove := strings.TrimSpace(namespaceOf(oldFullName)) == strings.TrimSpace(newNamespace)
@@ -2506,25 +2540,6 @@ func buildMoveClassWorkspaceEdit(
 
 	ensureGroupUseEdits(oldDefinitionFile)
 
-	deleteRedundantUse := func(path string) {
-		if noOpMove {
-			return
-		}
-		if strings.TrimSpace(newNamespace) == "" {
-			return
-		}
-		if strings.TrimSpace(getNamespace(path)) != strings.TrimSpace(newNamespace) {
-			return
-		}
-		content, err := readContent(path)
-		if err != nil {
-			return
-		}
-		locs := analysis.FindSimpleUseDeclarationByteRanges(content, definitionSymbol.Name)
-		for _, loc := range locs {
-			addDeleteLineEdit(path, loc[0], loc[1])
-		}
-	}
 	updateSimpleUse := func(path string) {
 		content, err := readContent(path)
 		if err != nil {
@@ -2533,6 +2548,11 @@ func buildMoveClassWorkspaceEdit(
 		locs := analysis.FindUseClauseNameRanges(content, definitionSymbol.Name)
 		for _, loc := range locs {
 			addReplaceOffsetEdit(path, loc[0], loc[1], newFullName)
+		}
+		// Also handle group use clauses - replace short name with new short name
+		groupLocs := analysis.FindGroupUseClauseNameRanges(content, definitionSymbol.Name)
+		for _, loc := range groupLocs {
+			addReplaceOffsetEdit(path, loc[0], loc[1], newShortName)
 		}
 	}
 	updateFullyQualified := func(path string) {
@@ -2706,12 +2726,215 @@ func buildMoveClassWorkspaceEdit(
 		insertText := "use " + newFullName + ";\n"
 		addReplaceOffsetEdit(path, off, off, insertText)
 	}
+
+	updateNamespaceUseStatements := func(path string) {
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+
+		// Обновляем все use statements, которые указывают на старый неймспейс
+		oldNS := namespaceOf(oldFullName)
+		newNS := namespaceOf(newFullName)
+
+		if oldNS != newNS {
+			useLocs := analysis.FindUseStatementsByNamespace(content, oldNS)
+			for _, loc := range useLocs {
+				useText := string(content[loc[0]:loc[1]])
+				// Заменяем старый неймспейс на новый
+				newUseText := strings.ReplaceAll(useText, oldNS+"\\", newNS+"\\")
+
+				// Проверяем, не является ли этот use statement избыточным для класса из того же файла
+				// Если это перемещаемый файл, проверяем, есть ли класс с таким же именем в файле
+				if path == oldDefinitionFile {
+					// Ищем имя класса в use statement
+					useParts := strings.Fields(strings.TrimPrefix(newUseText, "use "))
+					if len(useParts) > 0 {
+						className := strings.TrimSuffix(useParts[0], ";")
+						className = strings.TrimSuffix(className, "\\")
+						lastSlash := strings.LastIndex(className, "\\")
+						if lastSlash >= 0 {
+							className = className[lastSlash+1:]
+						}
+
+						// Проверяем, есть ли класс с таким именем в файле
+						doc, parseErr := analysis.Parse(context.Background(), content, "")
+						if parseErr == nil && doc != nil && doc.Tree != nil {
+							defer doc.Tree.Close()
+							root := doc.Tree.RootNode()
+							if root != nil {
+								var found bool
+								var walk func(n *treesitter.Node)
+								walk = func(n *treesitter.Node) {
+									if n == nil || found {
+										return
+									}
+									if n.Kind() == "class_declaration" || n.Kind() == "interface_declaration" || n.Kind() == "trait_declaration" {
+										for i := uint(0); i < n.ChildCount(); i++ {
+											child := n.Child(i)
+											if child.Kind() == "name" {
+												r := child.Range()
+												fileClassName := string(content[r.StartByte:r.EndByte])
+												if fileClassName == className {
+													found = true
+													break
+												}
+											}
+										}
+									}
+									for i := uint(0); i < n.ChildCount(); i++ {
+										walk(n.Child(i))
+									}
+								}
+								walk(root)
+
+								// Если класс найден в файле, удаляем use statement вместо обновления
+								if found {
+									log.Printf("updateNamespaceUseStatements: removing redundant use for class %s", className)
+									addDeleteLineEdit(path, loc[0], loc[1])
+									continue
+								}
+							}
+						}
+					}
+				}
+
+				addReplaceOffsetEdit(path, loc[0], loc[1], newUseText)
+			}
+		}
+	}
+
+	addUseStatementsForSameFileClasses := func(path string) {
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+
+		// Находим все классы в перемещаемом файле
+		movedFileContent, err := readContent(oldDefinitionFile)
+		if err != nil {
+			return
+		}
+
+		doc, parseErr := analysis.Parse(context.Background(), movedFileContent, "")
+		if parseErr != nil || doc == nil || doc.Tree == nil {
+			return
+		}
+		defer doc.Tree.Close()
+
+		root := doc.Tree.RootNode()
+		if root == nil {
+			return
+		}
+
+		// Собираем все классы в перемещаемом файле, кроме главного класса
+		var classesInMovedFile []string
+		var mainClassName string
+		var walk func(n *treesitter.Node)
+		walk = func(n *treesitter.Node) {
+			if n == nil {
+				return
+			}
+			if n.Kind() == "class_declaration" || n.Kind() == "interface_declaration" || n.Kind() == "trait_declaration" {
+				// Получаем имя класса
+				for i := uint(0); i < n.ChildCount(); i++ {
+					child := n.Child(i)
+					if child.Kind() == "name" {
+						r := child.Range()
+						className := string(movedFileContent[r.StartByte:r.EndByte])
+						// Сохраняем главный класс
+						if className == shortSymbolName(definitionSymbol.Name) {
+							mainClassName = className
+						} else {
+							classesInMovedFile = append(classesInMovedFile, className)
+						}
+						break
+					}
+				}
+			}
+			for i := uint(0); i < n.ChildCount(); i++ {
+				walk(n.Child(i))
+			}
+		}
+
+		walk(root)
+
+		// Для каждого класса в перемещаемом файле, добавляем use statement в текущем файле если он используется
+		for _, className := range classesInMovedFile {
+			// Проверяем, используется ли класс в текущем файле
+			if bytes.Contains(content, []byte("new "+className)) ||
+				bytes.Contains(content, []byte(className+"::")) {
+
+				// Добавляем use statement для классов из того же файла, если они используются в главном классе
+				// или для классов из других файлов
+				if path == oldDefinitionFile {
+					// Проверяем, используется ли класс в главном классе
+					if !bytes.Contains(content, []byte("class "+mainClassName+" {")) {
+						continue
+					}
+
+					// Проверяем, используется ли класс внутри главного класса
+					mainClassStart := bytes.Index(content, []byte("class "+mainClassName+" {"))
+					if mainClassStart == -1 {
+						continue
+					}
+
+					mainClassEnd := bytes.Index(content[mainClassStart:], []byte("}"))
+					if mainClassEnd == -1 {
+						continue
+					}
+					mainClassEnd += mainClassStart
+
+					mainClassContent := content[mainClassStart:mainClassEnd]
+					if !bytes.Contains(mainClassContent, []byte(className)) {
+						continue
+					}
+				}
+
+				// Добавляем use statement
+				fullClassName := newNamespace + "\\" + className
+				insertText := "use " + fullClassName + ";\n"
+
+				// Находим место для вставки после namespace
+				lines := bytes.SplitAfter(content, []byte("\n"))
+				off := 0
+				pos := 0
+				afterNamespace := 0
+				for _, ln := range lines {
+					trim := bytes.TrimLeft(ln, " \t\r")
+					if bytes.HasPrefix(trim, []byte("namespace ")) {
+						afterNamespace = pos + len(ln)
+					}
+					pos += len(ln)
+				}
+				if afterNamespace > 0 {
+					off = afterNamespace
+				}
+				pos = 0
+				lastUseEnd := 0
+				for _, ln := range lines {
+					trim := bytes.TrimLeft(ln, " \t\r")
+					if bytes.HasPrefix(trim, []byte("use ")) {
+						lastUseEnd = pos + len(ln)
+					}
+					pos += len(ln)
+				}
+				if lastUseEnd > off {
+					off = lastUseEnd
+				}
+
+				addReplaceOffsetEdit(path, off, off, insertText)
+			}
+		}
+	}
+
 	for path := range affected {
 		updateSimpleUse(path)
+		updateNamespaceUseStatements(path)
 		updateFullyQualified(path)
+		addUseStatementsForSameFileClasses(path)
 		ensureGroupUseEdits(path)
 		ensureUseForPhpDocShort(path)
-		deleteRedundantUse(path)
 	}
 
 	for _, ref := range references {

@@ -350,6 +350,118 @@ func FindSimpleUseDeclarationByteRanges(content []byte, fullName string) [][2]in
 	return out
 }
 
+func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
+	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
+	if len(content) == 0 || fullName == "" {
+		return nil
+	}
+
+	// Extract the short name from the full name
+	parts := strings.Split(fullName, "\\")
+	if len(parts) == 0 {
+		return nil
+	}
+	shortName := parts[len(parts)-1]
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 8)
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			// Check if this is a group use declaration
+			var group *treesitter.Node
+			var baseNode *treesitter.Node
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "namespace_use_group" {
+					group = c
+				}
+				if baseNode == nil && (c.Kind() == "namespace_name" || c.Kind() == "qualified_name") {
+					baseNode = c
+				}
+			}
+
+			// Only process group use declarations
+			if group != nil && baseNode != nil {
+				baseText := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
+
+				// Check if the full name matches the base namespace + short name
+				expectedFullName := baseText
+				if baseText != "" {
+					expectedFullName = baseText + "\\" + shortName
+				} else {
+					expectedFullName = shortName
+				}
+
+				if expectedFullName == fullName {
+					// Look for the short name within the group use clauses
+					for j := uint(0); j < group.NamedChildCount(); j++ {
+						clause := group.NamedChild(j)
+						if clause == nil || clause.Kind() != "namespace_use_clause" {
+							continue
+						}
+
+						nameNode := clause.ChildByFieldName("name")
+						if nameNode == nil {
+							for k := uint(0); k < clause.NamedChildCount(); k++ {
+								cc := clause.NamedChild(k)
+								if cc == nil {
+									continue
+								}
+								if cc.Kind() == "qualified_name" || cc.Kind() == "name" || cc.Kind() == "namespace_name" {
+									nameNode = cc
+									break
+								}
+							}
+						}
+
+						if nameNode != nil {
+							text := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+							if text == shortName {
+								r := nameNode.Range()
+								start := int(r.StartByte)
+								end := int(r.EndByte)
+								if start >= 0 && end >= start && end <= len(content) {
+									if start < len(content) && content[start] == '\\' {
+										start++
+									}
+									// Use the matched text length for stability
+									stableEnd := start + len(shortName)
+									if stableEnd <= len(content) {
+										out = append(out, [2]int{start, stableEnd})
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
 func FindGroupUseBaseRanges(content []byte, oldNS string, fullName string) [][2]int {
 	oldNS = strings.TrimPrefix(strings.TrimSpace(oldNS), "\\")
 	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
@@ -1243,4 +1355,52 @@ func makeRangeFromNode(node treesitter.Node) Range {
 			Column: int(r.EndPoint.Column),
 		},
 	}
+}
+
+func FindUseStatementsByNamespace(content []byte, namespace string) [][2]int {
+	namespace = strings.TrimPrefix(strings.TrimSpace(namespace), "\\")
+	if len(content) == 0 || namespace == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 8)
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			// Получаем полный текст use declaration
+			r := n.Range()
+			useText := string(content[r.StartByte:r.EndByte])
+
+			// Проверяем, начинается ли use statement с указанного неймспейса
+			// Поддерживаем форматы:
+			// use App\OldNamespace\ClassName;
+			// use App\OldNamespace\{Class1, Class2};
+			// use App\OldNamespace\ClassName as Alias;
+
+			if strings.HasPrefix(useText, "use "+namespace+"\\") ||
+				strings.HasPrefix(useText, "use "+namespace+"\\{") {
+				out = append(out, [2]int{int(r.StartByte), int(r.EndByte)})
+			}
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+
+	walk(root)
+	return out
 }

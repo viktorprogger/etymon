@@ -1,0 +1,437 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	protocol "github.com/tliron/glsp/protocol_3_16"
+	"github.com/viktorprogger/php-lsp-go/pkg/store"
+)
+
+func TestFileMove_UseStatementsUpdate(t *testing.T) {
+	// Тест 1: При перемещении файла в другой неймспейс, use statements для классов из того же неймспейса должны добавляться
+	t.Run("Same_Namespace_Class_Adds_Use", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		// Создаем исходный файл с классом, который использует другой класс из того же неймспейса
+		oldDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3")
+		oldPath := filepath.Join(oldDir, "PropertyController.php")
+		writeFile(t, oldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+class PropertyController {
+    public function getProperties() {
+        $handler = new PropertyHandler(); // Использует класс из того же неймспейса
+        return $handler->handle();
+    }
+}
+
+class PropertyHandler {
+    public function handle() {
+        return ['properties' => []];
+    }
+}`)
+
+		// Создаем файл с использованием PropertyController
+		controllerPath := filepath.Join(root, "src", "Controller.php")
+		writeFile(t, controllerPath, `<?php
+namespace App;
+
+use App\Presentation\ApiExternal\v3\PropertyController;
+
+class Controller {
+    public function getProperty() {
+        $controller = new PropertyController();
+        return $controller->getProperties();
+    }
+}`)
+
+		// Индексируем все файлы в проекте
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("Failed to start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+
+		// Перемещаем файл в другой неймспейс
+		newDir := filepath.Join(root, "src", "Presentation", "Api", "v4")
+		newPath := filepath.Join(newDir, "PropertyController.php")
+
+		// Используем buildMoveClassWorkspaceEdit напрямую с моковым символом
+		symbol := &store.SymbolInfo{
+			Name:     "App\\Presentation\\ApiExternal\\v3\\PropertyController",
+			FilePath: oldPath,
+			Line:     4,
+			Col:      7,
+			EndLine:  4,
+			EndCol:   24,
+		}
+
+		refs := []store.UsageInfo{
+			{FilePath: controllerPath, Line: 5, Col: 20, EndLine: 5, EndCol: 37},
+		}
+
+		edit, err := buildMoveClassWorkspaceEdit(
+			oldPath,
+			newPath,
+			symbol,
+			refs,
+			"App\\Presentation\\Api\\v4\\PropertyController",
+			"App\\Presentation\\Api\\v4",
+		)
+		if err != nil {
+			t.Fatalf("Failed to build workspace edit: %v", err)
+		}
+
+		if edit == nil {
+			t.Fatal("Expected workspace edit, got nil")
+		}
+
+		// Выводим отладочную информацию
+		t.Logf("buildMoveClassWorkspaceEdit returned %d documentChanges", len(edit.DocumentChanges))
+		for i, dc := range edit.DocumentChanges {
+			switch v := dc.(type) {
+			case protocol.RenameFile:
+				t.Logf("  DocumentChange %d: RenameFile %s -> %s", i, v.OldURI, v.NewURI)
+			case protocol.TextDocumentEdit:
+				t.Logf("  DocumentChange %d: TextDocumentEdit for %s with %d edits", i, v.TextDocument.URI, len(v.Edits))
+			default:
+				t.Logf("  DocumentChange %d: Unknown type %T", i, dc)
+			}
+		}
+
+		// Добавляем RenameFile операцию для перемещения файла, если её нет
+		hasRename := false
+		for _, dc := range edit.DocumentChanges {
+			if _, ok := dc.(protocol.RenameFile); ok {
+				hasRename = true
+				break
+			}
+		}
+		if !hasRename {
+			edit.DocumentChanges = append([]any{
+				protocol.RenameFile{
+					Kind:   "rename",
+					OldURI: protocol.DocumentUri(pathToURI(oldPath)),
+					NewURI: protocol.DocumentUri(pathToURI(newPath)),
+				},
+			}, edit.DocumentChanges...)
+		}
+
+		// Применяем изменения
+		applyWorkspaceEditOnDisk(t, edit)
+
+		// Проверяем, что в перемещенном файле добавлен use statement для PropertyHandler
+		newContent, err := os.ReadFile(newPath)
+		if err != nil {
+			t.Fatalf("Failed to read new file: %v", err)
+		}
+
+		contentStr := string(newContent)
+
+		// Должен быть обновлен неймспейс
+		if !strings.Contains(contentStr, "namespace App\\Presentation\\Api\\v4;") {
+			t.Errorf("Expected namespace to be updated to App\\Presentation\\Api\\v4, got:\n%s", contentStr)
+		}
+
+		// Должен быть добавлен use statement для PropertyHandler
+		if !strings.Contains(contentStr, "use App\\Presentation\\Api\\v4\\PropertyHandler;") {
+			t.Errorf("Expected use statement for PropertyHandler, got:\n%s", contentStr)
+		}
+
+		// Использование PropertyHandler должно остаться коротким именем
+		if !strings.Contains(contentStr, "$handler = new PropertyHandler()") {
+			t.Errorf("Expected PropertyHandler to be used as short name, got:\n%s", contentStr)
+		}
+
+		t.Logf("Test passed! Content:\n%s", contentStr)
+	})
+
+	// Тест 2: При перемещении файла, use statements для классов из СТАРОГО неймспейса должны обновляться
+	t.Run("Old_Namespace_Class_Updates_Use", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		// Создаем исходный файл с классом, который использует класс из старого неймспейса через use
+		oldDir := filepath.Join(root, "src", "Services", "v1")
+		oldPath := filepath.Join(oldDir, "UserService.php")
+		writeFile(t, oldPath, `<?php
+namespace App\Services\v1;
+
+use App\Services\v1\UserRepository;
+use App\Services\v1\UserValidator;
+
+class UserService {
+    public function getUser($id) {
+        $repo = new UserRepository();
+        $validator = new UserValidator();
+        
+        if ($validator->validate($id)) {
+            return $repo->find($id);
+        }
+        return null;
+    }
+}`)
+
+		// Создаем классы из того же неймспейса
+		writeFile(t, filepath.Join(oldDir, "UserRepository.php"), `<?php
+namespace App\Services\v1;
+
+class UserRepository {
+    public function find($id) {
+        return ["id" => $id, "name" => "Test"];
+    }
+}`)
+
+		writeFile(t, filepath.Join(oldDir, "UserValidator.php"), `<?php
+namespace App\Services\v1;
+
+class UserValidator {
+    public function validate($id) {
+        return $id > 0;
+    }
+}`)
+
+		// Индексируем все файлы в проекте
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("Failed to start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+
+		// Перемещаем файл в другой неймспейс
+		newDir := filepath.Join(root, "src", "Services", "v2")
+		newPath := filepath.Join(newDir, "UserService.php")
+
+		// Используем buildMoveClassWorkspaceEdit напрямую с моковым символом
+		symbol := &store.SymbolInfo{
+			Name:     "App\\Services\\v1\\UserService",
+			FilePath: oldPath,
+			Line:     6,
+			Col:      7,
+			EndLine:  6,
+			EndCol:   17,
+		}
+
+		edit, err := buildMoveClassWorkspaceEdit(
+			oldPath,
+			newPath,
+			symbol,
+			[]store.UsageInfo{},
+			"App\\Services\\v2\\UserService",
+			"App\\Services\\v2",
+		)
+		if err != nil {
+			t.Fatalf("Failed to build workspace edit: %v", err)
+		}
+
+		if edit == nil {
+			t.Fatal("Expected workspace edit, got nil")
+		}
+
+		// Выводим отладочную информацию для второго теста
+		t.Logf("buildMoveClassWorkspaceEdit returned %d documentChanges", len(edit.DocumentChanges))
+		for i, dc := range edit.DocumentChanges {
+			switch v := dc.(type) {
+			case protocol.RenameFile:
+				t.Logf("  DocumentChange %d: RenameFile %s -> %s", i, v.OldURI, v.NewURI)
+			case protocol.TextDocumentEdit:
+				t.Logf("  DocumentChange %d: TextDocumentEdit for %s with %d edits", i, v.TextDocument.URI, len(v.Edits))
+			default:
+				t.Logf("  DocumentChange %d: Unknown type %T", i, dc)
+			}
+		}
+
+		// Добавляем RenameFile операцию для перемещения файла, если её нет
+		hasRename := false
+		for _, dc := range edit.DocumentChanges {
+			if _, ok := dc.(protocol.RenameFile); ok {
+				hasRename = true
+				break
+			}
+		}
+		if !hasRename {
+			edit.DocumentChanges = append([]any{
+				protocol.RenameFile{
+					Kind:   "rename",
+					OldURI: protocol.DocumentUri(pathToURI(oldPath)),
+					NewURI: protocol.DocumentUri(pathToURI(newPath)),
+				},
+			}, edit.DocumentChanges...)
+		}
+
+		// Применяем изменения
+		applyWorkspaceEditOnDisk(t, edit)
+
+		// Проверяем, что use statements обновлены
+		newContent, err := os.ReadFile(newPath)
+		if err != nil {
+			t.Fatalf("Failed to read new file: %v", err)
+		}
+
+		contentStr := string(newContent)
+
+		// Должен быть обновлен неймспейс
+		if !strings.Contains(contentStr, "namespace App\\Services\\v2;") {
+			t.Errorf("Expected namespace to be updated to App\\Services\\v2, got:\n%s", contentStr)
+		}
+
+		// Use statements должны указывать на новый неймспейс
+		if !strings.Contains(contentStr, "use App\\Services\\v2\\UserRepository;") {
+			t.Errorf("Expected use statement for UserRepository to point to new namespace, got:\n%s", contentStr)
+		}
+
+		if !strings.Contains(contentStr, "use App\\Services\\v2\\UserValidator;") {
+			t.Errorf("Expected use statement for UserValidator to point to new namespace, got:\n%s", contentStr)
+		}
+
+		t.Logf("Test passed! Content:\n%s", contentStr)
+	})
+
+	// Тест 3: При перемещении файла, избыточные use statements для классов из того же неймспейса должны удаляться
+	t.Run("Redundant_Use_Statements_Removed", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		// Создаем исходный файл с избыточными use statements для классов из того же файла
+		oldDir := filepath.Join(root, "src", "Models", "v1")
+		oldPath := filepath.Join(oldDir, "User.php")
+		writeFile(t, oldPath, `<?php
+namespace App\Models\v1;
+
+use App\Models\v1\UserRepository; // Избыточный use - класс из того же файла
+use App\Services\LogService;      // Не избыточный - класс из другого неймспейса
+
+class User {
+    public function getData($id) {
+        $repo = new UserRepository();
+        $logger = new LogService();
+        
+        return $logger->log($repo->find($id));
+    }
+}
+
+class UserRepository {
+    public function find($id) {
+        return ["id" => $id];
+    }
+}`)
+
+		// Создаем LogService в другом неймспейсе
+		writeFile(t, filepath.Join(root, "src", "Services", "LogService.php"), `<?php
+namespace App\Services;
+
+class LogService {
+    public function log($data) {
+        return ["logged" => true, "data" => $data];
+    }
+}`)
+
+		// Индексируем все файлы в проекте
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("Failed to start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+
+		// Перемещаем файл в другой неймспейс
+		newDir := filepath.Join(root, "src", "Models", "v2")
+		newPath := filepath.Join(newDir, "User.php")
+
+		// Используем buildMoveClassWorkspaceEdit напрямую с моковым символом
+		symbol := &store.SymbolInfo{
+			Name:     "App\\Models\\v1\\User",
+			FilePath: oldPath,
+			Line:     8,
+			Col:      7,
+			EndLine:  8,
+			EndCol:   11,
+		}
+
+		edit, err := buildMoveClassWorkspaceEdit(
+			oldPath,
+			newPath,
+			symbol,
+			[]store.UsageInfo{},
+			"App\\Models\\v2\\User",
+			"App\\Models\\v2",
+		)
+		if err != nil {
+			t.Fatalf("Failed to build workspace edit: %v", err)
+		}
+
+		if edit == nil {
+			t.Fatal("Expected workspace edit, got nil")
+		}
+
+		// Выводим отладочную информацию для третьего теста
+		t.Logf("buildMoveClassWorkspaceEdit returned %d documentChanges", len(edit.DocumentChanges))
+		for i, dc := range edit.DocumentChanges {
+			switch v := dc.(type) {
+			case protocol.RenameFile:
+				t.Logf("  DocumentChange %d: RenameFile %s -> %s", i, v.OldURI, v.NewURI)
+			case protocol.TextDocumentEdit:
+				t.Logf("  DocumentChange %d: TextDocumentEdit for %s with %d edits", i, v.TextDocument.URI, len(v.Edits))
+			default:
+				t.Logf("  DocumentChange %d: Unknown type %T", i, dc)
+			}
+		}
+
+		// Добавляем RenameFile операцию для перемещения файла, если её нет
+		hasRename := false
+		for _, dc := range edit.DocumentChanges {
+			if _, ok := dc.(protocol.RenameFile); ok {
+				hasRename = true
+				break
+			}
+		}
+		if !hasRename {
+			edit.DocumentChanges = append([]any{
+				protocol.RenameFile{
+					Kind:   "rename",
+					OldURI: protocol.DocumentUri(pathToURI(oldPath)),
+					NewURI: protocol.DocumentUri(pathToURI(newPath)),
+				},
+			}, edit.DocumentChanges...)
+		}
+
+		// Применяем изменения
+		applyWorkspaceEditOnDisk(t, edit)
+
+		// Проверяем, что избыточные use statements удалены
+		newContent, err := os.ReadFile(newPath)
+		if err != nil {
+			t.Fatalf("Failed to read new file: %v", err)
+		}
+
+		contentStr := string(newContent)
+
+		// Должен быть обновлен неймспейс
+		if !strings.Contains(contentStr, "namespace App\\Models\\v2;") {
+			t.Errorf("Expected namespace to be updated to App\\Models\\v2, got:\n%s", contentStr)
+		}
+
+		// Избыточный use statement должен быть удален
+		if strings.Contains(contentStr, "use App\\Models\\v2\\UserRepository;") {
+			t.Errorf("Expected redundant use statement for UserRepository to be removed, got:\n%s", contentStr)
+		}
+
+		// Неизбыточный use statement должен остаться и быть обновленным
+		if !strings.Contains(contentStr, "use App\\Services\\LogService;") {
+			t.Errorf("Expected non-redundant use statement for LogService to remain, got:\n%s", contentStr)
+		}
+
+		// Использование класса из того же файла должно остаться коротким
+		if !strings.Contains(contentStr, "$repo = new UserRepository()") {
+			t.Errorf("Expected UserRepository to be used as short name, got:\n%s", contentStr)
+		}
+
+		t.Logf("Test passed! Content:\n%s", contentStr)
+	})
+}
