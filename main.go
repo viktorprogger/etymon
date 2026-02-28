@@ -2578,53 +2578,6 @@ func buildMoveClassWorkspaceEdit(
 		addEdit(path, r, newText)
 	}
 
-	addDeleteLineEdit := func(path string, startOffset int, endOffset int) {
-		if startOffset < 0 || endOffset < startOffset {
-			return
-		}
-		content, err := readContent(path)
-		if err != nil {
-			return
-		}
-
-		// Находим начало и конец строки для полного удаления
-		lineStart := startOffset
-		for lineStart > 0 && content[lineStart-1] != '\n' {
-			lineStart--
-		}
-
-		lineEnd := endOffset
-		for lineEnd < len(content) && content[lineEnd] != '\n' {
-			lineEnd++
-		}
-		if lineEnd < len(content) {
-			lineEnd++ // Включаем \n
-		}
-
-		offsetToPoint := func(b []byte, off int) (int, int) {
-			if off < 0 {
-				off = 0
-			}
-			if off > len(b) {
-				off = len(b)
-			}
-			before := b[:off]
-			line := bytes.Count(before, []byte("\n"))
-			col := off
-			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
-				col = off - lastNL - 1
-			}
-			return line, col
-		}
-		sl, sc := offsetToPoint(content, lineStart)
-		el, ec := offsetToPoint(content, lineEnd)
-		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
-		}
-		addEdit(path, r, "")
-	}
-
 	oldFullName = definitionSymbol.Name
 	oldShortName := shortSymbolName(oldFullName)
 	newShortName := shortSymbolName(newFullName)
@@ -2647,6 +2600,7 @@ func buildMoveClassWorkspaceEdit(
 		}
 	}
 	noOpMove := strings.TrimSpace(namespaceOf(oldFullName)) == strings.TrimSpace(newNamespace)
+	oldNamespace := strings.TrimSpace(namespaceOf(oldFullName))
 
 	ensureGroupUseEdits := func(path string) {
 		content, err := readContent(path)
@@ -2691,6 +2645,9 @@ func buildMoveClassWorkspaceEdit(
 	}
 	removeRedundantUseInTargetNamespace := func(path string) {
 		// If a file is already in the target namespace, it should use short names and not import itself.
+		if noOpMove {
+			return
+		}
 		if strings.TrimSpace(newNamespace) == "" {
 			return
 		}
@@ -2712,7 +2669,7 @@ func buildMoveClassWorkspaceEdit(
 		for _, full := range candidates {
 			locs := analysis.FindSimpleUseDeclarationByteRanges(content, full)
 			for _, loc := range locs {
-				addDeleteLineEdit(path, loc[0], loc[1])
+				addReplaceOffsetEdit(path, loc[0], loc[1], "")
 			}
 		}
 	}
@@ -2878,6 +2835,70 @@ func buildMoveClassWorkspaceEdit(
 		addReplaceOffsetEdit(path, off, off, insertText)
 	}
 
+	ensureUseForShortRefsAfterMove := func(path string) {
+		if noOpMove {
+			return
+		}
+		if strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		fileNS := strings.Trim(strings.TrimSpace(getNamespace(path)), "\\")
+		// Only applies to files that were previously in the old namespace and now need an import.
+		if strings.TrimSpace(fileNS) == "" || strings.TrimSpace(oldNamespace) == "" {
+			return
+		}
+		if strings.TrimSpace(fileNS) != strings.TrimSpace(oldNamespace) {
+			return
+		}
+		if strings.TrimSpace(fileNS) == strings.TrimSpace(newNamespace) {
+			return
+		}
+		// If already imports the new full name, nothing to do.
+		if len(analysis.FindUseClauseNameRanges(content, newFullName)) > 0 {
+			return
+		}
+
+		aliasMap := getAliasMap(path)
+		// If short name is already used for something else, don't insert a conflicting import.
+		if resolved, ok := aliasMap[newShortName]; ok && resolved != "" && resolved != oldFullName {
+			return
+		}
+
+		// Insert after namespace declaration and after any existing use declarations.
+		off := 0
+		lines := bytes.SplitAfter(content, []byte("\n"))
+		pos := 0
+		afterNamespace := 0
+		for _, ln := range lines {
+			trim := bytes.TrimLeft(ln, " \t\r")
+			if bytes.HasPrefix(trim, []byte("namespace ")) {
+				afterNamespace = pos + len(ln)
+			}
+			pos += len(ln)
+		}
+		if afterNamespace > 0 {
+			off = afterNamespace
+		}
+		pos = 0
+		lastUseEnd := 0
+		for _, ln := range lines {
+			trim := bytes.TrimLeft(ln, " \t\r")
+			if bytes.HasPrefix(trim, []byte("use ")) {
+				lastUseEnd = pos + len(ln)
+			}
+			pos += len(ln)
+		}
+		if lastUseEnd > off {
+			off = lastUseEnd
+		}
+		insertText := "use " + newFullName + ";\n"
+		addReplaceOffsetEdit(path, off, off, insertText)
+	}
+
 	addUseStatementsForSameFileClasses := func(path string) {
 		content, err := readContent(path)
 		if err != nil {
@@ -2988,6 +3009,8 @@ func buildMoveClassWorkspaceEdit(
 		ensureUseForPhpDocShort(path)
 	}
 
+	needsShortRefUse := map[string]bool{}
+
 	for _, ref := range references {
 		path := ref.FilePath
 		content, err := readContent(path)
@@ -2997,6 +3020,7 @@ func buildMoveClassWorkspaceEdit(
 		// If the file is already in the target namespace, keep short usages as-is.
 		inTargetNamespace := strings.TrimSpace(newNamespace) != "" && strings.TrimSpace(getNamespace(path)) == strings.TrimSpace(newNamespace)
 		aliasMap := getAliasMap(path)
+		fileNS := strings.TrimSpace(getNamespace(path))
 
 		startLine := ref.Line - 1
 		endLine := ref.EndLine - 1
@@ -3029,6 +3053,19 @@ func buildMoveClassWorkspaceEdit(
 			// Qualified occurrences were already handled by updateFullyQualified.
 			continue
 		}
+
+		// If this is a short-name reference from a file that used to be in the old namespace,
+		// and there is no explicit import/alias for it, we need to add a new `use newFullName;`.
+		if !noOpMove && strings.TrimSpace(fileNS) != "" && strings.TrimSpace(oldNamespace) != "" {
+			if strings.TrimSpace(fileNS) == strings.TrimSpace(oldNamespace) {
+				if oldText == oldShortName {
+					if resolved, ok := aliasMap[oldShortName]; !ok || strings.TrimSpace(resolved) == "" {
+						needsShortRefUse[path] = true
+					}
+				}
+			}
+		}
+
 		replacement := newShortName
 		if strings.Contains(oldText, "\\") {
 			replacement = newFullName
@@ -3052,6 +3089,13 @@ func buildMoveClassWorkspaceEdit(
 			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
 		}
 		addEdit(path, r, replacement)
+	}
+
+	for path, need := range needsShortRefUse {
+		if !need {
+			continue
+		}
+		ensureUseForShortRefsAfterMove(path)
 	}
 
 	// PHPDoc edits for affected files (resolvable refs only)

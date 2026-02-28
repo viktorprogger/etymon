@@ -482,6 +482,62 @@ func TestMoveClass_Positive_RemoveRedundantUseWhenSameNamespaceAfterMove(t *test
 	}
 }
 
+func TestMoveClass_Positive_AddsUseForPreviouslySameNamespaceShortReferences(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\nclass Consumer { public function x(Foo $a): Foo { return new Foo(); } }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Foo;") {
+		t.Fatalf("expected new use import for moved class, got: %q", got)
+	}
+	if strings.Contains(got, "x(App2\\Foo") || strings.Contains(got, "x(\\App2\\Foo") {
+		t.Fatalf("did not expect typehint to become qualified when import added, got: %q", got)
+	}
+}
+
+func TestMoveClass_Positive_EnumReferencedByInstanceof_AddsUseAfterMove(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	languagePath := filepath.Join(root, "src", "Language.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+	writeFile(t, languagePath, "<?php\nnamespace App;\nenum Language: string { case EN = 'en'; }\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\nfinal class Consumer { public function x(mixed $a): bool { return $a instanceof Language; } }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, languagePath, consumerPath)
+
+	_, _ = moveClassAndApply(t, languagePath, float64(1), float64(5), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Language;") {
+		t.Fatalf("expected new use import for moved enum, got: %q", got)
+	}
+	if !strings.Contains(got, "instanceof Language") {
+		t.Fatalf("expected short instanceof usage to remain, got: %q", got)
+	}
+}
+
 func TestMoveClass_Positive_AliasedUse_ImportUpdated_AliasPreserved(t *testing.T) {
 	root := t.TempDir()
 	workspaceRoot = root

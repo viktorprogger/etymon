@@ -151,6 +151,73 @@ class Controller {
 		t.Logf("Test passed! Content:\n%s", contentStr)
 	})
 
+	// Тест 1b: При перемещении enum в другой неймспейс, файлы, использующие его через instanceof без use,
+	// должны получить новый use statement.
+	t.Run("Same_Namespace_Enum_Instanceof_Adds_Use", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		oldDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3")
+		languageOldPath := filepath.Join(oldDir, "Language.php")
+		controllerOldPath := filepath.Join(oldDir, "PropertyController.php")
+		writeFile(t, languageOldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+enum Language: string {
+    case EN = 'en';
+}
+`)
+		writeFile(t, controllerOldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+final class PropertyController {
+    public function resolve(mixed $x): string {
+        if ($x instanceof Language) {
+            return $x->value;
+        }
+        return 'fr';
+    }
+}
+`)
+
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("Failed to start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+		if err := indexerInstance.ReindexFile(languageOldPath); err != nil {
+			t.Fatalf("reindex language: %v", err)
+		}
+		if err := indexerInstance.ReindexFile(controllerOldPath); err != nil {
+			t.Fatalf("reindex controller: %v", err)
+		}
+		if err := indexerInstance.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+
+		newDir := filepath.Join(root, "src", "Presentation", "Api", "v4")
+		languageNewPath := filepath.Join(newDir, "Language.php")
+		edit, err := handleFileMove(languageOldPath, languageNewPath, "Language", "Language")
+		if err != nil {
+			t.Fatalf("handleFileMove failed: %v", err)
+		}
+		applyWorkspaceEditOnDisk(t, edit)
+
+		// Consumer stays in old location; it should now import the moved enum.
+		controllerContent, err := os.ReadFile(controllerOldPath)
+		if err != nil {
+			t.Fatalf("Failed to read controller: %v", err)
+		}
+		controllerStr := string(controllerContent)
+		if !strings.Contains(controllerStr, "use App\\Presentation\\Api\\v4\\Language;") {
+			t.Fatalf("Expected use statement for moved enum Language, got:\n%s", controllerStr)
+		}
+		if !strings.Contains(controllerStr, "instanceof Language") {
+			t.Fatalf("Expected short instanceof usage to remain, got:\n%s", controllerStr)
+		}
+	})
+
 	// Тест 2: При перемещении файла, use statements для классов из СТАРОГО неймспейса не должны переписываться,
 	// если эти классы не перемещались вместе с файлом.
 	t.Run("Old_Namespace_Class_Updates_Use", func(t *testing.T) {

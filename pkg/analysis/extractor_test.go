@@ -100,6 +100,7 @@ function helper(): void {
 		t.Fatalf("tree is nil")
 	}
 	defer doc.Tree.Close()
+	t.Logf("AST: %s", doc.Tree.RootNode().ToSexp())
 
 	symbols, err := ExtractSymbolsTreeSitter(doc)
 	if err != nil {
@@ -157,6 +158,94 @@ use App\Foo\{Bar, Baz as Qux};
 	}
 	if got := info.Aliases["Qux"]; got != "App\\Foo\\Baz" {
 		t.Fatalf("unexpected alias Qux -> %q", got)
+	}
+}
+
+func TestExtractSymbolsTreeSitter_InstanceofUsage(t *testing.T) {
+	src := []byte(`<?php
+namespace App\Models;
+
+final class Controller {
+    public function run(mixed $x): void {
+        if ($x instanceof Language) {
+        }
+    }
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+	t.Logf("AST: %s", doc.Tree.RootNode().ToSexp())
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	found := false
+	for _, s := range symbols {
+		if s.Kind == SymbolKindUsage && s.Name == "App\\Models\\Language" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected usage symbol for instanceof Language")
+	}
+}
+
+func TestExtractSymbolsTreeSitter_ExtendsImplementsAndTraitUse_ShortNames(t *testing.T) {
+	src := []byte(`<?php
+namespace App\Models;
+
+trait TT {}
+interface I1 {}
+class Base {}
+
+final class C extends Base implements I1 {
+    use TT;
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+	t.Logf("AST: %s", doc.Tree.RootNode().ToSexp())
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	need := map[string]bool{
+		"App\\Models\\Base": false,
+		"App\\Models\\I1":   false,
+		"App\\Models\\TT":   false,
+	}
+	for _, s := range symbols {
+		if s.Kind != SymbolKindUsage {
+			continue
+		}
+		if _, ok := need[s.Name]; ok {
+			need[s.Name] = true
+		}
+	}
+
+	for name, ok := range need {
+		if !ok {
+			t.Fatalf("expected usage symbol for %s", name)
+		}
 	}
 }
 

@@ -95,6 +95,14 @@
   (type_list
     (named_type (name) @usage)))
 
+; Extends / implements clauses may use short names
+(base_clause (name) @usage)
+(class_interface_clause (name) @usage)
+
+; Trait use inside class
+(use_declaration (name) @usage)
+(use_declaration (qualified_name) @usage)
+
 ; Instanceof expressions - right side of binary_expression
 (binary_expression
   (qualified_name) @usage)

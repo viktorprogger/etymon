@@ -6,8 +6,94 @@ import (
 	"strings"
 	"testing"
 
+	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/viktorprogger/php-lsp-go/pkg/store"
 )
+
+func resolveRenamedPath(t *testing.T, wsEdit *protocol.WorkspaceEdit, originalPath string) string {
+	t.Helper()
+	if wsEdit == nil {
+		return originalPath
+	}
+	originalPath = filepath.Clean(originalPath)
+	for _, dc := range wsEdit.DocumentChanges {
+		rf, ok := dc.(protocol.RenameFile)
+		if !ok {
+			continue
+		}
+		oldPath, err := uriToPath(string(rf.OldURI))
+		if err != nil {
+			continue
+		}
+		newPath, err := uriToPath(string(rf.NewURI))
+		if err != nil {
+			continue
+		}
+		if filepath.Clean(oldPath) == originalPath {
+			return filepath.Clean(newPath)
+		}
+	}
+	return originalPath
+}
+
+func usageForNthSubstring(t *testing.T, filePath string, content string, substr string, n int) store.UsageInfo {
+	t.Helper()
+	if n <= 0 {
+		n = 1
+	}
+	idx := -1
+	searchFrom := 0
+	for i := 0; i < n; i++ {
+		at := strings.Index(content[searchFrom:], substr)
+		if at < 0 {
+			t.Fatalf("substring %q occurrence %d not found in %s", substr, n, filePath)
+		}
+		idx = searchFrom + at
+		searchFrom = idx + len(substr)
+	}
+
+	before := content[:idx]
+	line := strings.Count(before, "\n") + 1
+	col := idx
+	if lastNL := strings.LastIndex(before, "\n"); lastNL >= 0 {
+		col = idx - lastNL - 1
+	}
+	endCol := col + len(substr)
+	return store.UsageInfo{FilePath: filePath, Line: line, Col: col, EndLine: line, EndCol: endCol}
+}
+
+func usageForTokenInLine(t *testing.T, filePath string, content string, lineNeedle string, token string, occurrence int) store.UsageInfo {
+	t.Helper()
+	if occurrence <= 0 {
+		occurrence = 1
+	}
+	idxLine := strings.Index(content, lineNeedle)
+	if idxLine < 0 {
+		t.Fatalf("line needle %q not found in %s", lineNeedle, filePath)
+	}
+	lineStart := strings.LastIndex(content[:idxLine], "\n") + 1
+	lineEndRel := strings.Index(content[lineStart:], "\n")
+	lineEnd := len(content)
+	if lineEndRel >= 0 {
+		lineEnd = lineStart + lineEndRel
+	}
+	lineText := content[lineStart:lineEnd]
+	idxTok := -1
+	searchFrom := 0
+	for i := 0; i < occurrence; i++ {
+		at := strings.Index(lineText[searchFrom:], token)
+		if at < 0 {
+			t.Fatalf("token %q occurrence %d not found on line containing %q in %s", token, occurrence, lineNeedle, filePath)
+		}
+		idxTok = searchFrom + at
+		searchFrom = idxTok + len(token)
+	}
+	beforeLineStart := content[:lineStart]
+	line := strings.Count(beforeLineStart, "\n") + 1
+	col := idxTok
+	endCol := col + len(token)
+	return store.UsageInfo{FilePath: filePath, Line: line, Col: col, EndLine: line, EndCol: endCol}
+}
 
 func TestNamespaceUpdate_Logic(t *testing.T) {
 	// Тест 1: PSR-4 файл - неймспейс должен обновиться
@@ -58,7 +144,8 @@ class User {
 		applyWorkspaceEditOnDisk(t, edit)
 
 		// Проверяем, что неймспейс обновился в старом файле
-		updatedContent, err := os.ReadFile(oldPath)
+		updatedPath := resolveRenamedPath(t, edit, oldPath)
+		updatedContent, err := os.ReadFile(updatedPath)
 		if err != nil {
 			t.Fatalf("Failed to read updated file: %v", err)
 		}
@@ -114,7 +201,8 @@ class TestClass {
 		applyWorkspaceEditOnDisk(t, edit)
 
 		// Проверяем, что неймспейс не изменился
-		updatedContent, err := os.ReadFile(oldPath)
+		updatedPath := resolveRenamedPath(t, edit, oldPath)
+		updatedContent, err := os.ReadFile(updatedPath)
 		if err != nil {
 			t.Fatalf("Failed to read updated file: %v", err)
 		}
@@ -128,6 +216,7 @@ class TestClass {
 	t.Run("Namespace_Only_Short_Names_Unchanged", func(t *testing.T) {
 		root := t.TempDir()
 		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":""}}}`)
 
 		// Создаем файл с использованием класса
 		oldPath := filepath.Join(root, "User.php")
@@ -158,6 +247,11 @@ class Controller {
 
 		// Вызываем buildMoveClassWorkspaceEdit - меняем только неймспейс
 		newPath := filepath.Join(root, "Services", "User.php")
+		useContentBytes, err := os.ReadFile(usePath)
+		if err != nil {
+			t.Fatalf("read use file: %v", err)
+		}
+		useContent := string(useContentBytes)
 		edit, err := buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -170,11 +264,11 @@ class Controller {
 				EndCol:   11,
 			},
 			[]store.UsageInfo{
-				{FilePath: usePath, Line: 4, Col: 6, EndLine: 4, EndCol: 19},    // use App\Models\User
-				{FilePath: usePath, Line: 5, Col: 6, EndLine: 5, EndCol: 26},    // use App\Models\User as UserModel
-				{FilePath: usePath, Line: 9, Col: 27, EndLine: 9, EndCol: 31},   // : User
-				{FilePath: usePath, Line: 10, Col: 22, EndLine: 10, EndCol: 26}, // new User()
-				{FilePath: usePath, Line: 11, Col: 23, EndLine: 11, EndCol: 31}, // new UserModel()
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User;", 1),
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User as UserModel;", 1),
+				usageForTokenInLine(t, usePath, useContent, "public function getUser(): User", "User", 2),
+				usageForTokenInLine(t, usePath, useContent, "$user = new User();", "User", 1),
+				usageForTokenInLine(t, usePath, useContent, "$model = new UserModel();", "UserModel", 1),
 			},
 			"App\\Services\\User",
 			"App\\Services",
@@ -218,6 +312,7 @@ class Controller {
 	t.Run("Class_Only_Short_Names_Changed", func(t *testing.T) {
 		root := t.TempDir()
 		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":""}}}`)
 
 		// Создаем файл с использованием класса
 		oldPath := filepath.Join(root, "User.php")
@@ -248,6 +343,11 @@ class Controller {
 
 		// Вызываем buildMoveClassWorkspaceEdit - меняем только имя класса
 		newPath := filepath.Join(root, "Customer.php")
+		useContentBytes, err := os.ReadFile(usePath)
+		if err != nil {
+			t.Fatalf("read use file: %v", err)
+		}
+		useContent := string(useContentBytes)
 		edit, err := buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -260,11 +360,11 @@ class Controller {
 				EndCol:   11,
 			},
 			[]store.UsageInfo{
-				{FilePath: usePath, Line: 4, Col: 6, EndLine: 4, EndCol: 19},    // use App\Models\User
-				{FilePath: usePath, Line: 5, Col: 6, EndLine: 5, EndCol: 26},    // use App\Models\User as UserModel
-				{FilePath: usePath, Line: 9, Col: 27, EndLine: 9, EndCol: 31},   // : User
-				{FilePath: usePath, Line: 10, Col: 22, EndLine: 10, EndCol: 26}, // new User()
-				{FilePath: usePath, Line: 11, Col: 23, EndLine: 11, EndCol: 31}, // new UserModel()
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User;", 1),
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User as UserModel;", 1),
+				usageForTokenInLine(t, usePath, useContent, "public function getUser(): User", "User", 2),
+				usageForTokenInLine(t, usePath, useContent, "$user = new User();", "User", 1),
+				usageForTokenInLine(t, usePath, useContent, "$model = new UserModel();", "UserModel", 1),
 			},
 			"App\\Models\\Customer",
 			"App\\Models",

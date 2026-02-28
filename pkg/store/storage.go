@@ -887,7 +887,7 @@ func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	query := `
 		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
 		FROM symbols
-		WHERE file_path = ? AND kind IN ('class', 'interface', 'trait')
+		WHERE file_path = ? AND kind IN ('class', 'interface', 'trait', 'enum')
 		ORDER BY line
 	`
 
