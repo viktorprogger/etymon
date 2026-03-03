@@ -168,6 +168,7 @@ type IndexerConfig struct {
 	DBPath                  string
 	StartupProgressCallback ProgressCallback
 	FileContentReader       func(filePath string) ([]byte, error)
+	StorageFactory          func(dbPath string) (*store.Storage, error)
 }
 
 func maxProcsFromRuntime() int {
@@ -194,7 +195,11 @@ func workersFromMaxProcs(maxProcs int) int {
 }
 
 func NewIndexer(config IndexerConfig) (*Indexer, error) {
-	storage, err := store.NewStorage(config.DBPath)
+	storageFactory := config.StorageFactory
+	if storageFactory == nil {
+		storageFactory = store.NewStorage
+	}
+	storage, err := storageFactory(config.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create storage: %w", err)
 	}

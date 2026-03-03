@@ -1334,6 +1334,28 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			FilePath:   doc.Path,
 		}
 
+	case "const_usage":
+		className := ""
+		if p := c.Node.Parent(); p != nil {
+			if p.Kind() == "class_constant_access_expression" {
+				classNode := p.ChildByFieldName("class")
+				if classNode != nil {
+					className = resolveQualifiedNameWithNamespace(nodeText(classNode, doc.Content), nsInfo, localNS)
+				}
+			}
+		}
+		if className == "" {
+			className = resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
+		}
+		return &Symbol{
+			Name:       className + "::" + content,
+			Kind:       SymbolKindUsage,
+			ParentName: "",
+			Interfaces: []string{},
+			Range:      makeRangeFromNode(c.Node),
+			FilePath:   doc.Path,
+		}
+
 	default:
 		return nil
 	}

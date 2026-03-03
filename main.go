@@ -2601,6 +2601,87 @@ func buildMoveClassWorkspaceEdit(
 	}
 	noOpMove := strings.TrimSpace(namespaceOf(oldFullName)) == strings.TrimSpace(newNamespace)
 	oldNamespace := strings.TrimSpace(namespaceOf(oldFullName))
+	type shortUsage struct {
+		full   string
+		alias  string
+		ranges [][2]int
+	}
+	oldShortToFullFromMovedFile := map[string]shortUsage{}
+	collectOldNamespaceShortUsagesFromMovedFile := func() {
+		if noOpMove {
+			return
+		}
+		if strings.TrimSpace(oldNamespace) == "" || strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		if strings.TrimSpace(oldNamespace) == strings.TrimSpace(newNamespace) {
+			return
+		}
+		content, err := readContent(oldDefinitionFile)
+		if err != nil {
+			return
+		}
+		if analysis.CountNamespaceDefinitions(content) > 1 {
+			return
+		}
+		doc, err := analysis.Parse(context.Background(), content, oldDefinitionFile)
+		if err != nil || doc == nil || doc.Tree == nil {
+			return
+		}
+		defer doc.Tree.Close()
+		syms, err := analysis.ExtractSymbolsTreeSitter(doc)
+		if err != nil {
+			return
+		}
+		defined := map[string]struct{}{}
+		for _, s := range syms {
+			kind := s.Kind
+			if kind == analysis.SymbolKindClass || kind == analysis.SymbolKindInterface || kind == analysis.SymbolKindTrait || kind == analysis.SymbolKindEnum {
+				fullDef := strings.TrimPrefix(strings.TrimSpace(s.Name), "\\")
+				if fullDef != "" {
+					defined[fullDef] = struct{}{}
+				}
+			}
+		}
+		for _, s := range syms {
+			if s.Kind != analysis.SymbolKindUsage {
+				continue
+			}
+			full := strings.TrimPrefix(strings.TrimSpace(s.Name), "\\")
+			if full == "" {
+				continue
+			}
+			if _, ok := defined[full]; ok {
+				continue
+			}
+			if strings.TrimSpace(namespaceOf(full)) != strings.TrimSpace(oldNamespace) {
+				continue
+			}
+			short := shortSymbolName(full)
+			if short == "" {
+				continue
+			}
+			if strings.Contains(full, "::") || strings.Contains(short, "::") {
+				continue
+			}
+			// Skip self-reference.
+			if full == oldFullName {
+				continue
+			}
+			rng := [2]int{int(s.Range.StartByte), int(s.Range.EndByte)}
+			entry := oldShortToFullFromMovedFile[short]
+			if entry.full == "" {
+				entry.full = full
+				entry.alias = short
+			}
+			if entry.full != full {
+				continue
+			}
+			entry.ranges = append(entry.ranges, rng)
+			oldShortToFullFromMovedFile[short] = entry
+		}
+	}
+	collectOldNamespaceShortUsagesFromMovedFile()
 
 	ensureGroupUseEdits := func(path string) {
 		content, err := readContent(path)
@@ -2617,6 +2698,120 @@ func buildMoveClassWorkspaceEdit(
 	}
 
 	ensureGroupUseEdits(oldDefinitionFile)
+
+	ensureUseForMovedFileOldNamespaceShortDeps := func() {
+		if noOpMove {
+			return
+		}
+		if strings.TrimSpace(oldNamespace) == "" || strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		if strings.TrimSpace(oldNamespace) == strings.TrimSpace(newNamespace) {
+			return
+		}
+		if len(oldShortToFullFromMovedFile) == 0 {
+			return
+		}
+		content, err := readContent(oldDefinitionFile)
+		if err != nil {
+			return
+		}
+		hasIdentTokenLocal := func(b []byte, tok string) bool {
+			if tok == "" {
+				return false
+			}
+			t := []byte(tok)
+			isIdent := func(c byte) bool {
+				if c >= 'a' && c <= 'z' {
+					return true
+				}
+				if c >= 'A' && c <= 'Z' {
+					return true
+				}
+				if c >= '0' && c <= '9' {
+					return true
+				}
+				return c == '_' || c == '\\'
+			}
+			for i := 0; i+len(t) <= len(b); i++ {
+				if !bytes.Equal(b[i:i+len(t)], t) {
+					continue
+				}
+				if i > 0 && isIdent(b[i-1]) {
+					continue
+				}
+				j := i + len(t)
+				if j < len(b) && isIdent(b[j]) {
+					continue
+				}
+				return true
+			}
+			return false
+		}
+		aliasMap := getAliasMap(oldDefinitionFile)
+		for short, info := range oldShortToFullFromMovedFile {
+			full := info.full
+			if len(analysis.FindUseClauseNameRanges(content, full)) > 0 {
+				continue
+			}
+			if !hasIdentTokenLocal(content, short) {
+				continue
+			}
+			aliasToUse := short
+			if resolved, ok := aliasMap[short]; ok && strings.TrimSpace(resolved) != "" && strings.TrimSpace(resolved) != strings.TrimSpace(full) {
+				base := short + "Alias"
+				alias := base
+				for i := 2; ; i++ {
+					if _, exists := aliasMap[alias]; !exists {
+						break
+					}
+					alias = fmt.Sprintf("%s%d", base, i)
+				}
+				aliasToUse = alias
+			}
+			off := 0
+			lines := bytes.SplitAfter(content, []byte("\n"))
+			pos := 0
+			afterNamespace := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("namespace ")) {
+					afterNamespace = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if afterNamespace > 0 {
+				off = afterNamespace
+			}
+			pos = 0
+			lastUseEnd := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("use ")) {
+					lastUseEnd = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if lastUseEnd > off {
+				off = lastUseEnd
+			}
+			insertText := "use " + full
+			if aliasToUse != short {
+				insertText += " as " + aliasToUse
+			}
+			insertText += ";\n"
+			addReplaceOffsetEdit(oldDefinitionFile, off, off, insertText)
+			aliasMap[aliasToUse] = full
+			info.alias = aliasToUse
+			if aliasToUse != short {
+				for _, rg := range info.ranges {
+					addReplaceOffsetEdit(oldDefinitionFile, rg[0], rg[1], aliasToUse)
+				}
+			}
+			oldShortToFullFromMovedFile[short] = info
+		}
+	}
+	ensureUseForMovedFileOldNamespaceShortDeps()
 
 	updateSimpleUse := func(path string) {
 		content, err := readContent(path)
@@ -3010,6 +3205,38 @@ func buildMoveClassWorkspaceEdit(
 	}
 
 	needsShortRefUse := map[string]bool{}
+	hasIdentToken := func(b []byte, tok string) bool {
+		if tok == "" {
+			return false
+		}
+		t := []byte(tok)
+		isIdent := func(c byte) bool {
+			if c >= 'a' && c <= 'z' {
+				return true
+			}
+			if c >= 'A' && c <= 'Z' {
+				return true
+			}
+			if c >= '0' && c <= '9' {
+				return true
+			}
+			return c == '_' || c == '\\'
+		}
+		for i := 0; i+len(t) <= len(b); i++ {
+			if !bytes.Equal(b[i:i+len(t)], t) {
+				continue
+			}
+			if i > 0 && isIdent(b[i-1]) {
+				continue
+			}
+			j := i + len(t)
+			if j < len(b) && isIdent(b[j]) {
+				continue
+			}
+			return true
+		}
+		return false
+	}
 
 	for _, ref := range references {
 		path := ref.FilePath
@@ -3052,6 +3279,15 @@ func buildMoveClassWorkspaceEdit(
 		if inTargetNamespace {
 			// Qualified occurrences were already handled by updateFullyQualified.
 			continue
+		}
+
+		// If DB coordinates are slightly off (index stale), rely on namespace+token presence to decide `use` insertion.
+		if !noOpMove && strings.TrimSpace(fileNS) == strings.TrimSpace(oldNamespace) {
+			if resolved, ok := aliasMap[oldShortName]; !ok || strings.TrimSpace(resolved) == "" {
+				if oldText != oldShortName && hasIdentToken(content, oldShortName) {
+					needsShortRefUse[path] = true
+				}
+			}
 		}
 
 		// If this is a short-name reference from a file that used to be in the old namespace,

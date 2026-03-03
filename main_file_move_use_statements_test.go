@@ -218,6 +218,265 @@ final class PropertyController {
 		}
 	})
 
+	// Тест 1c: При перемещении файла, который использует enum из того же неймспейса через short name,
+	// в новом неймспейсе должен появиться use на старый неймспейс enum.
+	t.Run("Move_Controller_Away_From_Same_Namespace_Enum_Adds_Use", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		oldDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3")
+		languagePath := filepath.Join(oldDir, "Language.php")
+		controllerOldPath := filepath.Join(oldDir, "PropertyController.php")
+		writeFile(t, languagePath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+enum Language: string {
+    case EN = 'en';
+}
+`)
+		writeFile(t, controllerOldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+final class PropertyController {
+    public function resolve(mixed $x): string {
+        if ($x instanceof Language) {
+            return $x->value;
+        }
+        return 'fr';
+    }
+}
+`)
+
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("Failed to start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+		if err := indexerInstance.ReindexFile(languagePath); err != nil {
+			t.Fatalf("reindex language: %v", err)
+		}
+		if err := indexerInstance.ReindexFile(controllerOldPath); err != nil {
+			t.Fatalf("reindex controller: %v", err)
+		}
+		if err := indexerInstance.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+
+		newDir := filepath.Join(root, "src", "Presentation", "Api", "v4")
+		controllerNewPath := filepath.Join(newDir, "PropertyController.php")
+		edit, err := handleFileMove(controllerOldPath, controllerNewPath, "PropertyController", "PropertyController")
+		if err != nil {
+			t.Fatalf("handleFileMove failed: %v", err)
+		}
+		applyWorkspaceEditOnDisk(t, edit)
+
+		b, err := os.ReadFile(controllerNewPath)
+		if err != nil {
+			t.Fatalf("read moved controller: %v", err)
+		}
+		got := string(b)
+		if !strings.Contains(got, "namespace App\\Presentation\\Api\\v4;") {
+			t.Fatalf("expected namespace to be updated, got:\n%s", got)
+		}
+		if !strings.Contains(got, "use App\\Presentation\\ApiExternal\\v3\\Language;") {
+			t.Fatalf("expected use statement for Language from old namespace, got:\n%s", got)
+		}
+		if !strings.Contains(got, "instanceof Language") {
+			t.Fatalf("expected short instanceof usage to remain, got:\n%s", got)
+		}
+	})
+
+	t.Run("Move_Controller_To_Subfolder_Adds_Language_Use", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		oldDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3")
+		languagePath := filepath.Join(oldDir, "Language.php")
+		controllerOldPath := filepath.Join(oldDir, "PropertyController.php")
+		writeFile(t, languagePath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+enum Language: string { case EN = 'en'; }
+`)
+		writeFile(t, controllerOldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+final class PropertyController {
+    public function resolve(mixed $x): string {
+        if ($x instanceof Language) {
+            return $x->value;
+        }
+        return 'fr';
+    }
+}
+`)
+
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+		if err := indexerInstance.ReindexFile(languagePath); err != nil {
+			t.Fatalf("reindex language: %v", err)
+		}
+		if err := indexerInstance.ReindexFile(controllerOldPath); err != nil {
+			t.Fatalf("reindex controller: %v", err)
+		}
+		if err := indexerInstance.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+
+		newDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3", "Property")
+		controllerNewPath := filepath.Join(newDir, "PropertyController.php")
+		edit, err := handleFileMove(controllerOldPath, controllerNewPath, "PropertyController", "PropertyController")
+		if err != nil {
+			t.Fatalf("handleFileMove failed: %v", err)
+		}
+		applyWorkspaceEditOnDisk(t, edit)
+
+		b, err := os.ReadFile(controllerNewPath)
+		if err != nil {
+			t.Fatalf("read moved controller: %v", err)
+		}
+		got := string(b)
+		if !strings.Contains(got, "namespace App\\Presentation\\ApiExternal\\v3\\Property;") {
+			t.Fatalf("expected namespace to be updated for subfolder move, got:\n%s", got)
+		}
+		if !strings.Contains(got, "use App\\Presentation\\ApiExternal\\v3\\Language;") {
+			t.Fatalf("expected use statement for Language after subfolder move, got:\n%s", got)
+		}
+		if !strings.Contains(got, "instanceof Language") {
+			t.Fatalf("expected short instanceof usage to remain, got:\n%s", got)
+		}
+	})
+
+	t.Run("Move_Controller_Does_Not_Add_Use_For_Class_Constants", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		oldDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3")
+		controllerOldPath := filepath.Join(oldDir, "PropertyController.php")
+		sortFieldPath := filepath.Join(oldDir, "PropertySortField.php")
+		writeFile(t, sortFieldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+final class PropertySortField {
+    public const Id = 'id';
+}
+`)
+		writeFile(t, controllerOldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+final class PropertyController {
+    public function sort(): string {
+        return PropertySortField::Id;
+    }
+}
+`)
+
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+		if err := indexerInstance.ReindexFile(sortFieldPath); err != nil {
+			t.Fatalf("reindex sort field: %v", err)
+		}
+		if err := indexerInstance.ReindexFile(controllerOldPath); err != nil {
+			t.Fatalf("reindex controller: %v", err)
+		}
+		if err := indexerInstance.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+
+		newDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3", "Property")
+		controllerNewPath := filepath.Join(newDir, "PropertyController.php")
+		edit, err := handleFileMove(controllerOldPath, controllerNewPath, "PropertyController", "PropertyController")
+		if err != nil {
+			t.Fatalf("handleFileMove failed: %v", err)
+		}
+		applyWorkspaceEditOnDisk(t, edit)
+
+		b, err := os.ReadFile(controllerNewPath)
+		if err != nil {
+			t.Fatalf("read moved controller: %v", err)
+		}
+		got := string(b)
+		if !strings.Contains(got, "use App\\Presentation\\ApiExternal\\v3\\PropertySortField;") {
+			t.Fatalf("expected use for PropertySortField, got:\n%s", got)
+		}
+		if strings.Contains(got, "use App\\Presentation\\ApiExternal\\v3\\Id;") {
+			t.Fatalf("unexpected use for constant name, got:\n%s", got)
+		}
+		if !strings.Contains(got, "PropertySortField::Id") {
+			t.Fatalf("expected constant reference to remain, got:\n%s", got)
+		}
+	})
+
+	t.Run("Move_Controller_Updates_References_In_Other_Files", func(t *testing.T) {
+		root := t.TempDir()
+		workspaceRoot = root
+		writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/"}}}`)
+
+		oldDir := filepath.Join(root, "src", "Presentation", "ApiExternal", "v3")
+		controllerOldPath := filepath.Join(oldDir, "PropertyController.php")
+		consumerPath := filepath.Join(root, "src", "Consumer.php")
+		writeFile(t, controllerOldPath, `<?php
+namespace App\Presentation\ApiExternal\v3;
+
+final class PropertyController {}
+`)
+		writeFile(t, consumerPath, `<?php
+namespace App;
+
+use App\Presentation\ApiExternal\v3\PropertyController;
+
+final class Consumer {
+    public function make(): PropertyController {
+        return new PropertyController();
+    }
+}
+`)
+
+		indexerInstance = createTestIndexer(t, root)
+		if err := indexerInstance.Start(); err != nil {
+			t.Fatalf("start indexer: %v", err)
+		}
+		defer indexerInstance.Stop()
+		if err := indexerInstance.ReindexFile(controllerOldPath); err != nil {
+			t.Fatalf("reindex controller: %v", err)
+		}
+		if err := indexerInstance.ReindexFile(consumerPath); err != nil {
+			t.Fatalf("reindex consumer: %v", err)
+		}
+		if err := indexerInstance.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+
+		newDir := filepath.Join(root, "src", "Presentation", "Api", "v4")
+		controllerNewPath := filepath.Join(newDir, "PropertyController.php")
+		edit, err := handleFileMove(controllerOldPath, controllerNewPath, "PropertyController", "PropertyController")
+		if err != nil {
+			t.Fatalf("handleFileMove failed: %v", err)
+		}
+		applyWorkspaceEditOnDisk(t, edit)
+
+		b, err := os.ReadFile(consumerPath)
+		if err != nil {
+			t.Fatalf("read consumer: %v", err)
+		}
+		got := string(b)
+		if !strings.Contains(got, "use App\\Presentation\\Api\\v4\\PropertyController;") {
+			t.Fatalf("expected consumer use to update to new namespace, got:\n%s", got)
+		}
+		if !strings.Contains(got, "return new PropertyController();") {
+			t.Fatalf("expected short instantiation to remain, got:\n%s", got)
+		}
+	})
+
 	// Тест 2: При перемещении файла, use statements для классов из СТАРОГО неймспейса не должны переписываться,
 	// если эти классы не перемещались вместе с файлом.
 	t.Run("Old_Namespace_Class_Updates_Use", func(t *testing.T) {
