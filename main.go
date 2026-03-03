@@ -2846,7 +2846,11 @@ func buildMoveClassWorkspaceEdit(
 		if strings.TrimSpace(newNamespace) == "" {
 			return
 		}
-		if strings.TrimSpace(getNamespace(path)) != strings.TrimSpace(newNamespace) {
+		fileNS := strings.TrimSpace(getNamespace(path))
+		if filepath.Clean(path) == filepath.Clean(oldDefinitionFile) {
+			fileNS = strings.TrimSpace(newNamespace)
+		}
+		if fileNS != strings.TrimSpace(newNamespace) {
 			return
 		}
 		content, err := readContent(path)
@@ -2861,11 +2865,35 @@ func buildMoveClassWorkspaceEdit(
 		if newFullName != "" && newFullName != oldFullName {
 			candidates = append(candidates, newFullName)
 		}
+		trimStart := func(start int) int {
+			if start <= 0 {
+				return 0
+			}
+			i := start - 1
+			for i >= 0 && (content[i] == ' ' || content[i] == '\t') {
+				i--
+			}
+			if i >= 0 && (content[i] == '\n' || content[i] == '\r') {
+				newStart := i
+				if content[i] == '\n' && i > 0 && content[i-1] == '\r' {
+					newStart = i - 1
+				}
+				return newStart
+			}
+			return start
+		}
 		for _, full := range candidates {
 			locs := analysis.FindSimpleUseDeclarationByteRanges(content, full)
 			for _, loc := range locs {
-				addReplaceOffsetEdit(path, loc[0], loc[1], "")
+				start := trimStart(loc[0])
+				addReplaceOffsetEdit(path, start, loc[1], "")
 			}
+		}
+		// Remove imports from the same namespace entirely.
+		sameNamespaceUseLocs := analysis.FindUseStatementsByNamespace(content, fileNS)
+		for _, loc := range sameNamespaceUseLocs {
+			start := trimStart(loc[0])
+			addReplaceOffsetEdit(path, start, loc[1], "")
 		}
 	}
 

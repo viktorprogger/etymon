@@ -145,6 +145,44 @@ func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
+func FindUseClauseRangeCovering(content []byte, startByte int, endByte int) (clauseRange [2]int, ok bool) {
+	if len(content) == 0 {
+		return [2]int{}, false
+	}
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return [2]int{}, false
+	}
+	defer doc.Tree.Close()
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return [2]int{}, false
+	}
+	var out [2]int
+	found := false
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind() == "namespace_use_clause" {
+			r := n.Range()
+			sb := int(r.StartByte)
+			eb := int(r.EndByte)
+			if sb <= startByte && endByte <= eb {
+				out = [2]int{sb, eb}
+				found = true
+				return
+			}
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+	walk(root)
+	return out, found
+}
+
 // FindGroupUseClauseRelativeBaseRanges finds ranges for the *relative* base segment inside group use clauses,
 // when the group base is a prefix of oldBase.
 // Example: oldBase=App\Foo, newBase=App\Bar, and file contains: use App\{Foo\Foo, Foo\Foo as X};
