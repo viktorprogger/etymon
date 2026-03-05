@@ -2882,17 +2882,24 @@ func buildMoveClassWorkspaceEdit(
 			}
 			return start
 		}
+		shouldTrim := filepath.Clean(path) == filepath.Clean(oldDefinitionFile)
 		for _, full := range candidates {
 			locs := analysis.FindSimpleUseDeclarationByteRanges(content, full)
 			for _, loc := range locs {
-				start := trimStart(loc[0])
+				start := loc[0]
+				if shouldTrim {
+					start = trimStart(loc[0])
+				}
 				addReplaceOffsetEdit(path, start, loc[1], "")
 			}
 		}
 		// Remove imports from the same namespace entirely.
 		sameNamespaceUseLocs := analysis.FindUseStatementsByNamespace(content, fileNS)
 		for _, loc := range sameNamespaceUseLocs {
-			start := trimStart(loc[0])
+			start := loc[0]
+			if shouldTrim {
+				start = trimStart(loc[0])
+			}
 			addReplaceOffsetEdit(path, start, loc[1], "")
 		}
 	}
@@ -2903,6 +2910,7 @@ func buildMoveClassWorkspaceEdit(
 		affected[ref.FilePath] = struct{}{}
 	}
 	aliasedPhpDocByFile := map[string]string{}
+	phpDocInsertedUseByFile := map[string]bool{}
 	// Include phpdoc-only files: if phpdoc contains a resolvable short type reference to the symbol,
 	// it participates in import/update decisions.
 	for path := range affected {
@@ -3056,10 +3064,14 @@ func buildMoveClassWorkspaceEdit(
 		// Ensure we insert at a line boundary.
 		insertText := "use " + newFullName + ";\n"
 		addReplaceOffsetEdit(path, off, off, insertText)
+		phpDocInsertedUseByFile[path] = true
 	}
 
 	ensureUseForShortRefsAfterMove := func(path string) {
 		if noOpMove {
+			return
+		}
+		if phpDocInsertedUseByFile[path] {
 			return
 		}
 		if strings.TrimSpace(newNamespace) == "" {

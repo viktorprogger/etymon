@@ -38,6 +38,157 @@ func TestMoveClass_Positive_PhpdocOnlyReference_UpdatesUseAndDoc(t *testing.T) {
 	}
 }
 
+func TestMoveClass_Positive_PhpdocAdditionalTags_TriggerUseInsertion(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\n"+
+		"/** @return Foo */\n"+
+		"/** @throws Foo */\n"+
+		"/** @property Foo $p */\n"+
+		"function f(): void {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Foo;") {
+		t.Fatalf("expected import added for phpdoc-only references, got: %q", got)
+	}
+	for _, want := range []string{"@return Foo", "@throws Foo", "@property Foo"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q preserved, got: %q", want, got)
+		}
+	}
+}
+
+func TestMoveClass_Positive_PhpdocGenericsAndTemplate_TriggerUseInsertion(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	ifacePath := filepath.Join(root, "src", "FooInterface.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo implements FooInterface {}\n")
+	writeFile(t, ifacePath, "<?php\nnamespace App;\ninterface FooInterface {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\n"+
+		"/** @param array<int, Foo> $a */\n"+
+		"/** @param class-string<Foo> $b */\n"+
+		"/** @template T of FooInterface */\n"+
+		"/** @param T $c */\n"+
+		"function f($a, $b, $c): void {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, ifacePath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Foo;") {
+		t.Fatalf("expected import added for phpdoc generic Foo refs, got: %q", got)
+	}
+}
+
+func TestMoveClass_Positive_PhpdocInlineSee_TriggersUseInsertion(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\n/** {@see Foo} */\nfunction f(): void {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Foo;") {
+		t.Fatalf("expected import added for inline see, got: %q", got)
+	}
+}
+
+func TestMoveClass_Positive_PhpdocInlineUses_TriggersUseInsertion(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\n/** {@uses Foo} */\nfunction f(): void {}\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Foo;") {
+		t.Fatalf("expected import added for inline uses, got: %q", got)
+	}
+}
+
+func TestMoveClass_Positive_MixedCodeAndPhpdocShort_ImportIsNotDuplicated(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\n"+
+		"/** @param Foo $a */\n"+
+		"function f(Foo $a): Foo { return $a; }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if strings.Count(got, "use App2\\Foo;") != 1 {
+		t.Fatalf("expected exactly 1 import, got: %q", got)
+	}
+	if !strings.Contains(got, "@param Foo") {
+		t.Fatalf("expected phpdoc short name preserved, got: %q", got)
+	}
+}
+
 func TestMoveClass_Positive_GroupUse_BaseBeforeBraces_IsUpdated(t *testing.T) {
 	root := t.TempDir()
 	workspaceRoot = root

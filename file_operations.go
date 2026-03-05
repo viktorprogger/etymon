@@ -636,8 +636,10 @@ func handleFileRenameInPlace(oldPath, newPath, oldClassName, newClassName string
 
 	symbol, err := indexerInstance.FindSymbolByName(oldFullName)
 	if err != nil || symbol == nil {
-		log.Printf("Symbol %s not found in index", oldFullName)
-		return &protocol.WorkspaceEdit{}, nil
+		// Index can be stale when the user moves files manually without reindexing.
+		// Still proceed with namespace/use updates using a synthesized symbol, but references may be incomplete.
+		log.Printf("Symbol %s not found in index; proceeding with synthesized symbol", oldFullName)
+		symbol = &store.SymbolInfo{Name: oldFullName}
 	}
 
 	refs, err := indexerInstance.FindReferences(oldFullName)
@@ -715,8 +717,10 @@ func handleFileMove(oldPath, newPath, oldClassName, newClassName string) (*proto
 
 	symbol, err := indexerInstance.FindSymbolByName(oldFullName)
 	if err != nil || symbol == nil {
-		log.Printf("Symbol %s not found in index", oldFullName)
-		return &protocol.WorkspaceEdit{}, nil
+		// Index can be stale when the user moves files manually without reindexing.
+		// Still proceed with namespace/use updates using a synthesized symbol, but references may be incomplete.
+		log.Printf("Symbol %s not found in index; proceeding with synthesized symbol", oldFullName)
+		symbol = &store.SymbolInfo{Name: oldFullName}
 	}
 
 	refs, err := indexerInstance.FindReferences(oldFullName)
