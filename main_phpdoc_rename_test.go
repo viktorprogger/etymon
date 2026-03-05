@@ -38,6 +38,33 @@ func TestMoveClass_Positive_PhpdocOnlyReference_UpdatesUseAndDoc(t *testing.T) {
 	}
 }
 
+func TestMoveClass_Positive_ShortReferenceOnlyUseUpdated(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\nuse App\\Foo;\nfunction f(): string { return Foo::class; }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	want := "<?php\nnamespace App;\nuse App2\\Foo;\nfunction f(): string { return Foo::class; }\n"
+	if got != want {
+		t.Fatalf("unexpected consumer content.\nwant:\n%q\ngot:\n%q", want, got)
+	}
+}
+
 func TestMoveClass_Positive_PhpdocAdditionalTags_TriggerUseInsertion(t *testing.T) {
 	root := t.TempDir()
 	workspaceRoot = root

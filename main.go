@@ -3349,6 +3349,10 @@ func buildMoveClassWorkspaceEdit(
 				replacement = "\\" + replacement
 			}
 		} else {
+			if oldShortName == newShortName {
+				// Namespace-only move: keep short usages untouched and rely on updated imports.
+				continue
+			}
 			if resolved, ok := aliasMap[oldText]; ok && resolved != "" {
 				if resolved == oldFullName {
 					// If oldText is an explicit alias (use A\Foo as X), we must not rename X usages.
