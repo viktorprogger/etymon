@@ -13,7 +13,7 @@ import (
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
 )
 
-const IndexFormatVersion = 1
+const IndexFormatVersion = 2
 
 //go:embed schema.sql
 var schemaSQL string
