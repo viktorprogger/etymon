@@ -9,19 +9,22 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/tliron/glsp/server"
 	treesitter "github.com/tree-sitter/go-tree-sitter"
-	"github.com/viktorprogger/etymon/pkg/analysis"
 	"github.com/viktorprogger/etymon/internal/indexer"
 	"github.com/viktorprogger/etymon/internal/lsp"
 	"github.com/viktorprogger/etymon/internal/store"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 const serverName = "php-lsp-go"
@@ -37,6 +40,9 @@ var (
 
 	openDocsMu sync.RWMutex
 	openDocs   = map[string][]byte{}
+
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 )
 
 func boolPtr(b bool) *bool {
@@ -53,6 +59,21 @@ func textDocumentSyncKindPtr(k protocol.TextDocumentSyncKind) *protocol.TextDocu
 
 func main() {
 	log.SetOutput(os.Stderr)
+
+	// Setup graceful shutdown
+	shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
+	defer shutdownCancel()
+
+	// Signal handling for graceful shutdown
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		sig := <-sigChan
+		log.Printf("Received shutdown signal: %v", sig)
+		log.Println("Initiating graceful shutdown...")
+		shutdownCancel()
+	}()
 
 	handler := protocol.Handler{
 		Initialize:  initialize,
@@ -258,12 +279,44 @@ func initialized(context *glsp.Context, params *protocol.InitializedParams) erro
 	return nil
 }
 
-func shutdown(context *glsp.Context) error {
+func shutdown(glspContext *glsp.Context) error {
 	log.Println("Shutting down PHP LSP server")
-	if indexerInstance != nil {
-		indexerInstance.Stop()
+
+	// Create shutdown context with timeout
+	shutdownTimeout := 10 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	// Channel to signal completion
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		// Stop indexer and flush pending operations
+		if indexerInstance != nil {
+			log.Println("Stopping indexer...")
+			indexerInstance.Stop()
+
+			// Flush any pending batch operations
+			log.Println("Flushing indexer batch...")
+			if err := indexerInstance.Flush(); err != nil {
+				log.Printf("Error flushing indexer batch: %v", err)
+			}
+		}
+
+		log.Println("Shutdown complete")
+	}()
+
+	// Wait for shutdown to complete or timeout
+	select {
+	case <-done:
+		log.Println("Graceful shutdown completed successfully")
+		return nil
+	case <-ctx.Done():
+		log.Printf("Shutdown timeout exceeded (%v), forcing exit", shutdownTimeout)
+		return fmt.Errorf("shutdown timeout exceeded")
 	}
-	return nil
 }
 
 func didOpen(context *glsp.Context, params *protocol.DidOpenTextDocumentParams) error {

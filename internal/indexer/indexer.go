@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/viktorprogger/etymon/pkg/analysis"
 	"github.com/viktorprogger/etymon/internal/store"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 type Indexer struct {
@@ -39,6 +39,8 @@ type Indexer struct {
 	startupDone       int32
 	startupEndOnce    sync.Once
 	fileContentReader func(filePath string) ([]byte, error)
+	stopped           bool
+	stoppedMu         sync.Mutex
 }
 
 type profilingStats struct {
@@ -286,6 +288,16 @@ func (i *Indexer) Start() error {
 }
 
 func (i *Indexer) Stop() {
+	// Make Stop() idempotent - safe to call multiple times
+	i.stoppedMu.Lock()
+	if i.stopped {
+		i.stoppedMu.Unlock()
+		log.Println("Indexer already stopped, skipping...")
+		return
+	}
+	i.stopped = true
+	i.stoppedMu.Unlock()
+
 	log.Println("Stopping indexer...")
 	i.cancel()
 	i.scanWg.Wait() // Wait for scanProject to finish before closing queue
