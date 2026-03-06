@@ -75,6 +75,9 @@ func FindPhpDocEditsForSymbol(content []byte, oldFullName string, newFullName st
 		}
 		// Replace short token if resolvable
 		if typeText == oldShort && resolvableShort(typeText) {
+			if oldShort == newShort {
+				return "", false
+			}
 			return newShort, true
 		}
 		return "", false
