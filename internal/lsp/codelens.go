@@ -10,9 +10,9 @@ import (
 	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
-	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
-	"github.com/viktorprogger/php-lsp-go/pkg/store"
+	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/etymon/internal/indexer"
+	"github.com/viktorprogger/etymon/internal/store"
 )
 
 const codeLensCacheTTL = 10 * time.Minute

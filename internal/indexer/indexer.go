@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
-	"github.com/viktorprogger/php-lsp-go/pkg/store"
+	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/etymon/internal/store"
 )
 
 type Indexer struct {

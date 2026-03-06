@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
-	"github.com/viktorprogger/php-lsp-go/pkg/store"
+	"github.com/viktorprogger/etymon/internal/indexer"
+	"github.com/viktorprogger/etymon/internal/store"
 )
 
 func TestFileMove_Comprehensive(t *testing.T) {

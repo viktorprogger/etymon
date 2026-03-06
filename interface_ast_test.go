@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 func TestAnalyzeAST_Interface(t *testing.T) {

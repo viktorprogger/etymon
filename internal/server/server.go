@@ -30,10 +30,10 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/php-lsp-go/internal/config"
-	"github.com/viktorprogger/php-lsp-go/internal/logger"
-	"github.com/viktorprogger/php-lsp-go/internal/util"
-	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
+	"github.com/viktorprogger/etymon/internal/config"
+	"github.com/viktorprogger/etymon/internal/logger"
+	"github.com/viktorprogger/etymon/internal/util"
+	"github.com/viktorprogger/etymon/internal/indexer"
 )
 
 const (

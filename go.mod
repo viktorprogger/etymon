@@ -1,4 +1,4 @@
-module github.com/viktorprogger/php-lsp-go
+module github.com/viktorprogger/etymon
 
 go 1.26
 

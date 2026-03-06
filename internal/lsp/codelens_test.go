@@ -3,7 +3,7 @@ package lsp
 import (
 	"testing"
 
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 func TestBuildCodeLens_NilIndexer(t *testing.T) {

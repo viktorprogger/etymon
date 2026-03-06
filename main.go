@@ -18,10 +18,10 @@ import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/tliron/glsp/server"
 	treesitter "github.com/tree-sitter/go-tree-sitter"
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
-	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
-	"github.com/viktorprogger/php-lsp-go/pkg/lsp"
-	"github.com/viktorprogger/php-lsp-go/pkg/store"
+	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/etymon/internal/indexer"
+	"github.com/viktorprogger/etymon/internal/lsp"
+	"github.com/viktorprogger/etymon/internal/store"
 )
 
 const serverName = "php-lsp-go"

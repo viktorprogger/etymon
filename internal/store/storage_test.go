@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 func TestIndexFormatVersionMismatch_RecreatesDatabase(t *testing.T) {
@@ -246,5 +246,209 @@ func TestFindSymbolsByFile(t *testing.T) {
 	}
 	if len(result) != 0 {
 		t.Errorf("Expected 0 symbols for nonexistent file, got %d", len(result))
+	}
+}
+
+func TestFindDefinition(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_finddef.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "TestClass",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: "/test/file.php",
+			Range: analysis.Range{
+				StartPoint: analysis.Point{Row: 5, Column: 0},
+				EndPoint:   analysis.Point{Row: 15, Column: 0},
+			},
+		},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("Failed to index symbols: %v", err)
+	}
+
+	def, err := storage.FindDefinition("TestClass")
+	if err != nil {
+		t.Fatalf("FindDefinition returned error: %v", err)
+	}
+
+	if def == nil {
+		t.Fatal("FindDefinition returned nil")
+	}
+
+	if def.Name != "TestClass" {
+		t.Errorf("Expected name 'TestClass', got '%s'", def.Name)
+	}
+}
+
+func TestFindSymbolByName(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_findsymbol.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "MyClass",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: "/test/file.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("Failed to index symbols: %v", err)
+	}
+
+	sym, err := storage.FindSymbolByName("MyClass")
+	if err != nil {
+		t.Fatalf("FindSymbolByName returned error: %v", err)
+	}
+
+	if sym == nil {
+		t.Fatal("FindSymbolByName returned nil")
+	}
+
+	if sym.Name != "MyClass" {
+		t.Errorf("Expected name 'MyClass', got '%s'", sym.Name)
+	}
+}
+
+func TestFindReferences(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_findrefs.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "TestClass",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: "/test/file.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+		{
+			Name:       "TestClass",
+			Kind:       analysis.SymbolKindUsage,
+			FilePath:   "/test/usage.php",
+			ParentName: "",
+			Range:      analysis.Range{StartPoint: analysis.Point{Row: 5, Column: 0}, EndPoint: analysis.Point{Row: 5, Column: 10}},
+		},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("Failed to index symbols: %v", err)
+	}
+
+	refs, err := storage.FindReferences("TestClass")
+	if err != nil {
+		t.Fatalf("FindReferences returned error: %v", err)
+	}
+
+	if len(refs) == 0 {
+		t.Fatal("FindReferences returned no references")
+	}
+}
+
+func TestClearFile(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_clearfile.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	fileA := "/test/a.php"
+	fileB := "/test/b.php"
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "ClassA",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: fileA,
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+		{
+			Name:     "ClassB",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: fileB,
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+		},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("Failed to index symbols: %v", err)
+	}
+
+	if err := storage.ClearFile(fileA); err != nil {
+		t.Fatalf("ClearFile returned error: %v", err)
+	}
+
+	symsA, err := storage.FindSymbolsByFile(fileA)
+	if err != nil {
+		t.Fatalf("FindSymbolsByFile returned error: %v", err)
+	}
+	if len(symsA) != 0 {
+		t.Errorf("Expected 0 symbols in %s after clear, got %d", fileA, len(symsA))
+	}
+
+	symsB, err := storage.FindSymbolsByFile(fileB)
+	if err != nil {
+		t.Fatalf("FindSymbolsByFile returned error: %v", err)
+	}
+	if len(symsB) != 1 {
+		t.Errorf("Expected 1 symbol in %s, got %d", fileB, len(symsB))
+	}
+}
+
+func TestReindexFiles(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_reindex.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	files := []FileSymbols{
+		{
+			FilePath: "/test/file1.php",
+			MtimeNs:  1,
+			Size:     100,
+			Symbols: []analysis.Symbol{
+				{
+					Name:     "Class1",
+					Kind:     analysis.SymbolKindClass,
+					FilePath: "/test/file1.php",
+					Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}},
+				},
+			},
+		},
+	}
+
+	if err := storage.ReindexFiles(files); err != nil {
+		t.Fatalf("ReindexFiles returned error: %v", err)
+	}
+
+	syms, err := storage.FindSymbolsByFile("/test/file1.php")
+	if err != nil {
+		t.Fatalf("FindSymbolsByFile returned error: %v", err)
+	}
+	if len(syms) != 1 {
+		t.Errorf("Expected 1 symbol, got %d", len(syms))
 	}
 }

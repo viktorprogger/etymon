@@ -5,7 +5,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/php-lsp-go/internal/logger"
+	"github.com/viktorprogger/etymon/internal/logger"
 )
 
 func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.InitializeParams) (any, error) {

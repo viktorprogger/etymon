@@ -5,7 +5,7 @@ import (
 	"sync"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/php-lsp-go/internal/util"
+	"github.com/viktorprogger/etymon/internal/util"
 )
 
 type DocumentManager struct {

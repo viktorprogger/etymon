@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
+	"github.com/viktorprogger/etymon/internal/indexer"
 )
 
 func writeFile(t *testing.T, path string, content string) {

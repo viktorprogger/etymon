@@ -6,7 +6,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 func debugSymbolsMain() {

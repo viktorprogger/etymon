@@ -5,7 +5,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/php-lsp-go/internal/logger"
+	"github.com/viktorprogger/etymon/internal/logger"
 )
 
 // HandleExecuteCommand executes a custom LSP command.

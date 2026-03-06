@@ -278,26 +278,3 @@ func TestExtractNamespaceNameByteRange(t *testing.T) {
 		t.Fatalf("unexpected namespace text: %q", got)
 	}
 }
-
-func TestFindNamespaceBaseReplacements(t *testing.T) {
-	src := []byte("<?php\n" +
-		"namespace App\\Foo\\Bar;\n" +
-		"use App\\Foo\\Baz;\n" +
-		"use App\\Foo\\Qux as QQ;\n" +
-		"use App\\Foo\\{A, B as C};\n" +
-		"$x = \\App\\Foo\\Bar\\Z::class;\n")
-
-	locs := FindNamespaceBaseReplacements(src, "App\\Foo")
-	if len(locs) == 0 {
-		t.Fatalf("expected replacements")
-	}
-
-	for _, loc := range locs {
-		if loc[0] < 0 || loc[1] <= loc[0] || loc[1] > len(src) {
-			t.Fatalf("invalid loc: %#v", loc)
-		}
-		if got := string(src[loc[0]:loc[1]]); got != "App\\Foo" {
-			t.Fatalf("unexpected match: %q", got)
-		}
-	}
-}

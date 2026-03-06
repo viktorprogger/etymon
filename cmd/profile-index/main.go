@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 
-	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
+	"github.com/viktorprogger/etymon/internal/indexer"
 )
 
 func main() {

@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 const IndexFormatVersion = 2

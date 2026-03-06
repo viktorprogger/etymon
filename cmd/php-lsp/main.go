@@ -4,9 +4,9 @@ import (
 	"log"
 
 	"github.com/tliron/glsp/server"
-	"github.com/viktorprogger/php-lsp-go/internal/config"
-	"github.com/viktorprogger/php-lsp-go/internal/logger"
-	internalserver "github.com/viktorprogger/php-lsp-go/internal/server"
+	"github.com/viktorprogger/etymon/internal/config"
+	"github.com/viktorprogger/etymon/internal/logger"
+	internalserver "github.com/viktorprogger/etymon/internal/server"
 )
 
 func main() {
