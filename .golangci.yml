@@ -1,0 +1,142 @@
+run:
+  timeout: 5m
+  tests: true
+  modules-download-mode: readonly
+
+linters:
+  enable:
+    - errcheck      # Check for unchecked errors
+    - gosimple      # Simplify code
+    - govet         # Vet examines Go source code
+    - ineffassign   # Detect ineffectual assignments
+    - staticcheck   # Advanced Go linter
+    - unused        # Check for unused code
+    - gofmt         # Check formatting
+    - goimports     # Check imports
+    - misspell      # Check for misspelled words
+    - revive        # Fast, configurable, extensible linter
+    - typecheck     # Type checking
+    - gosec         # Security issues
+    - bodyclose     # Check HTTP response body is closed
+    - noctx         # Check for sending HTTP request without context
+    - unparam       # Check for unused function parameters
+    - unconvert     # Remove unnecessary type conversions
+    - prealloc      # Find slice declarations that could be preallocated
+    - exportloopref # Check for pointers to loop variables
+    - gocritic      # Opinionated Go linter
+
+  disable:
+    - errchkjson    # Too strict for this project
+    - exhaustive    # Too strict for this project
+    - funlen        # Function length not critical
+    - gocognit      # Cognitive complexity not critical
+    - gocyclo       # Cyclomatic complexity not critical
+    - godox         # Allow TODO comments
+    - gomnd         # Magic numbers are acceptable
+    - lll           # Line length not enforced
+    - nestif        # Nesting depth not critical
+    - wsl           # Whitespace linter too opinionated
+
+linters-settings:
+  errcheck:
+    check-type-assertions: true
+    check-blank: true
+    exclude-functions:
+      - (*database/sql.Rows).Close
+      - (*database/sql.DB).Close
+
+  govet:
+    enable-all: true
+    disable:
+      - shadow      # Variable shadowing is sometimes intentional
+      - fieldalignment  # Struct field alignment not critical
+
+  revive:
+    rules:
+      - name: blank-imports
+      - name: context-as-argument
+      - name: context-keys-type
+      - name: dot-imports
+      - name: error-return
+      - name: error-strings
+      - name: error-naming
+      - name: exported
+        disabled: true  # We have package-level docs
+      - name: if-return
+      - name: increment-decrement
+      - name: var-naming
+      - name: var-declaration
+      - name: package-comments
+        disabled: true  # We have package-level docs
+      - name: range
+      - name: receiver-naming
+      - name: time-naming
+      - name: unexported-return
+      - name: indent-error-flow
+      - name: errorf
+      - name: empty-block
+      - name: superfluous-else
+      - name: unused-parameter
+        disabled: true  # Some parameters kept for interface compliance
+      - name: unreachable-code
+      - name: redefines-builtin-id
+
+  gosec:
+    excludes:
+      - G204  # Subprocess with variable is acceptable
+      - G304  # File path from variable is acceptable
+    
+  staticcheck:
+    checks: ["all"]
+
+  unused:
+    check-exported: false
+
+  goimports:
+    local-prefixes: github.com/viktorprogger/php-lsp-go
+
+  gocritic:
+    enabled-tags:
+      - diagnostic
+      - style
+      - performance
+    disabled-checks:
+      - unnamedResult
+      - hugeParam
+      - rangeValCopy
+
+issues:
+  exclude-rules:
+    # Exclude some linters from running on tests files
+    - path: _test\.go
+      linters:
+        - gosec
+        - errcheck
+        - gocritic
+
+    # Exclude TODO comments from godox
+    - linters:
+        - godox
+      text: "TODO"
+
+    # Exclude some staticcheck messages
+    - linters:
+        - staticcheck
+      text: "SA9003:"  # Empty branch
+
+    # Exclude error checks in main.go for backward compatibility
+    - path: main\.go
+      linters:
+        - errcheck
+        - gosec
+
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  new: false
+
+output:
+  format: colored-line-number
+  print-issued-lines: true
+  print-linter-name: true
+  uniq-by-line: true
+  sort-results: true

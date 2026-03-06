@@ -26,6 +26,7 @@ type Indexer struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
+	scanWg            sync.WaitGroup
 	mu                sync.RWMutex
 	indexedFiles      map[string]bool
 	profile           bool
@@ -278,6 +279,7 @@ func (i *Indexer) Start() error {
 		go i.worker()
 	}
 
+	i.scanWg.Add(1)
 	go i.scanProject()
 
 	return nil
@@ -286,6 +288,7 @@ func (i *Indexer) Start() error {
 func (i *Indexer) Stop() {
 	log.Println("Stopping indexer...")
 	i.cancel()
+	i.scanWg.Wait() // Wait for scanProject to finish before closing queue
 	close(i.fileQueue)
 	i.wg.Wait()
 	// Flush any remaining batch symbols
@@ -346,6 +349,8 @@ func (i *Indexer) reportStartupProgress(filePath string) {
 }
 
 func (i *Indexer) scanProject() {
+	defer i.scanWg.Done()
+
 	var files []string
 	err := filepath.Walk(i.rootPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
