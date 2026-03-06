@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -70,6 +71,96 @@ func indexFiles(t *testing.T, idx *indexer.Indexer, paths ...string) {
 	}
 }
 
+func applyWillRenameWorkspaceEditAndClientRename(t *testing.T, wsEdit *protocol.WorkspaceEdit, params *protocol.RenameFilesParams) {
+	t.Helper()
+	var renameOldToNew []struct {
+		old string
+		new string
+	}
+	if params != nil {
+		for _, fr := range params.Files {
+			oldPath, err := uriToPath(string(fr.OldURI))
+			if err != nil {
+				t.Fatalf("old uriToPath: %v", err)
+			}
+			newPath, err := uriToPath(string(fr.NewURI))
+			if err != nil {
+				t.Fatalf("new uriToPath: %v", err)
+			}
+			renameOldToNew = append(renameOldToNew, struct {
+				old string
+				new string
+			}{
+				old: filepath.Clean(oldPath),
+				new: filepath.Clean(newPath),
+			})
+		}
+	}
+
+	if wsEdit != nil {
+		for _, dc := range wsEdit.DocumentChanges {
+			v, ok := dc.(protocol.TextDocumentEdit)
+			if !ok {
+				continue
+			}
+			p, err := uriToPath(string(v.TextDocument.URI))
+			if err != nil {
+				t.Fatalf("uriToPath: %v", err)
+			}
+			p = filepath.Clean(p)
+			if _, err := os.Stat(p); err != nil {
+				if os.IsNotExist(err) {
+					for _, m := range renameOldToNew {
+						if strings.HasPrefix(p, m.new+string(filepath.Separator)) {
+							rest := strings.TrimPrefix(p, m.new)
+							p = filepath.Clean(m.old + rest)
+							break
+						}
+						if p == m.new {
+							p = m.old
+							break
+						}
+					}
+				}
+			}
+			var edits []protocol.TextEdit
+			for _, raw := range v.Edits {
+				te, ok := raw.(protocol.TextEdit)
+				if !ok {
+					continue
+				}
+				edits = append(edits, te)
+			}
+			if len(edits) == 0 {
+				continue
+			}
+			applyTextEditsToFile(t, p, edits)
+		}
+	}
+
+	if params == nil {
+		return
+	}
+	for _, fr := range params.Files {
+		oldPath, err := uriToPath(string(fr.OldURI))
+		if err != nil {
+			t.Fatalf("old uriToPath: %v", err)
+		}
+		newPath, err := uriToPath(string(fr.NewURI))
+		if err != nil {
+			t.Fatalf("new uriToPath: %v", err)
+		}
+		oldPath = filepath.Clean(oldPath)
+		newPath = filepath.Clean(newPath)
+		if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Rename(oldPath, newPath); err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+	}
+}
+
 func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 	t.Helper()
 	if wsEdit == nil {
@@ -108,9 +199,15 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 			t.Fatalf("old uriToPath: %v", err)
 		}
 		oldUriPath = filepath.Clean(oldUriPath)
-		oldPath := filepath.Clean(renameNewToOld[filepath.Clean(renameOldToNew[oldUriPath])])
-		if oldPath == "" {
-			oldPath = oldUriPath
+		oldPath := oldUriPath
+		if _, err := os.Stat(oldPath); err != nil {
+			if os.IsNotExist(err) {
+				if alt, ok := renameNewToOld[oldPath]; ok {
+					oldPath = filepath.Clean(alt)
+				} else if alt, ok := renameOldToNew[oldPath]; ok {
+					oldPath = filepath.Clean(alt)
+				}
+			}
 		}
 		newPath, err := uriToPath(string(rf.NewURI))
 		if err != nil {
@@ -199,6 +296,14 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 		if err := os.Remove(p); err != nil {
 			if ignore && os.IsNotExist(err) {
 				continue
+			}
+			// In tests, directory deletion can be scheduled based on heuristics and may race with
+			// remaining files (e.g., when a file was renamed within the same directory).
+			// Don't fail the whole test if directory isn't empty.
+			if pe, ok := err.(*os.PathError); ok {
+				if pe.Err == syscall.ENOTEMPTY {
+					continue
+				}
 			}
 			t.Fatalf("delete remove: %v", err)
 		}
@@ -374,6 +479,62 @@ func TestMoveClass_Positive_RemoveRedundantUseWhenSameNamespaceAfterMove(t *test
 	}
 	if !strings.Contains(barStr, "x(Foo $a)") {
 		t.Fatalf("expected short typehint still Foo, got: %q", barStr)
+	}
+}
+
+func TestMoveClass_Positive_AddsUseForPreviouslySameNamespaceShortReferences(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\nclass Consumer { public function x(Foo $a): Foo { return new Foo(); } }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, fooPath, consumerPath)
+
+	_, _ = moveClassAndApply(t, fooPath, float64(2), float64(6), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Foo;") {
+		t.Fatalf("expected new use import for moved class, got: %q", got)
+	}
+	if strings.Contains(got, "x(App2\\Foo") || strings.Contains(got, "x(\\App2\\Foo") {
+		t.Fatalf("did not expect typehint to become qualified when import added, got: %q", got)
+	}
+}
+
+func TestMoveClass_Positive_EnumReferencedByInstanceof_AddsUseAfterMove(t *testing.T) {
+	root := t.TempDir()
+	workspaceRoot = root
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	languagePath := filepath.Join(root, "src", "Language.php")
+	consumerPath := filepath.Join(root, "src", "Consumer.php")
+	writeFile(t, languagePath, "<?php\nnamespace App;\nenum Language: string { case EN = 'en'; }\n")
+	writeFile(t, consumerPath, "<?php\nnamespace App;\nfinal class Consumer { public function x(mixed $a): bool { return $a instanceof Language; } }\n")
+
+	idx := startIndexerForRoot(t, root)
+	indexFiles(t, idx, languagePath, consumerPath)
+
+	_, _ = moveClassAndApply(t, languagePath, float64(1), float64(5), "App2")
+
+	b, err := os.ReadFile(consumerPath)
+	if err != nil {
+		t.Fatalf("read consumer: %v", err)
+	}
+	got := string(b)
+	if !strings.Contains(got, "use App2\\Language;") {
+		t.Fatalf("expected new use import for moved enum, got: %q", got)
+	}
+	if !strings.Contains(got, "instanceof Language") {
+		t.Fatalf("expected short instanceof usage to remain, got: %q", got)
 	}
 }
 

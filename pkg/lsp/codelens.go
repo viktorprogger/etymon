@@ -37,7 +37,6 @@ func ClearCodeLensCache() {
 		}
 		delete(codeLensCache, k)
 	}
-	log.Printf("CodeLens cache cleared")
 }
 
 func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
@@ -121,7 +120,6 @@ func InvalidateCodeLensCache(docPath string) {
 		}
 		delete(codeLensCache, docPath)
 	}
-	log.Printf("CodeLens cache invalidated for %s", docPath)
 }
 
 func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]protocol.CodeLens, error) {
@@ -135,12 +133,10 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			defer codeLensCacheMu.Unlock()
 			if cur, ok := codeLensCache[docPath]; ok && cur == entry {
 				delete(codeLensCache, docPath)
-				log.Printf("CodeLens cache evicted for %s (no access for %v)", docPath, codeLensCacheTTL)
 			}
 		})
 		lenses := entry.lenses
 		codeLensCacheMu.Unlock()
-		log.Printf("CodeLens cache hit for %s", docPath)
 		return lenses, nil
 	}
 	codeLensCacheMu.Unlock()
@@ -176,8 +172,6 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			continue
 		}
 
-		log.Printf("BuildCodeLens: processing symbol %s (kind: %s, parent: %s)", sym.Name, sym.Kind, sym.ParentName)
-
 		lensRange := protocol.Range{
 			Start: protocol.Position{
 				Line:      uint32(sym.Range.StartPoint.Row),
@@ -210,8 +204,6 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			continue
 		}
 
-		log.Printf("CodeLens for %s: %d references from indexer", sym.Name, len(refs))
-
 		count := len(refs)
 		label := fmt.Sprintf("%d usages", count)
 		if count == 1 {
@@ -220,7 +212,6 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 
 		var locations []protocol.Location
 		for _, ref := range refs {
-			log.Printf("  ref: %s:%d:%d-%d", ref.FilePath, ref.Line, ref.Col, ref.EndCol)
 			locations = append(locations, protocol.Location{
 				URI: pathToURI(ref.FilePath),
 				Range: protocol.Range{
@@ -268,12 +259,10 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 		defer codeLensCacheMu.Unlock()
 		if cur, ok := codeLensCache[docPath]; ok && cur == entry {
 			delete(codeLensCache, docPath)
-			log.Printf("CodeLens cache evicted for %s (no access for %v)", docPath, codeLensCacheTTL)
 		}
 	})
 	codeLensCache[docPath] = entry
 	codeLensCacheMu.Unlock()
-	log.Printf("CodeLens cached for %s", docPath)
 
 	return lenses, nil
 }
@@ -281,7 +270,6 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange protocol.Range) *protocol.CodeLens {
 	// For methods, properties - check if they implement interface members
 	if sym.ParentName == "" {
-		log.Printf("buildImplementsLens: skipping %s, no ParentName", sym.Name)
 		return nil // Only for members of classes
 	}
 
@@ -305,16 +293,12 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 		}
 	}
 
-	log.Printf("buildImplementsLens: checking %s.%s for interface implementation (clean parent: %s, clean method: %s)", cleanParentName, cleanMethodName, cleanParentName, cleanMethodName)
-
 	// Find what interfaces this class implements
 	interfaces, err := idx.FindInterfacesImplementedByClass(cleanParentName)
 	if err != nil {
-		log.Printf("buildImplementsLens: FindInterfacesImplementedByClass error for %s: %v", cleanParentName, err)
 		return nil
 	}
 
-	log.Printf("buildImplementsLens: found %d interfaces implemented by %s", len(interfaces), cleanParentName)
 	if len(interfaces) == 0 {
 		return nil
 	}
@@ -325,7 +309,6 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 		interfaceMethod, err := idx.FindSymbolByName(iface.Name + "::" + cleanMethodName)
 		if err == nil && interfaceMethod != nil {
 			// Found interface method - create lens with single reference for direct navigation
-			log.Printf("buildImplementsLens: found interface method %s::%s", iface.Name, cleanMethodName)
 
 			cmd := protocol.Command{
 				Title:   "implements",
@@ -359,7 +342,6 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 				Command: &cmd,
 			}
 		} else {
-			log.Printf("buildImplementsLens: no interface method found for %s::%s (err: %v)", iface.Name, cleanMethodName, err)
 		}
 	}
 
@@ -391,8 +373,6 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			}
 		}
 
-		log.Printf("buildExtendsLens: checking %s.%s for parent method (parent: %s, method: %s)", cleanParentName, cleanMethodName, cleanParentName, cleanMethodName)
-
 		// Find parent classes
 		parents, err := idx.FindParents(cleanParentName)
 		if err != nil {
@@ -400,7 +380,6 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			return nil
 		}
 
-		log.Printf("buildExtendsLens: found %d parents for %s", len(parents), cleanParentName)
 		if len(parents) == 0 {
 			return nil
 		}
@@ -411,7 +390,6 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			parentMethod, err := idx.FindSymbolByName(parent.Name + "::" + cleanMethodName)
 			if err == nil && parentMethod != nil {
 				parentMethods = append(parentMethods, *parentMethod)
-				log.Printf("buildExtendsLens: found parent method %s::%s", parent.Name, cleanMethodName)
 			}
 		}
 
@@ -512,15 +490,12 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		symbolName = sym.Name
 	}
 
-	log.Printf("buildExtendsLens: checking %s for parents", symbolName)
-
 	parents, err := idx.FindParents(symbolName)
 	if err != nil {
 		log.Printf("buildExtendsLens: FindParents error for %s: %v", symbolName, err)
 		return nil
 	}
 
-	log.Printf("buildExtendsLens: found %d parents for %s", len(parents), symbolName)
 	if len(parents) == 0 {
 		return nil
 	}

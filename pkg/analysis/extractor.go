@@ -145,6 +145,44 @@ func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
+func FindUseClauseRangeCovering(content []byte, startByte int, endByte int) (clauseRange [2]int, ok bool) {
+	if len(content) == 0 {
+		return [2]int{}, false
+	}
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return [2]int{}, false
+	}
+	defer doc.Tree.Close()
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return [2]int{}, false
+	}
+	var out [2]int
+	found := false
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind() == "namespace_use_clause" {
+			r := n.Range()
+			sb := int(r.StartByte)
+			eb := int(r.EndByte)
+			if sb <= startByte && endByte <= eb {
+				out = [2]int{sb, eb}
+				found = true
+				return
+			}
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+	walk(root)
+	return out, found
+}
+
 // FindGroupUseClauseRelativeBaseRanges finds ranges for the *relative* base segment inside group use clauses,
 // when the group base is a prefix of oldBase.
 // Example: oldBase=App\Foo, newBase=App\Bar, and file contains: use App\{Foo\Foo, Foo\Foo as X};
@@ -341,6 +379,118 @@ func FindSimpleUseDeclarationByteRanges(content []byte, fullName string) [][2]in
 			}
 		}
 	children:
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
+	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
+	if len(content) == 0 || fullName == "" {
+		return nil
+	}
+
+	// Extract the short name from the full name
+	parts := strings.Split(fullName, "\\")
+	if len(parts) == 0 {
+		return nil
+	}
+	shortName := parts[len(parts)-1]
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 8)
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			// Check if this is a group use declaration
+			var group *treesitter.Node
+			var baseNode *treesitter.Node
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "namespace_use_group" {
+					group = c
+				}
+				if baseNode == nil && (c.Kind() == "namespace_name" || c.Kind() == "qualified_name") {
+					baseNode = c
+				}
+			}
+
+			// Only process group use declarations
+			if group != nil && baseNode != nil {
+				baseText := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
+
+				// Check if the full name matches the base namespace + short name
+				expectedFullName := baseText
+				if baseText != "" {
+					expectedFullName = baseText + "\\" + shortName
+				} else {
+					expectedFullName = shortName
+				}
+
+				if expectedFullName == fullName {
+					// Look for the short name within the group use clauses
+					for j := uint(0); j < group.NamedChildCount(); j++ {
+						clause := group.NamedChild(j)
+						if clause == nil || clause.Kind() != "namespace_use_clause" {
+							continue
+						}
+
+						nameNode := clause.ChildByFieldName("name")
+						if nameNode == nil {
+							for k := uint(0); k < clause.NamedChildCount(); k++ {
+								cc := clause.NamedChild(k)
+								if cc == nil {
+									continue
+								}
+								if cc.Kind() == "qualified_name" || cc.Kind() == "name" || cc.Kind() == "namespace_name" {
+									nameNode = cc
+									break
+								}
+							}
+						}
+
+						if nameNode != nil {
+							text := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+							if text == shortName {
+								r := nameNode.Range()
+								start := int(r.StartByte)
+								end := int(r.EndByte)
+								if start >= 0 && end >= start && end <= len(content) {
+									if start < len(content) && content[start] == '\\' {
+										start++
+									}
+									// Use the matched text length for stability
+									stableEnd := start + len(shortName)
+									if stableEnd <= len(content) {
+										out = append(out, [2]int{start, stableEnd})
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		for i := uint(0); i < n.NamedChildCount(); i++ {
 			walk(n.NamedChild(i))
 		}
@@ -881,6 +1031,51 @@ func ExtractNamespaceNameByteRange(content []byte) (int, int, bool) {
 	return start, end, found
 }
 
+func ExtractFirstClassNameByteRange(content []byte) (int, int, bool) {
+	if len(content) == 0 {
+		return 0, 0, false
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return 0, 0, false
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return 0, 0, false
+	}
+
+	var start, end int
+	found := false
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind() == "class_declaration" {
+			nameNode := n.ChildByFieldName("name")
+			if nameNode != nil {
+				r := nameNode.Range()
+				start = int(r.StartByte)
+				end = int(r.EndByte)
+				found = start >= 0 && end > start && end <= len(content)
+			}
+			return
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+			if found {
+				return
+			}
+		}
+	}
+
+	walk(root)
+	return start, end, found
+}
+
 func FindNamespaceBaseReplacements(content []byte, oldBase string) [][2]int {
 	oldBase = strings.Trim(oldBase, "\\")
 	if len(content) == 0 || oldBase == "" {
@@ -1050,11 +1245,12 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 
 func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
 	content := nodeText(&c.Node, doc.Content)
+	localNS := enclosingNamespace(&c.Node, doc)
 
 	switch captureName {
 	case "function_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindFunction,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1093,7 +1289,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindClass,
 			ParentName: parentName,
 			Interfaces: interfaces,
@@ -1103,7 +1299,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "interface_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindInterface,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1113,7 +1309,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "trait_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindTrait,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1123,7 +1319,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "enum_name":
 		return &Symbol{
-			Name:       resolveQualifiedName(content, nsInfo),
+			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindEnum,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1158,7 +1354,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "usage":
-		name := resolveQualifiedName(content, nsInfo)
+		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
 		if p := c.Node.Parent(); p != nil {
 			switch p.Kind() {
 			case "member_call_expression":
@@ -1169,6 +1365,28 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 		return &Symbol{
 			Name:       name,
+			Kind:       SymbolKindUsage,
+			ParentName: "",
+			Interfaces: []string{},
+			Range:      makeRangeFromNode(c.Node),
+			FilePath:   doc.Path,
+		}
+
+	case "const_usage":
+		className := ""
+		if p := c.Node.Parent(); p != nil {
+			if p.Kind() == "class_constant_access_expression" {
+				classNode := p.ChildByFieldName("class")
+				if classNode != nil {
+					className = resolveQualifiedNameWithNamespace(nodeText(classNode, doc.Content), nsInfo, localNS)
+				}
+			}
+		}
+		if className == "" {
+			className = resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
+		}
+		return &Symbol{
+			Name:       className + "::" + content,
 			Kind:       SymbolKindUsage,
 			ParentName: "",
 			Interfaces: []string{},
@@ -1194,6 +1412,10 @@ func isInsideUseDeclaration(node *treesitter.Node) bool {
 }
 
 func resolveQualifiedName(name string, nsInfo *NamespaceInfo) string {
+	return resolveQualifiedNameWithNamespace(name, nsInfo, "")
+}
+
+func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, namespace string) string {
 	if strings.Contains(name, "\\") {
 		return name
 	}
@@ -1203,11 +1425,46 @@ func resolveQualifiedName(name string, nsInfo *NamespaceInfo) string {
 		}
 	}
 
-	if nsInfo != nil && nsInfo.Namespace != "" && !strings.HasPrefix(name, "\\") {
-		return nsInfo.Namespace + "\\" + name
+	if namespace == "" && nsInfo != nil {
+		namespace = nsInfo.Namespace
+	}
+	if namespace != "" && !strings.HasPrefix(name, "\\") {
+		return namespace + "\\" + name
 	}
 
 	return name
+}
+
+func enclosingNamespace(node *treesitter.Node, doc *Document) string {
+	if node == nil || doc == nil || len(doc.Content) == 0 {
+		return ""
+	}
+
+	var parts []string
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		if p.Kind() != "namespace_definition" {
+			continue
+		}
+		nameNode := p.ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, doc.Content), "\\"))
+		if name == "" {
+			continue
+		}
+		parts = append(parts, name)
+	}
+
+	if len(parts) == 0 {
+		return ""
+	}
+
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+
+	return strings.Join(parts, "\\")
 }
 
 func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *NamespaceInfo) string {
@@ -1243,4 +1500,52 @@ func makeRangeFromNode(node treesitter.Node) Range {
 			Column: int(r.EndPoint.Column),
 		},
 	}
+}
+
+func FindUseStatementsByNamespace(content []byte, namespace string) [][2]int {
+	namespace = strings.TrimPrefix(strings.TrimSpace(namespace), "\\")
+	if len(content) == 0 || namespace == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 8)
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			// Получаем полный текст use declaration
+			r := n.Range()
+			useText := string(content[r.StartByte:r.EndByte])
+
+			// Проверяем, начинается ли use statement с указанного неймспейса
+			// Поддерживаем форматы:
+			// use App\OldNamespace\ClassName;
+			// use App\OldNamespace\{Class1, Class2};
+			// use App\OldNamespace\ClassName as Alias;
+
+			if strings.HasPrefix(useText, "use "+namespace+"\\") ||
+				strings.HasPrefix(useText, "use "+namespace+"\\{") {
+				out = append(out, [2]int{int(r.StartByte), int(r.EndByte)})
+			}
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+
+	walk(root)
+	return out
 }

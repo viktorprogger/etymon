@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/tliron/glsp/server"
+	treesitter "github.com/tree-sitter/go-tree-sitter"
 	"github.com/viktorprogger/php-lsp-go/pkg/analysis"
 	"github.com/viktorprogger/php-lsp-go/pkg/indexer"
 	"github.com/viktorprogger/php-lsp-go/pkg/lsp"
@@ -70,6 +72,8 @@ func main() {
 		TextDocumentCodeAction:     codeAction,
 		CodeActionResolve:          resolveCodeAction,
 		WorkspaceExecuteCommand:    executeCommand,
+		WorkspaceWillRenameFiles:   WorkspaceWillRenameFiles,
+		WorkspaceDidRenameFiles:    WorkspaceDidRenameFiles,
 		TextDocumentCodeLens: func(ctx *glsp.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
 			if indexerInstance == nil {
 				return nil, fmt.Errorf("indexer not initialized")
@@ -80,7 +84,7 @@ func main() {
 				return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 			}
 
-			content, err := os.ReadFile(filePath)
+			content, err := readCurrentDocumentContent(params.TextDocument.URI, filePath)
 			if err != nil {
 				log.Printf("Failed to read file for code lens: %v", err)
 				return nil, nil
@@ -177,6 +181,7 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 				})
 			}
 		},
+		FileContentReader: getFileContent,
 	}
 
 	var errInit error
@@ -213,6 +218,30 @@ func initialize(context *glsp.Context, params *protocol.InitializeParams) (any, 
 			CodeActionKinds: []protocol.CodeActionKind{"refactor.move", "refactor.rename"},
 			ResolveProvider: boolPtr(true),
 		},
+		Workspace: &protocol.ServerCapabilitiesWorkspace{
+			FileOperations: &protocol.ServerCapabilitiesWorkspaceFileOperations{
+				WillRename: &protocol.FileOperationRegistrationOptions{
+					Filters: []protocol.FileOperationFilter{
+						{
+							Scheme: stringPtr("file"),
+							Pattern: protocol.FileOperationPattern{
+								Glob: "**/*.php",
+							},
+						},
+					},
+				},
+				DidRename: &protocol.FileOperationRegistrationOptions{
+					Filters: []protocol.FileOperationFilter{
+						{
+							Scheme: stringPtr("file"),
+							Pattern: protocol.FileOperationPattern{
+								Glob: "**/*.php",
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	return protocol.InitializeResult{
@@ -238,10 +267,22 @@ func shutdown(context *glsp.Context) error {
 }
 
 func didOpen(context *glsp.Context, params *protocol.DidOpenTextDocumentParams) error {
-	log.Printf("Document opened: %s", params.TextDocument.URI)
 	openDocsMu.Lock()
 	openDocs[string(params.TextDocument.URI)] = []byte(params.TextDocument.Text)
 	openDocsMu.Unlock()
+
+	// Индексируем файл при открытии, чтобы символы были доступны для рефакторинга
+	if indexerInstance != nil {
+		filePath, err := uriToPath(params.TextDocument.URI)
+		if err == nil {
+			go func() {
+				if err := indexerInstance.ReindexFile(filePath); err != nil {
+					log.Printf("Failed to reindex opened file %s: %v", filePath, err)
+				}
+			}()
+		}
+	}
+
 	return nil
 }
 
@@ -286,7 +327,6 @@ func didChange(context *glsp.Context, params *protocol.DidChangeTextDocumentPara
 }
 
 func didClose(context *glsp.Context, params *protocol.DidCloseTextDocumentParams) error {
-	log.Printf("Document closed: %s", params.TextDocument.URI)
 	openDocsMu.Lock()
 	delete(openDocs, string(params.TextDocument.URI))
 	openDocsMu.Unlock()
@@ -711,6 +751,32 @@ func buildRenameWorkspaceEdit(
 		addEdit(path, r, replacement)
 	}
 
+	// Also handle group use clauses - replace short name with new short name
+	for _, ref := range references {
+		path := ref.FilePath
+		content, err := readContent(path)
+		if err != nil {
+			continue
+		}
+		groupLocs := analysis.FindGroupUseClauseNameRanges(content, definitionSymbol.Name)
+		for _, loc := range groupLocs {
+			// Reuse offset->range conversion via local pointToOffset
+			start := loc[0]
+			end := loc[1]
+			before := content[:start]
+			line := bytes.Count(before, []byte("\n"))
+			col := start
+			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+				col = start - lastNL - 1
+			}
+			r := protocol.Range{
+				Start: protocol.Position{Line: uint32(line), Character: uint32(col)},
+				End:   protocol.Position{Line: uint32(line), Character: uint32(col + (end - start))},
+			}
+			addEdit(path, r, newShortName)
+		}
+	}
+
 	// PHPDoc edits for affected files (resolvable refs only)
 	affectedFiles := map[string]struct{}{}
 	affectedFiles[definitionFile] = struct{}{}
@@ -896,6 +962,17 @@ func implementation(context *glsp.Context, params *protocol.ImplementationParams
 	return locations, nil
 }
 
+func GetNamespaceFromFileContent(content []byte) (string, error) {
+	// Find namespace declaration
+	nsStart, nsEnd, ok := analysis.ExtractNamespaceNameByteRange(content)
+	if !ok {
+		return "", fmt.Errorf("no namespace declaration found")
+	}
+
+	namespace := strings.Trim(strings.TrimSpace(string(content[nsStart:nsEnd])), "\\")
+	return namespace, nil
+}
+
 func GetNamespaceAtPositionFromContent(content []byte, line int, character int) (string, error) {
 	// Find namespace declaration
 	nsStart, nsEnd, ok := analysis.ExtractNamespaceNameByteRange(content)
@@ -995,8 +1072,6 @@ func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, 
 			return actions, nil
 		}
 
-		log.Printf("Found symbol: %s (kind: %s)", symbol.Name, symbol.Kind)
-
 		if symbol.Kind != string(analysis.SymbolKindClass) &&
 			symbol.Kind != string(analysis.SymbolKindInterface) &&
 			symbol.Kind != string(analysis.SymbolKindTrait) &&
@@ -1012,9 +1087,21 @@ func codeAction(context *glsp.Context, params *protocol.CodeActionParams) (any, 
 			return actions, nil
 		}
 		expected, ok := psr4ExpectedPath(workspaceRoot, mappings, symbol.Name)
-		if !ok || filepath.Clean(symbol.FilePath) != expected {
+		if !ok {
 			log.Printf("Class does not follow PSR-4: expected=%s, actual=%s", expected, symbol.FilePath)
 			return actions, nil
+		}
+		cleanActual := filepath.Clean(symbol.FilePath)
+		if cleanActual != expected {
+			// Allow transient mismatch after a file move when the namespace is still old.
+			// Example: expected=/.../v3/PropertyController.php, actual=/.../v3/Property/PropertyController.php
+			expectedDir := filepath.Dir(expected)
+			actualDir := filepath.Dir(cleanActual)
+			if filepath.Base(expected) != filepath.Base(cleanActual) ||
+				!(actualDir == expectedDir || strings.HasPrefix(actualDir+string(filepath.Separator), expectedDir+string(filepath.Separator))) {
+				log.Printf("Class does not follow PSR-4: expected=%s, actual=%s", expected, symbol.FilePath)
+				return actions, nil
+			}
 		}
 
 		// Create move class code action
@@ -1329,6 +1416,22 @@ func psr4ExpectedPath(root string, mappings []psr4Mapping, fullName string) (str
 	return "", false
 }
 
+func psr4ExpectedPaths(root string, mappings []psr4Mapping, fullName string) []string {
+	var paths []string
+	for _, m := range mappings {
+		if !strings.HasPrefix(fullName, m.Prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(fullName, m.Prefix)
+		rel := strings.ReplaceAll(rest, "\\", string(filepath.Separator)) + ".php"
+		for _, dir := range m.Dirs {
+			expected := filepath.Join(root, dir, rel)
+			paths = append(paths, filepath.Clean(expected))
+		}
+	}
+	return paths
+}
+
 func executeGetMoveClassInfoCommand(params *protocol.ExecuteCommandParams) (any, error) {
 	if indexerInstance == nil {
 		return nil, fmt.Errorf("indexer not initialized")
@@ -1410,7 +1513,7 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 	}
 
 	// Not supported: multiple namespace blocks in a single file.
-	if b, err := os.ReadFile(filePath); err == nil {
+	if b, err := getFileContent(filePath); err == nil {
 		if analysis.CountNamespaceDefinitions(b) > 1 {
 			return nil, fmt.Errorf("move class not supported for files with multiple namespace blocks")
 		}
@@ -1421,8 +1524,6 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 		log.Printf("Failed to get symbol at position: %v", err)
 		return nil, nil
 	}
-
-	log.Printf("Found symbol: %s (kind: %s)", symbol.Name, symbol.Kind)
 
 	if symbol.Kind != string(analysis.SymbolKindClass) &&
 		symbol.Kind != string(analysis.SymbolKindInterface) &&
@@ -1449,10 +1550,14 @@ func executeMoveClassCommand(params *protocol.ExecuteCommandParams) (any, error)
 
 	short := shortSymbolName(symbol.Name)
 	cleanNS := strings.Trim(strings.TrimSpace(newNS), "\\")
-	newFullName := short
-	if cleanNS != "" {
-		newFullName = cleanNS + "\\" + short
+
+	// If namespace is empty, return error that indicates user input is required
+	if cleanNS == "" {
+		log.Printf("Empty namespace provided, user input required")
+		return nil, fmt.Errorf("move class requires a target namespace. Please provide a namespace for class %s", short)
 	}
+
+	newFullName := cleanNS + "\\" + short
 
 	log.Printf("Moving from %s to %s", symbol.Name, newFullName)
 
@@ -2352,11 +2457,15 @@ func buildMoveClassWorkspaceEdit(
 	newNamespace string,
 ) (*protocol.WorkspaceEdit, error) {
 	fileContents := map[string][]byte{}
+	oldFullName := ""
+	if definitionSymbol != nil {
+		oldFullName = definitionSymbol.Name
+	}
 	readContent := func(path string) ([]byte, error) {
 		if b, ok := fileContents[path]; ok {
 			return b, nil
 		}
-		b, err := os.ReadFile(path)
+		b, err := getFileContent(path)
 		if err != nil {
 			return nil, err
 		}
@@ -2372,19 +2481,33 @@ func buildMoveClassWorkspaceEdit(
 
 	defContent, err := readContent(oldDefinitionFile)
 	if err == nil {
-		start, end, ok := analysis.ExtractNamespaceNameByteRange(defContent)
-		if ok {
-			before := defContent[:start]
-			line := bytes.Count(before, []byte("\n"))
-			col := start
-			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
-				col = start - lastNL - 1
+		shouldUpdateNamespace := false
+		if oldFullName != "" {
+			// Update namespace only for PSR-4 compliant files with a single namespace block.
+			if analysis.CountNamespaceDefinitions(defContent) == 1 {
+				if valid, _ := validatePSR4Compliance(oldDefinitionFile, oldFullName); valid {
+					shouldUpdateNamespace = true
+				}
 			}
-			r := protocol.Range{
-				Start: protocol.Position{Line: uint32(line), Character: uint32(col)},
-				End:   protocol.Position{Line: uint32(line), Character: uint32(col + (end - start))},
+		}
+
+		if shouldUpdateNamespace {
+			// For move class operations, we update namespace in the old file
+			// before the file gets moved
+			start, end, ok := analysis.ExtractNamespaceNameByteRange(defContent)
+			if ok {
+				before := defContent[:start]
+				line := bytes.Count(before, []byte("\n"))
+				col := start
+				if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+					col = start - lastNL - 1
+				}
+				r := protocol.Range{
+					Start: protocol.Position{Line: uint32(line), Character: uint32(col)},
+					End:   protocol.Position{Line: uint32(line), Character: uint32(col + (end - start))},
+				}
+				addEdit(oldDefinitionFile, r, newNamespace)
 			}
-			addEdit(oldDefinitionFile, r, newNamespace)
 		}
 	}
 
@@ -2422,38 +2545,7 @@ func buildMoveClassWorkspaceEdit(
 		namespaceByFile[path] = ns
 		return ns
 	}
-	addDeleteLineEdit := func(path string, startOffset int, endOffset int) {
-		if startOffset < 0 || endOffset < startOffset {
-			return
-		}
-		content, err := readContent(path)
-		if err != nil {
-			return
-		}
-		offsetToPoint := func(b []byte, off int) (int, int) {
-			if off < 0 {
-				off = 0
-			}
-			if off > len(b) {
-				off = len(b)
-			}
-			before := b[:off]
-			line := bytes.Count(before, []byte("\n"))
-			col := off
-			if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
-				col = off - lastNL - 1
-			}
-			return line, col
-		}
 
-		sl, sc := offsetToPoint(content, startOffset)
-		el, ec := offsetToPoint(content, endOffset)
-		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
-		}
-		addEdit(path, r, "")
-	}
 	addReplaceOffsetEdit := func(path string, startOffset int, endOffset int, newText string) {
 		if startOffset < 0 || endOffset < startOffset {
 			return
@@ -2486,9 +2578,110 @@ func buildMoveClassWorkspaceEdit(
 		addEdit(path, r, newText)
 	}
 
-	oldFullName := definitionSymbol.Name
+	oldFullName = definitionSymbol.Name
+	oldShortName := shortSymbolName(oldFullName)
 	newShortName := shortSymbolName(newFullName)
+	if oldShortName != "" && newShortName != "" && oldShortName != newShortName {
+		if defContent, err := readContent(oldDefinitionFile); err == nil {
+			start, end, ok := analysis.ExtractFirstClassNameByteRange(defContent)
+			if ok {
+				before := defContent[:start]
+				line := bytes.Count(before, []byte("\n"))
+				col := start
+				if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+					col = start - lastNL - 1
+				}
+				r := protocol.Range{
+					Start: protocol.Position{Line: uint32(line), Character: uint32(col)},
+					End:   protocol.Position{Line: uint32(line), Character: uint32(col + (end - start))},
+				}
+				addEdit(oldDefinitionFile, r, newShortName)
+			}
+		}
+	}
 	noOpMove := strings.TrimSpace(namespaceOf(oldFullName)) == strings.TrimSpace(newNamespace)
+	oldNamespace := strings.TrimSpace(namespaceOf(oldFullName))
+	type shortUsage struct {
+		full   string
+		alias  string
+		ranges [][2]int
+	}
+	oldShortToFullFromMovedFile := map[string]shortUsage{}
+	collectOldNamespaceShortUsagesFromMovedFile := func() {
+		if noOpMove {
+			return
+		}
+		if strings.TrimSpace(oldNamespace) == "" || strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		if strings.TrimSpace(oldNamespace) == strings.TrimSpace(newNamespace) {
+			return
+		}
+		content, err := readContent(oldDefinitionFile)
+		if err != nil {
+			return
+		}
+		if analysis.CountNamespaceDefinitions(content) > 1 {
+			return
+		}
+		doc, err := analysis.Parse(context.Background(), content, oldDefinitionFile)
+		if err != nil || doc == nil || doc.Tree == nil {
+			return
+		}
+		defer doc.Tree.Close()
+		syms, err := analysis.ExtractSymbolsTreeSitter(doc)
+		if err != nil {
+			return
+		}
+		defined := map[string]struct{}{}
+		for _, s := range syms {
+			kind := s.Kind
+			if kind == analysis.SymbolKindClass || kind == analysis.SymbolKindInterface || kind == analysis.SymbolKindTrait || kind == analysis.SymbolKindEnum {
+				fullDef := strings.TrimPrefix(strings.TrimSpace(s.Name), "\\")
+				if fullDef != "" {
+					defined[fullDef] = struct{}{}
+				}
+			}
+		}
+		for _, s := range syms {
+			if s.Kind != analysis.SymbolKindUsage {
+				continue
+			}
+			full := strings.TrimPrefix(strings.TrimSpace(s.Name), "\\")
+			if full == "" {
+				continue
+			}
+			if _, ok := defined[full]; ok {
+				continue
+			}
+			if strings.TrimSpace(namespaceOf(full)) != strings.TrimSpace(oldNamespace) {
+				continue
+			}
+			short := shortSymbolName(full)
+			if short == "" {
+				continue
+			}
+			if strings.Contains(full, "::") || strings.Contains(short, "::") {
+				continue
+			}
+			// Skip self-reference.
+			if full == oldFullName {
+				continue
+			}
+			rng := [2]int{int(s.Range.StartByte), int(s.Range.EndByte)}
+			entry := oldShortToFullFromMovedFile[short]
+			if entry.full == "" {
+				entry.full = full
+				entry.alias = short
+			}
+			if entry.full != full {
+				continue
+			}
+			entry.ranges = append(entry.ranges, rng)
+			oldShortToFullFromMovedFile[short] = entry
+		}
+	}
+	collectOldNamespaceShortUsagesFromMovedFile()
 
 	ensureGroupUseEdits := func(path string) {
 		content, err := readContent(path)
@@ -2506,25 +2699,120 @@ func buildMoveClassWorkspaceEdit(
 
 	ensureGroupUseEdits(oldDefinitionFile)
 
-	deleteRedundantUse := func(path string) {
+	ensureUseForMovedFileOldNamespaceShortDeps := func() {
 		if noOpMove {
 			return
 		}
-		if strings.TrimSpace(newNamespace) == "" {
+		if strings.TrimSpace(oldNamespace) == "" || strings.TrimSpace(newNamespace) == "" {
 			return
 		}
-		if strings.TrimSpace(getNamespace(path)) != strings.TrimSpace(newNamespace) {
+		if strings.TrimSpace(oldNamespace) == strings.TrimSpace(newNamespace) {
 			return
 		}
-		content, err := readContent(path)
+		if len(oldShortToFullFromMovedFile) == 0 {
+			return
+		}
+		content, err := readContent(oldDefinitionFile)
 		if err != nil {
 			return
 		}
-		locs := analysis.FindSimpleUseDeclarationByteRanges(content, definitionSymbol.Name)
-		for _, loc := range locs {
-			addDeleteLineEdit(path, loc[0], loc[1])
+		hasIdentTokenLocal := func(b []byte, tok string) bool {
+			if tok == "" {
+				return false
+			}
+			t := []byte(tok)
+			isIdent := func(c byte) bool {
+				if c >= 'a' && c <= 'z' {
+					return true
+				}
+				if c >= 'A' && c <= 'Z' {
+					return true
+				}
+				if c >= '0' && c <= '9' {
+					return true
+				}
+				return c == '_' || c == '\\'
+			}
+			for i := 0; i+len(t) <= len(b); i++ {
+				if !bytes.Equal(b[i:i+len(t)], t) {
+					continue
+				}
+				if i > 0 && isIdent(b[i-1]) {
+					continue
+				}
+				j := i + len(t)
+				if j < len(b) && isIdent(b[j]) {
+					continue
+				}
+				return true
+			}
+			return false
+		}
+		aliasMap := getAliasMap(oldDefinitionFile)
+		for short, info := range oldShortToFullFromMovedFile {
+			full := info.full
+			if len(analysis.FindUseClauseNameRanges(content, full)) > 0 {
+				continue
+			}
+			if !hasIdentTokenLocal(content, short) {
+				continue
+			}
+			aliasToUse := short
+			if resolved, ok := aliasMap[short]; ok && strings.TrimSpace(resolved) != "" && strings.TrimSpace(resolved) != strings.TrimSpace(full) {
+				base := short + "Alias"
+				alias := base
+				for i := 2; ; i++ {
+					if _, exists := aliasMap[alias]; !exists {
+						break
+					}
+					alias = fmt.Sprintf("%s%d", base, i)
+				}
+				aliasToUse = alias
+			}
+			off := 0
+			lines := bytes.SplitAfter(content, []byte("\n"))
+			pos := 0
+			afterNamespace := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("namespace ")) {
+					afterNamespace = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if afterNamespace > 0 {
+				off = afterNamespace
+			}
+			pos = 0
+			lastUseEnd := 0
+			for _, ln := range lines {
+				trim := bytes.TrimLeft(ln, " \t\r")
+				if bytes.HasPrefix(trim, []byte("use ")) {
+					lastUseEnd = pos + len(ln)
+				}
+				pos += len(ln)
+			}
+			if lastUseEnd > off {
+				off = lastUseEnd
+			}
+			insertText := "use " + full
+			if aliasToUse != short {
+				insertText += " as " + aliasToUse
+			}
+			insertText += ";\n"
+			addReplaceOffsetEdit(oldDefinitionFile, off, off, insertText)
+			aliasMap[aliasToUse] = full
+			info.alias = aliasToUse
+			if aliasToUse != short {
+				for _, rg := range info.ranges {
+					addReplaceOffsetEdit(oldDefinitionFile, rg[0], rg[1], aliasToUse)
+				}
+			}
+			oldShortToFullFromMovedFile[short] = info
 		}
 	}
+	ensureUseForMovedFileOldNamespaceShortDeps()
+
 	updateSimpleUse := func(path string) {
 		content, err := readContent(path)
 		if err != nil {
@@ -2533,6 +2821,11 @@ func buildMoveClassWorkspaceEdit(
 		locs := analysis.FindUseClauseNameRanges(content, definitionSymbol.Name)
 		for _, loc := range locs {
 			addReplaceOffsetEdit(path, loc[0], loc[1], newFullName)
+		}
+		// Also handle group use clauses - replace short name with new short name
+		groupLocs := analysis.FindGroupUseClauseNameRanges(content, definitionSymbol.Name)
+		for _, loc := range groupLocs {
+			addReplaceOffsetEdit(path, loc[0], loc[1], newShortName)
 		}
 	}
 	updateFullyQualified := func(path string) {
@@ -2545,6 +2838,71 @@ func buildMoveClassWorkspaceEdit(
 			addReplaceOffsetEdit(path, loc[0], loc[1], newFullName)
 		}
 	}
+	removeRedundantUseInTargetNamespace := func(path string) {
+		// If a file is already in the target namespace, it should use short names and not import itself.
+		if noOpMove {
+			return
+		}
+		if strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		fileNS := strings.TrimSpace(getNamespace(path))
+		if filepath.Clean(path) == filepath.Clean(oldDefinitionFile) {
+			fileNS = strings.TrimSpace(newNamespace)
+		}
+		if fileNS != strings.TrimSpace(newNamespace) {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		// Compute ranges against original content: at this stage the import might still be the *old* FQN.
+		candidates := []string{}
+		if oldFullName != "" {
+			candidates = append(candidates, oldFullName)
+		}
+		if newFullName != "" && newFullName != oldFullName {
+			candidates = append(candidates, newFullName)
+		}
+		trimStart := func(start int) int {
+			if start <= 0 {
+				return 0
+			}
+			i := start - 1
+			for i >= 0 && (content[i] == ' ' || content[i] == '\t') {
+				i--
+			}
+			if i >= 0 && (content[i] == '\n' || content[i] == '\r') {
+				newStart := i
+				if content[i] == '\n' && i > 0 && content[i-1] == '\r' {
+					newStart = i - 1
+				}
+				return newStart
+			}
+			return start
+		}
+		shouldTrim := filepath.Clean(path) == filepath.Clean(oldDefinitionFile)
+		for _, full := range candidates {
+			locs := analysis.FindSimpleUseDeclarationByteRanges(content, full)
+			for _, loc := range locs {
+				start := loc[0]
+				if shouldTrim {
+					start = trimStart(loc[0])
+				}
+				addReplaceOffsetEdit(path, start, loc[1], "")
+			}
+		}
+		// Remove imports from the same namespace entirely.
+		sameNamespaceUseLocs := analysis.FindUseStatementsByNamespace(content, fileNS)
+		for _, loc := range sameNamespaceUseLocs {
+			start := loc[0]
+			if shouldTrim {
+				start = trimStart(loc[0])
+			}
+			addReplaceOffsetEdit(path, start, loc[1], "")
+		}
+	}
 
 	affected := map[string]struct{}{}
 	affected[oldDefinitionFile] = struct{}{}
@@ -2552,6 +2910,7 @@ func buildMoveClassWorkspaceEdit(
 		affected[ref.FilePath] = struct{}{}
 	}
 	aliasedPhpDocByFile := map[string]string{}
+	phpDocInsertedUseByFile := map[string]bool{}
 	// Include phpdoc-only files: if phpdoc contains a resolvable short type reference to the symbol,
 	// it participates in import/update decisions.
 	for path := range affected {
@@ -2705,13 +3064,218 @@ func buildMoveClassWorkspaceEdit(
 		// Ensure we insert at a line boundary.
 		insertText := "use " + newFullName + ";\n"
 		addReplaceOffsetEdit(path, off, off, insertText)
+		phpDocInsertedUseByFile[path] = true
 	}
+
+	ensureUseForShortRefsAfterMove := func(path string) {
+		if noOpMove {
+			return
+		}
+		if phpDocInsertedUseByFile[path] {
+			return
+		}
+		if strings.TrimSpace(newNamespace) == "" {
+			return
+		}
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+		fileNS := strings.Trim(strings.TrimSpace(getNamespace(path)), "\\")
+		// Only applies to files that were previously in the old namespace and now need an import.
+		if strings.TrimSpace(fileNS) == "" || strings.TrimSpace(oldNamespace) == "" {
+			return
+		}
+		if strings.TrimSpace(fileNS) != strings.TrimSpace(oldNamespace) {
+			return
+		}
+		if strings.TrimSpace(fileNS) == strings.TrimSpace(newNamespace) {
+			return
+		}
+		// If already imports the new full name, nothing to do.
+		if len(analysis.FindUseClauseNameRanges(content, newFullName)) > 0 {
+			return
+		}
+
+		aliasMap := getAliasMap(path)
+		// If short name is already used for something else, don't insert a conflicting import.
+		if resolved, ok := aliasMap[newShortName]; ok && resolved != "" && resolved != oldFullName {
+			return
+		}
+
+		// Insert after namespace declaration and after any existing use declarations.
+		off := 0
+		lines := bytes.SplitAfter(content, []byte("\n"))
+		pos := 0
+		afterNamespace := 0
+		for _, ln := range lines {
+			trim := bytes.TrimLeft(ln, " \t\r")
+			if bytes.HasPrefix(trim, []byte("namespace ")) {
+				afterNamespace = pos + len(ln)
+			}
+			pos += len(ln)
+		}
+		if afterNamespace > 0 {
+			off = afterNamespace
+		}
+		pos = 0
+		lastUseEnd := 0
+		for _, ln := range lines {
+			trim := bytes.TrimLeft(ln, " \t\r")
+			if bytes.HasPrefix(trim, []byte("use ")) {
+				lastUseEnd = pos + len(ln)
+			}
+			pos += len(ln)
+		}
+		if lastUseEnd > off {
+			off = lastUseEnd
+		}
+		insertText := "use " + newFullName + ";\n"
+		addReplaceOffsetEdit(path, off, off, insertText)
+	}
+
+	addUseStatementsForSameFileClasses := func(path string) {
+		content, err := readContent(path)
+		if err != nil {
+			return
+		}
+
+		// Находим все классы в перемещаемом файле
+		movedFileContent, err := readContent(oldDefinitionFile)
+		if err != nil {
+			return
+		}
+
+		doc, parseErr := analysis.Parse(context.Background(), movedFileContent, "")
+		if parseErr != nil || doc == nil || doc.Tree == nil {
+			return
+		}
+		defer doc.Tree.Close()
+
+		root := doc.Tree.RootNode()
+		if root == nil {
+			return
+		}
+
+		// Собираем все классы в перемещаемом файле, кроме главного класса
+		var classesInMovedFile []string
+		var walk func(n *treesitter.Node)
+		walk = func(n *treesitter.Node) {
+			if n == nil {
+				return
+			}
+			if n.Kind() == "class_declaration" || n.Kind() == "interface_declaration" || n.Kind() == "trait_declaration" {
+				// Получаем имя класса
+				for i := uint(0); i < n.ChildCount(); i++ {
+					child := n.Child(i)
+					if child.Kind() == "name" {
+						r := child.Range()
+						className := string(movedFileContent[r.StartByte:r.EndByte])
+						if className != shortSymbolName(definitionSymbol.Name) {
+							classesInMovedFile = append(classesInMovedFile, className)
+						}
+						break
+					}
+				}
+			}
+			for i := uint(0); i < n.ChildCount(); i++ {
+				walk(n.Child(i))
+			}
+		}
+
+		walk(root)
+
+		// Для каждого класса в перемещаемом файле, добавляем use statement в текущем файле если он используется
+		for _, className := range classesInMovedFile {
+			// If this short name is already imported (even from the old namespace), don't add another import.
+			aliasMap := getAliasMap(path)
+			if resolved, ok := aliasMap[className]; ok && resolved != "" {
+				continue
+			}
+			// Проверяем, используется ли класс в текущем файле
+			if bytes.Contains(content, []byte("new "+className)) ||
+				bytes.Contains(content, []byte(className+"::")) {
+
+				// Добавляем use statement для классов из того же файла, если они используются в главном классе
+				// или для классов из других файлов
+				// Добавляем use statement
+				fullClassName := newNamespace + "\\" + className
+				insertText := "use " + fullClassName + ";\n"
+
+				// Находим место для вставки после namespace
+				lines := bytes.SplitAfter(content, []byte("\n"))
+				off := 0
+				pos := 0
+				afterNamespace := 0
+				for _, ln := range lines {
+					trim := bytes.TrimLeft(ln, " \t\r")
+					if bytes.HasPrefix(trim, []byte("namespace ")) {
+						afterNamespace = pos + len(ln)
+					}
+					pos += len(ln)
+				}
+				if afterNamespace > 0 {
+					off = afterNamespace
+				}
+				pos = 0
+				lastUseEnd := 0
+				for _, ln := range lines {
+					trim := bytes.TrimLeft(ln, " \t\r")
+					if bytes.HasPrefix(trim, []byte("use ")) {
+						lastUseEnd = pos + len(ln)
+					}
+					pos += len(ln)
+				}
+				if lastUseEnd > off {
+					off = lastUseEnd
+				}
+
+				addReplaceOffsetEdit(path, off, off, insertText)
+			}
+		}
+	}
+
 	for path := range affected {
 		updateSimpleUse(path)
 		updateFullyQualified(path)
+		removeRedundantUseInTargetNamespace(path)
+		addUseStatementsForSameFileClasses(path)
 		ensureGroupUseEdits(path)
 		ensureUseForPhpDocShort(path)
-		deleteRedundantUse(path)
+	}
+
+	needsShortRefUse := map[string]bool{}
+	hasIdentToken := func(b []byte, tok string) bool {
+		if tok == "" {
+			return false
+		}
+		t := []byte(tok)
+		isIdent := func(c byte) bool {
+			if c >= 'a' && c <= 'z' {
+				return true
+			}
+			if c >= 'A' && c <= 'Z' {
+				return true
+			}
+			if c >= '0' && c <= '9' {
+				return true
+			}
+			return c == '_' || c == '\\'
+		}
+		for i := 0; i+len(t) <= len(b); i++ {
+			if !bytes.Equal(b[i:i+len(t)], t) {
+				continue
+			}
+			if i > 0 && isIdent(b[i-1]) {
+				continue
+			}
+			j := i + len(t)
+			if j < len(b) && isIdent(b[j]) {
+				continue
+			}
+			return true
+		}
+		return false
 	}
 
 	for _, ref := range references {
@@ -2723,6 +3287,7 @@ func buildMoveClassWorkspaceEdit(
 		// If the file is already in the target namespace, keep short usages as-is.
 		inTargetNamespace := strings.TrimSpace(newNamespace) != "" && strings.TrimSpace(getNamespace(path)) == strings.TrimSpace(newNamespace)
 		aliasMap := getAliasMap(path)
+		fileNS := strings.TrimSpace(getNamespace(path))
 
 		startLine := ref.Line - 1
 		endLine := ref.EndLine - 1
@@ -2744,8 +3309,10 @@ func buildMoveClassWorkspaceEdit(
 		} else {
 			lineEnd = start + lineEnd
 		}
-		lineText := string(content[lineStart:lineEnd])
-		_ = lineText
+		trimLine := bytes.TrimLeft(content[lineStart:lineEnd], " \t\r")
+		if bytes.HasPrefix(trimLine, []byte("use ")) {
+			continue
+		}
 		if analysis.IsOffsetInsideUseDeclaration(content, start) {
 			continue
 		}
@@ -2753,6 +3320,28 @@ func buildMoveClassWorkspaceEdit(
 			// Qualified occurrences were already handled by updateFullyQualified.
 			continue
 		}
+
+		// If DB coordinates are slightly off (index stale), rely on namespace+token presence to decide `use` insertion.
+		if !noOpMove && strings.TrimSpace(fileNS) == strings.TrimSpace(oldNamespace) {
+			if resolved, ok := aliasMap[oldShortName]; !ok || strings.TrimSpace(resolved) == "" {
+				if oldText != oldShortName && hasIdentToken(content, oldShortName) {
+					needsShortRefUse[path] = true
+				}
+			}
+		}
+
+		// If this is a short-name reference from a file that used to be in the old namespace,
+		// and there is no explicit import/alias for it, we need to add a new `use newFullName;`.
+		if !noOpMove && strings.TrimSpace(fileNS) != "" && strings.TrimSpace(oldNamespace) != "" {
+			if strings.TrimSpace(fileNS) == strings.TrimSpace(oldNamespace) {
+				if oldText == oldShortName {
+					if resolved, ok := aliasMap[oldShortName]; !ok || strings.TrimSpace(resolved) == "" {
+						needsShortRefUse[path] = true
+					}
+				}
+			}
+		}
+
 		replacement := newShortName
 		if strings.Contains(oldText, "\\") {
 			replacement = newFullName
@@ -2760,10 +3349,17 @@ func buildMoveClassWorkspaceEdit(
 				replacement = "\\" + replacement
 			}
 		} else {
+			if oldShortName == newShortName {
+				// Namespace-only move: keep short usages untouched and rely on updated imports.
+				continue
+			}
 			if resolved, ok := aliasMap[oldText]; ok && resolved != "" {
 				if resolved == oldFullName {
-					// if it was imported via alias, do not rewrite code usages.
-					continue
+					// If oldText is an explicit alias (use A\Foo as X), we must not rename X usages.
+					// But if oldText is the natural short name imported by `use A\Foo;`, it should be renamed.
+					if oldText != shortSymbolName(oldFullName) {
+						continue
+					}
 				}
 			}
 		}
@@ -2773,6 +3369,13 @@ func buildMoveClassWorkspaceEdit(
 			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
 		}
 		addEdit(path, r, replacement)
+	}
+
+	for path, need := range needsShortRefUse {
+		if !need {
+			continue
+		}
+		ensureUseForShortRefsAfterMove(path)
 	}
 
 	// PHPDoc edits for affected files (resolvable refs only)

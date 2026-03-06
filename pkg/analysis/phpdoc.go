@@ -75,6 +75,9 @@ func FindPhpDocEditsForSymbol(content []byte, oldFullName string, newFullName st
 		}
 		// Replace short token if resolvable
 		if typeText == oldShort && resolvableShort(typeText) {
+			if oldShort == newShort {
+				return "", false
+			}
 			return newShort, true
 		}
 		return "", false
@@ -304,6 +307,57 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 		return edits
 	}
 
+	scanInlineDocTags := func(line []byte, baseOffset int) []localEdit {
+		// Detect inline tags like {@see Foo}.
+		// We intentionally keep parsing simple: extract the payload between tag and `}` and scan it for identifiers.
+		supportedInline := func(tag string) bool {
+			switch tag {
+			case "see", "uses", "link":
+				return true
+			default:
+				return false
+			}
+		}
+
+		out := make([]localEdit, 0, 2)
+		for i := 0; i+2 < len(line); i++ {
+			if line[i] != '{' || line[i+1] != '@' {
+				continue
+			}
+			j := i + 2
+			for j < len(line) {
+				c := line[j]
+				if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '}' {
+					break
+				}
+				j++
+			}
+			if j <= i+2 {
+				continue
+			}
+			tag := string(line[i+2 : j])
+			if !supportedInline(tag) {
+				continue
+			}
+			k := j
+			for k < len(line) && (line[k] == ' ' || line[k] == '\t' || line[k] == '\r') {
+				k++
+			}
+			end := bytes.IndexByte(line[k:], '}')
+			if end < 0 {
+				continue
+			}
+			end = k + end
+			payload := bytes.TrimSpace(line[k:end])
+			if len(payload) == 0 {
+				continue
+			}
+			out = append(out, scanTypePart(payload, baseOffset+k)...)
+			i = end
+		}
+		return out
+	}
+
 	out := make([]localEdit, 0, 8)
 	lineStart := 0
 	for lineStart < len(inner) {
@@ -347,6 +401,10 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 				out = append(out, scanTypePart(typePart, baseOff)...)
 			}
 		}
+
+		// Inline tags like {@see Foo} or {@uses Foo}
+		baseOffTrim := baseOffset + lineStart + (len(line) - len(trimLeft))
+		out = append(out, scanInlineDocTags(trimLeft, baseOffTrim)...)
 
 		if lineEnd == len(inner) {
 			break

@@ -50,12 +50,14 @@
 (object_creation_expression
   (qualified_name) @usage)
 
-; class constant references, e.g. Foo::class or \Ns\Foo::class
+; class constant references (capture class part for imports, constant part separately)
 (class_constant_access_expression
-  (name) @usage)
+  (name) @usage
+  (name) @const_usage)
 
 (class_constant_access_expression
-  (qualified_name) @usage)
+  (qualified_name) @usage
+  (name) @const_usage)
 
 ; Static method calls, e.g. Foo::bar() or \Ns\Foo::bar()
 (scoped_call_expression
@@ -94,6 +96,14 @@
 (catch_clause
   (type_list
     (named_type (name) @usage)))
+
+; Extends / implements clauses may use short names
+(base_clause (name) @usage)
+(class_interface_clause (name) @usage)
+
+; Trait use inside class
+(use_declaration (name) @usage)
+(use_declaration (qualified_name) @usage)
 
 ; Instanceof expressions - right side of binary_expression
 (binary_expression
