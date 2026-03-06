@@ -1,0 +1,226 @@
+package server
+
+import (
+	"fmt"
+
+	"github.com/tliron/glsp"
+	protocol "github.com/tliron/glsp/protocol_3_16"
+	"github.com/viktorprogger/php-lsp-go/internal/logger"
+	"github.com/viktorprogger/php-lsp-go/internal/util"
+	"github.com/viktorprogger/php-lsp-go/pkg/lsp"
+)
+
+func (s *Server) HandleDidOpen(ctx *glsp.Context, params *protocol.DidOpenTextDocumentParams) error {
+	s.docMgr.Set(params.TextDocument.URI, []byte(params.TextDocument.Text))
+
+	if idx := s.GetIndexer(); idx != nil {
+		filePath, err := util.URIToPath(params.TextDocument.URI)
+		if err == nil {
+			go func() {
+				if err := idx.ReindexFile(filePath); err != nil {
+					logger.Error("failed to reindex opened file", "path", filePath, "error", err)
+				}
+			}()
+		}
+	}
+
+	return nil
+}
+
+func (s *Server) HandleDidChange(ctx *glsp.Context, params *protocol.DidChangeTextDocumentParams) error {
+	logger.Debug("document changed", "uri", params.TextDocument.URI)
+	s.docMgr.ApplyChanges(params.TextDocument.URI, params.ContentChanges)
+	return nil
+}
+
+func (s *Server) HandleDidSave(ctx *glsp.Context, params *protocol.DidSaveTextDocumentParams) error {
+	logger.Info("document saved", "uri", params.TextDocument.URI)
+
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err != nil {
+		logger.Error("failed to convert URI to path", "uri", params.TextDocument.URI, "error", err)
+		return nil
+	}
+
+	if idx := s.GetIndexer(); idx != nil {
+		go func() {
+			if err := idx.ReindexFile(filePath); err != nil {
+				logger.Error("failed to reindex file", "path", filePath, "error", err)
+			}
+			if err := idx.Flush(); err != nil {
+				logger.Error("failed to flush indexer", "path", filePath, "error", err)
+			}
+
+			lsp.InvalidateDependentCodeLensCache(idx, filePath)
+		}()
+	}
+
+	return nil
+}
+
+func (s *Server) HandleDidClose(ctx *glsp.Context, params *protocol.DidCloseTextDocumentParams) error {
+	s.docMgr.Delete(params.TextDocument.URI)
+
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err != nil {
+		logger.Error("failed to convert URI to path", "uri", params.TextDocument.URI, "error", err)
+		return nil
+	}
+
+	lsp.InvalidateCodeLensCache(filePath)
+	return nil
+}
+
+func (s *Server) HandleCodeLens(ctx *glsp.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
+	idx := s.GetIndexer()
+	if idx == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	content, err := s.docMgr.GetContent(params.TextDocument.URI, filePath)
+	if err != nil {
+		logger.Error("failed to read file for code lens", "path", filePath, "error", err)
+		return nil, nil
+	}
+
+	return lsp.BuildCodeLens(idx, filePath, content)
+}
+
+func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.DefinitionParams) (any, error) {
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	idx := s.GetIndexer()
+	if idx == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	symbol, err := idx.GetSymbolAtPosition(
+		filePath,
+		int(params.Position.Line),
+		int(params.Position.Character),
+	)
+	if err != nil {
+		logger.Debug("failed to get symbol at position", "error", err)
+		return nil, nil
+	}
+
+	location := protocol.Location{
+		URI: util.PathToURI(symbol.FilePath),
+		Range: protocol.Range{
+			Start: protocol.Position{
+				Line:      uint32(symbol.Line - 1),
+				Character: uint32(symbol.Col),
+			},
+			End: protocol.Position{
+				Line:      uint32(symbol.EndLine - 1),
+				Character: uint32(symbol.EndCol),
+			},
+		},
+	}
+
+	return location, nil
+}
+
+func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceParams) ([]protocol.Location, error) {
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	idx := s.GetIndexer()
+	if idx == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	symbol, err := idx.GetSymbolAtPosition(
+		filePath,
+		int(params.Position.Line),
+		int(params.Position.Character),
+	)
+	if err != nil {
+		logger.Debug("failed to get symbol at position", "error", err)
+		return nil, nil
+	}
+
+	references, err := idx.FindReferences(symbol.Name)
+	if err != nil {
+		logger.Debug("failed to find references", "error", err)
+		return nil, nil
+	}
+
+	var locations []protocol.Location
+	for _, ref := range references {
+		location := protocol.Location{
+			URI: util.PathToURI(ref.FilePath),
+			Range: protocol.Range{
+				Start: protocol.Position{
+					Line:      uint32(ref.Line - 1),
+					Character: uint32(ref.Col),
+				},
+				End: protocol.Position{
+					Line:      uint32(ref.EndLine - 1),
+					Character: uint32(ref.EndCol),
+				},
+			},
+		}
+		locations = append(locations, location)
+	}
+
+	return locations, nil
+}
+
+func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.ImplementationParams) (any, error) {
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	idx := s.GetIndexer()
+	if idx == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	symbol, err := idx.GetSymbolAtPosition(
+		filePath,
+		int(params.Position.Line),
+		int(params.Position.Character),
+	)
+	if err != nil {
+		logger.Debug("failed to get symbol at position", "error", err)
+		return nil, nil
+	}
+
+	implementations, err := idx.FindImplementations(symbol.Name)
+	if err != nil {
+		logger.Debug("failed to find implementations", "error", err)
+		return nil, nil
+	}
+
+	var locations []protocol.Location
+	for _, impl := range implementations {
+		location := protocol.Location{
+			URI: util.PathToURI(impl.FilePath),
+			Range: protocol.Range{
+				Start: protocol.Position{
+					Line:      uint32(impl.Line - 1),
+					Character: uint32(impl.Col),
+				},
+				End: protocol.Position{
+					Line:      uint32(impl.EndLine - 1),
+					Character: uint32(impl.EndCol),
+				},
+			},
+		}
+		locations = append(locations, location)
+	}
+
+	return locations, nil
+}
