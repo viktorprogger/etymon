@@ -49,6 +49,14 @@ type Config struct {
 	EnableIndexLogging bool
 }
 
+// New creates a new Config instance with the given root path and initialization options.
+// It parses environment variables and applies defaults for any missing configuration.
+//
+// The rootPath parameter specifies the workspace root directory.
+// The initOptions map can contain LSP initialization options, including:
+//   - "dbPath": Custom path for the SQLite database
+//
+// Returns an error if the configuration is invalid or required values are missing.
 func New(rootPath string, initOptions map[string]any) (*Config, error) {
 	cfg := &Config{
 		ServerName:    "php-lsp-go",
