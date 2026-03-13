@@ -22,8 +22,8 @@ func TestNew(t *testing.T) {
 			envVars:     nil,
 			wantErr:     false,
 			validate: func(t *testing.T, cfg *Config) {
-				if cfg.ServerName != "php-lsp-go" {
-					t.Errorf("ServerName = %v, want php-lsp-go", cfg.ServerName)
+				if cfg.ServerName != "etymon" {
+					t.Errorf("ServerName = %v, want etymon", cfg.ServerName)
 				}
 				if cfg.ServerVersion != "1.0.0" {
 					t.Errorf("ServerVersion = %v, want 1.0.0", cfg.ServerVersion)
@@ -348,35 +348,37 @@ func TestGenerateDBPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path, err := generateDBPath(tt.rootPath)
+			root := t.TempDir()
+			path, err := getDefaultDBPath(root)
 			if err != nil {
-				t.Errorf("generateDBPath() error = %v", err)
+				t.Errorf("getDefaultDBPath() error = %v", err)
 				return
 			}
 			if path == "" {
-				t.Error("generateDBPath() returned empty path")
+				t.Error("getDefaultDBPath() returned empty path")
 			}
 			if !filepath.IsAbs(path) {
-				t.Errorf("generateDBPath() = %v, want absolute path", path)
+				t.Errorf("getDefaultDBPath() = %v, want absolute path", path)
 			}
 			if filepath.Ext(path) != ".db" {
-				t.Errorf("generateDBPath() = %v, want .db extension", path)
+				t.Errorf("getDefaultDBPath() = %v, want .db extension", path)
 			}
 		})
 	}
 }
 
 func TestGenerateDBPathConsistency(t *testing.T) {
-	rootPath := "/test/project"
+	root := t.TempDir()
 
-	path1, err1 := generateDBPath(rootPath)
-	path2, err2 := generateDBPath(rootPath)
+	path1, err1 := getDefaultDBPath(root)
+	path2, err2 := getDefaultDBPath(root)
 
 	if err1 != nil || err2 != nil {
-		t.Fatalf("generateDBPath() errors: %v, %v", err1, err2)
+		t.Fatalf("getDefaultDBPath() errors: %v, %v", err1, err2)
 	}
 
 	if path1 != path2 {
+		t.Errorf("getDefaultDBPath() not consistent: %v != %v", path1, path2)
 		t.Errorf("generateDBPath() not consistent: %v != %v", path1, path2)
 	}
 }

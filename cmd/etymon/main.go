@@ -13,7 +13,7 @@ func main() {
 	logger.Init()
 
 	cfg := &config.Config{
-		ServerName:    "php-lsp-go",
+		ServerName:    "etymon",
 		ServerVersion: "1.0.0",
 	}
 
@@ -22,7 +22,7 @@ func main() {
 
 	glspServer := server.NewServer(&handler, cfg.ServerName, false)
 
-	logger.Info("starting PHP LSP server")
+	logger.Info("starting Etymon server")
 	if err := glspServer.RunStdio(); err != nil {
 		logger.Error("server error", "error", err)
 		log.Fatal(err)

@@ -24,7 +24,7 @@ func main() {
 
 	resolvedDBPath := *dbPath
 	if resolvedDBPath == "" {
-		f, err := os.CreateTemp("", "php-lsp-profile-index-*.db")
+		f, err := os.CreateTemp("", "etymon-profile-index-*.db")
 		if err != nil {
 			log.Fatal(err)
 		}

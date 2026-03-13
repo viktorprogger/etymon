@@ -31,16 +31,16 @@ import (
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/viktorprogger/etymon/internal/config"
+	"github.com/viktorprogger/etymon/internal/indexer"
 	"github.com/viktorprogger/etymon/internal/logger"
 	"github.com/viktorprogger/etymon/internal/util"
-	"github.com/viktorprogger/etymon/internal/indexer"
 )
 
 const (
-	ReindexCommand          = "php-lsp.internal.reindexProject"
-	GetMoveClassInfoCommand = "php-lsp.internal.getMoveClassInfo"
-	MoveClassCommand        = "php-lsp.internal.moveClass"
-	RenameNamespaceCommand  = "php-lsp.internal.renameNamespace"
+	ReindexCommand          = "etymon.internal.reindexProject"
+	GetMoveClassInfoCommand = "etymon.internal.getMoveClassInfo"
+	MoveClassCommand        = "etymon.internal.moveClass"
+	RenameNamespaceCommand  = "etymon.internal.renameNamespace"
 )
 
 type Server struct {
@@ -174,8 +174,16 @@ func CreateProgressCallback(ctx *glsp.Context, token string) func(current, total
 func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int, int, string)) error {
 	cfg := s.GetConfig()
 
+	// Update config with initialization options if available
+	if ctx != nil {
+		// Try to get initialization options from the context
+		// Note: This depends on the GLSP library implementation
+		logger.Info("Checking for initialization options in context")
+	}
+
 	idxConfig := indexer.IndexerConfig{
 		RootPath:                cfg.RootPath,
+		WorkspaceRoots:          cfg.WorkspaceRoots,
 		DBPath:                  cfg.DBPath,
 		StartupProgressCallback: progressCallback,
 		FileContentReader:       s.getFileContent,

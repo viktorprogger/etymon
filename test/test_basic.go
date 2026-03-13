@@ -6,8 +6,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/viktorprogger/etymon/pkg/analysis"
 	"github.com/viktorprogger/etymon/internal/indexer"
+	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
 func main() {
@@ -49,7 +49,7 @@ class User extends Model
 	}
 
 	// Test storage and indexing
-	tempDB := "/tmp/test-php-lsp.db"
+	tempDB := "/tmp/test-etymon.db"
 	os.Remove(tempDB) // Clean up any existing test DB
 
 	config := indexer.IndexerConfig{

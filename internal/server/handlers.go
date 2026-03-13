@@ -9,17 +9,56 @@ import (
 )
 
 func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.InitializeParams) (any, error) {
-	logger.Info("initializing PHP LSP server", "workspace", params.RootURI)
+	logger.Info("initializing Etymon server", "workspace", params.RootURI)
+
+	disableExecuteCommandProvider := false
+
+	// Debug logging for initialization options
+	if params.InitializationOptions != nil {
+		logger.Info("Initialization options received", "options", params.InitializationOptions)
+
+		// Update config with initialization options
+		if initOpts, ok := params.InitializationOptions.(map[string]interface{}); ok {
+			if v, ok := initOpts["disableExecuteCommandProvider"].(bool); ok {
+				disableExecuteCommandProvider = v
+				logger.Info("Updated disableExecuteCommandProvider from initialization options", "value", v)
+			}
+
+			// Update workspace roots if provided
+			if wsRoots, ok := initOpts["workspaceRoots"].([]interface{}); ok {
+				roots := make([]string, 0, len(wsRoots))
+				for _, root := range wsRoots {
+					if rootStr, ok := root.(string); ok && rootStr != "" {
+						roots = append(roots, rootStr)
+					}
+				}
+				if len(roots) > 0 {
+					s.config.WorkspaceRoots = roots
+					logger.Info("Updated workspace roots from initialization options", "roots", roots)
+				}
+			}
+
+			// Update DB path if provided
+			if dbPath, ok := initOpts["dbPath"].(string); ok && dbPath != "" {
+				s.config.DBPath = dbPath
+				logger.Info("Updated DB path from initialization options", "path", dbPath)
+			}
+		}
+	} else {
+		logger.Info("No initialization options received")
+	}
 
 	rootPath, err := getRootPath(params)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get root path: %w", err)
 	}
 
+	logger.Info("Root path resolved", "path", rootPath)
+
 	s.config.RootPath = rootPath
 	s.SetContext(ctx)
 
-	progressToken := "php-lsp-index"
+	progressToken := "etymon-index"
 	progressCallback := CreateProgressCallback(ctx, progressToken)
 
 	if err := s.InitializeIndexer(ctx, progressCallback); err != nil {
@@ -41,9 +80,14 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 			PrepareProvider: BoolPtr(true),
 		},
 		CodeLensProvider: &protocol.CodeLensOptions{},
-		ExecuteCommandProvider: &protocol.ExecuteCommandOptions{
-			Commands: []string{ReindexCommand, GetMoveClassInfoCommand, MoveClassCommand, RenameNamespaceCommand},
-		},
+		ExecuteCommandProvider: func() *protocol.ExecuteCommandOptions {
+			if disableExecuteCommandProvider {
+				return nil
+			}
+			return &protocol.ExecuteCommandOptions{
+				Commands: []string{ReindexCommand, GetMoveClassInfoCommand, MoveClassCommand, RenameNamespaceCommand},
+			}
+		}(),
 		CodeActionProvider: &protocol.CodeActionOptions{
 			CodeActionKinds: []protocol.CodeActionKind{"refactor.move", "refactor.rename"},
 			ResolveProvider: BoolPtr(true),
@@ -84,7 +128,7 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 }
 
 func (s *Server) HandleInitialized(ctx *glsp.Context, params *protocol.InitializedParams) error {
-	logger.Info("PHP LSP server initialized")
+	logger.Info("Etymon server initialized")
 	return nil
 }
 

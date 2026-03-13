@@ -34,8 +34,9 @@ type Config struct {
 	ServerName    string
 	ServerVersion string
 
-	RootPath string
-	DBPath   string
+	RootPath       string
+	WorkspaceRoots []string
+	DBPath         string
 
 	IndexerWorkers     int
 	IndexerBatchSize   int
@@ -58,10 +59,26 @@ type Config struct {
 //
 // Returns an error if the configuration is invalid or required values are missing.
 func New(rootPath string, initOptions map[string]any) (*Config, error) {
+	workspaceRoots := []string{rootPath}
+	if initOptions != nil {
+		if roots, ok := initOptions["workspaceRoots"].([]interface{}); ok {
+			workspaceRoots = make([]string, 0, len(roots))
+			for _, r := range roots {
+				if s, ok := r.(string); ok && s != "" {
+					workspaceRoots = append(workspaceRoots, s)
+				}
+			}
+			if len(workspaceRoots) == 0 {
+				workspaceRoots = []string{rootPath}
+			}
+		}
+	}
+
 	cfg := &Config{
-		ServerName:    "php-lsp-go",
-		ServerVersion: "1.0.0",
-		RootPath:      rootPath,
+		ServerName:     "etymon",
+		ServerVersion:  "1.0.0",
+		RootPath:       rootPath,
+		WorkspaceRoots: workspaceRoots,
 
 		IndexerWorkers:     parseWorkers(),
 		IndexerBatchSize:   parseBatchSize(),
@@ -84,21 +101,17 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 
 	if dbPath == "" {
 		var err error
-		dbPath, err = generateDBPath(rootPath)
+		dbPath, err = getDefaultDBPath(rootPath)
 		if err != nil {
 			return nil, err
 		}
 	}
 	cfg.DBPath = dbPath
 
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, err
-	}
-
 	return cfg, nil
 }
 
-func generateDBPath(rootPath string) (string, error) {
+func getDefaultDBPath(rootPath string) (string, error) {
 	cacheDir, err := os.UserCacheDir()
 	if err != nil {
 		cacheDir = os.TempDir()
@@ -106,7 +119,7 @@ func generateDBPath(rootPath string) (string, error) {
 
 	h := sha1.Sum([]byte(rootPath))
 	projectID := hex.EncodeToString(h[:])
-	return filepath.Join(cacheDir, "php-lsp-go", projectID, "php-lsp.db"), nil
+	return filepath.Join(cacheDir, "etymon", projectID, "etymon.db"), nil
 }
 
 func parseWorkers() int {

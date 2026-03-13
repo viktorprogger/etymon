@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/viktorprogger/etymon/internal/logger"
 	"github.com/viktorprogger/etymon/internal/store"
 	"github.com/viktorprogger/etymon/pkg/analysis"
 )
@@ -21,6 +22,7 @@ import (
 type Indexer struct {
 	storage           *store.Storage
 	rootPath          string
+	workspaceRoots    []string
 	workers           int
 	fileQueue         chan string
 	ctx               context.Context
@@ -168,6 +170,7 @@ func (i *Indexer) logProfileSummary(totalFiles int, totalDuration time.Duration)
 
 type IndexerConfig struct {
 	RootPath                string
+	WorkspaceRoots          []string
 	DBPath                  string
 	StartupProgressCallback ProgressCallback
 	FileContentReader       func(filePath string) ([]byte, error)
@@ -212,9 +215,15 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	workspaceRoots := config.WorkspaceRoots
+	if len(workspaceRoots) == 0 {
+		workspaceRoots = []string{config.RootPath}
+	}
+
 	return &Indexer{
 		storage:           storage,
 		rootPath:          config.RootPath,
+		workspaceRoots:    workspaceRoots,
 		workers:           workers,
 		fileQueue:         make(chan string, workers*2),
 		ctx:               ctx,
@@ -364,34 +373,55 @@ func (i *Indexer) scanProject() {
 	defer i.scanWg.Done()
 
 	var files []string
-	err := filepath.Walk(i.rootPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	var validRoots []string
+
+	// Filter out empty or invalid workspace roots
+	for _, root := range i.workspaceRoots {
+		if root == "" {
+			logger.Info("Skipping empty workspace root")
+			continue
 		}
 
-		if info.IsDir() {
-			if i.shouldSkipDirectory(path) {
-				return filepath.SkipDir
-			}
-			return nil
+		// Check if the path exists
+		if _, err := os.Stat(root); os.IsNotExist(err) {
+			logger.Info("Skipping non-existent workspace root", "path", root)
+			continue
 		}
 
-		if i.shouldIndexFile(path) {
-			files = append(files, path)
-		}
-
-		return nil
-	})
-
-	if err != nil {
-		log.Printf("Error scanning project: %v", err)
-	} else {
-		log.Println("Project scanning completed")
+		validRoots = append(validRoots, root)
 	}
 
-	if err != nil {
+	if len(validRoots) == 0 {
+		logger.Info("No valid workspace roots found for scanning")
 		return
 	}
+
+	for _, root := range validRoots {
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+
+			if info.IsDir() {
+				if i.shouldSkipDirectory(path) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+
+			if i.shouldIndexFile(path) {
+				files = append(files, path)
+			}
+
+			return nil
+		})
+
+		if err != nil {
+			log.Printf("Error scanning workspace root %s: %v", root, err)
+		}
+	}
+
+	log.Printf("Project scanning completed, found %d files across %d workspace roots", len(files), len(validRoots))
 
 	total := len(files)
 	atomic.StoreInt32(&i.startupTotal, int32(total))

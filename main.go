@@ -6,6 +6,7 @@ import (
 
 	"github.com/tliron/glsp/server"
 	"github.com/viktorprogger/etymon/internal/config"
+	"github.com/viktorprogger/etymon/internal/logger"
 	internalServer "github.com/viktorprogger/etymon/internal/server"
 )
 
@@ -13,6 +14,9 @@ const serverName = "etymon"
 
 func main() {
 	log.SetOutput(os.Stderr)
+
+	// Initialize logger
+	logger.Init()
 
 	// Create config (will be properly initialized in HandleInitialize)
 	cfg, err := config.New("", nil)

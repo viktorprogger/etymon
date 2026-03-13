@@ -1,4 +1,4 @@
-project_name: php-lsp
+project_name: etymon
 
 before:
   hooks:
@@ -6,9 +6,9 @@ before:
     - go mod verify
 
 builds:
-  - id: php-lsp
-    main: ./cmd/php-lsp
-    binary: php-lsp
+  - id: etymon
+    main: ./cmd/etymon
+    binary: etymon
     env:
       - CGO_ENABLED=1
     goos:
@@ -30,7 +30,7 @@ builds:
       - -trimpath
 
 archives:
-  - id: php-lsp
+  - id: etymon
     format: tar.gz
     name_template: >-
       {{ .ProjectName }}_
@@ -86,13 +86,13 @@ changelog:
 release:
   github:
     owner: viktorprogger
-    name: php-lsp-go
+    name: etymon
   draft: false
   prerelease: auto
   mode: replace
   name_template: "{{.ProjectName}} v{{.Version}}"
   header: |
-    ## PHP LSP Server v{{.Version}}
+    ## Etymon Server v{{.Version}}
     
     ### Installation
     
@@ -100,7 +100,7 @@ release:
     
     ### Changes
   footer: |
-    **Full Changelog**: https://github.com/viktorprogger/php-lsp-go/compare/{{.PreviousTag}}...{{.Tag}}
+    **Full Changelog**: https://github.com/viktorprogger/etymon/compare/{{.PreviousTag}}...{{.Tag}}
 
 announce:
   skip: false

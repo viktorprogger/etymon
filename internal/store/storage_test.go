@@ -9,6 +9,33 @@ import (
 	"github.com/viktorprogger/etymon/pkg/analysis"
 )
 
+func TestNewStorage_CreatesDirectoryAutomatically(t *testing.T) {
+	// Test path with nested directories that don't exist
+	dbPath := filepath.Join(t.TempDir(), "nonexistent", "nested", "directory", "test.db")
+
+	// Ensure the directory doesn't exist
+	if _, err := os.Stat(filepath.Dir(dbPath)); !os.IsNotExist(err) {
+		t.Fatalf("Expected directory to not exist, but it does")
+	}
+
+	// Try to create storage - should create directory automatically
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	// Check if directory was created
+	if _, err := os.Stat(filepath.Dir(dbPath)); os.IsNotExist(err) {
+		t.Fatalf("Directory was not created automatically")
+	}
+
+	// Check if database file was created
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		t.Fatalf("Database file was not created")
+	}
+}
+
 func TestIndexFormatVersionMismatch_RecreatesDatabase(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test_version_mismatch.db")
 

@@ -66,6 +66,11 @@ type UsageInfo struct {
 }
 
 func NewStorage(dbPath string) (*Storage, error) {
+	// Ensure parent directory exists
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, fmt.Errorf("failed to create database directory: %w", err)
+	}
+
 	_, statErr := os.Stat(dbPath)
 	fileExisted := statErr == nil
 	if statErr != nil && !os.IsNotExist(statErr) {
