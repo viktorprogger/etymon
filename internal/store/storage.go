@@ -29,6 +29,12 @@ type FileSymbols struct {
 	Symbols  []analysis.Symbol
 }
 
+type FileCheckInfo struct {
+	FilePath string
+	MtimeNs  int64
+	Size     int64
+}
+
 // DB returns the underlying database connection
 func (s *Storage) DB() *sql.DB {
 	return s.db
@@ -149,6 +155,81 @@ func (s *Storage) ensureIndexFormatVersion(dbPath string, fileExisted bool) erro
 	return nil
 }
 
+func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]bool, error) {
+	result := make(map[string]bool, len(files))
+	if len(files) == 0 {
+		return result, nil
+	}
+
+	// Pre-fill all as not up-to-date; we'll flip to true where we can match DB state.
+	for _, f := range files {
+		result[f.FilePath] = false
+	}
+
+	const sqliteMaxVariables = 999
+	// Each file consumes 1 variable in the IN clause.
+	maxPathsPerQuery := sqliteMaxVariables
+	if maxPathsPerQuery < 1 {
+		maxPathsPerQuery = 1
+	}
+
+	type storedState struct {
+		mtimeNs int64
+		size    int64
+	}
+	stored := make(map[string]storedState, len(files))
+
+	for start := 0; start < len(files); start += maxPathsPerQuery {
+		end := start + maxPathsPerQuery
+		if end > len(files) {
+			end = len(files)
+		}
+
+		chunk := files[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		query := "SELECT file_path, mtime_ns, size FROM file_state WHERE file_path IN (" + placeholders + ")"
+
+		args := make([]any, 0, len(chunk))
+		for _, f := range chunk {
+			args = append(args, f.FilePath)
+		}
+
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var filePath string
+			var mtimeNs int64
+			var size int64
+			if err := rows.Scan(&filePath, &mtimeNs, &size); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			stored[filePath] = storedState{mtimeNs: mtimeNs, size: size}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, f := range files {
+		st, ok := stored[f.FilePath]
+		if !ok {
+			continue
+		}
+		if st.mtimeNs == f.MtimeNs && st.size == f.Size {
+			result[f.FilePath] = true
+		}
+	}
+
+	return result, nil
+}
+
 func (s *Storage) getUserVersion() (int, error) {
 	row := s.db.QueryRow("PRAGMA user_version")
 	var v int
@@ -181,7 +262,7 @@ func (s *Storage) DropIndexes() error {
 	indexes := []string{
 		"idx_symbols_name", "idx_symbols_kind", "idx_symbols_file",
 		"idx_parent", "idx_child", "idx_implementations_interface", "idx_implementations_class",
-		"idx_usages_symbol", "idx_usages_file", "idx_file_state_path",
+		"idx_usages_symbol", "idx_usages_file",
 	}
 	for _, idx := range indexes {
 		if _, err := s.db.Exec("DROP INDEX IF EXISTS " + idx); err != nil {

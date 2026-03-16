@@ -29,6 +29,7 @@ type Indexer struct {
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
 	scanWg            sync.WaitGroup
+	checkWg           sync.WaitGroup
 	mu                sync.RWMutex
 	indexedFiles      map[string]bool
 	profile           bool
@@ -43,6 +44,28 @@ type Indexer struct {
 	fileContentReader func(filePath string) ([]byte, error)
 	stopped           bool
 	stoppedMu         sync.Mutex
+
+	statChan          chan fileWithStat
+	filesToIndexChan  chan fileToIndex
+	indexingReady     chan struct{}
+	indexingReadyOnce sync.Once
+	indexesDropped    bool
+
+	filesScanned  int64
+	filesUpToDate int64
+	filesToIndex  int64
+	filesIndexed  int64
+}
+
+type fileWithStat struct {
+	path string
+	info os.FileInfo
+}
+
+type fileToIndex struct {
+	path    string
+	mtimeNs int64
+	size    int64
 }
 
 type profilingStats struct {
@@ -215,7 +238,14 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	workspaceRoots := config.WorkspaceRoots
+	workspaceRoots := make([]string, 0, len(config.WorkspaceRoots))
+	for _, r := range config.WorkspaceRoots {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		workspaceRoots = append(workspaceRoots, r)
+	}
 	if len(workspaceRoots) == 0 {
 		workspaceRoots = []string{config.RootPath}
 	}
@@ -280,15 +310,28 @@ func (i *Indexer) addToBatch(file store.FileSymbols) error {
 func (i *Indexer) Start() error {
 	log.Printf("Starting indexer with %d workers for path: %s", i.workers, i.rootPath)
 
-	// Drop indexes for faster bulk inserts during full project indexing
-	if err := i.storage.DropIndexes(); err != nil {
-		log.Printf("Warning: failed to drop indexes: %v", err)
-	}
+	i.mu.Lock()
+	i.indexedFiles = make(map[string]bool)
+	i.mu.Unlock()
+
+	i.statChan = make(chan fileWithStat, 1000)
+	i.filesToIndexChan = make(chan fileToIndex, 1000)
+	i.indexingReady = make(chan struct{})
+	i.indexingReadyOnce = sync.Once{}
+	i.indexesDropped = false
+
+	atomic.StoreInt64(&i.filesScanned, 0)
+	atomic.StoreInt64(&i.filesUpToDate, 0)
+	atomic.StoreInt64(&i.filesToIndex, 0)
+	atomic.StoreInt64(&i.filesIndexed, 0)
 
 	for w := 0; w < i.workers; w++ {
 		i.wg.Add(1)
-		go i.worker()
+		go i.workerFileToIndex()
 	}
+
+	i.checkWg.Add(1)
+	go i.checkFilesUpToDate()
 
 	i.scanWg.Add(1)
 	go i.scanProject()
@@ -309,8 +352,19 @@ func (i *Indexer) Stop() {
 
 	log.Println("Stopping indexer...")
 	i.cancel()
-	i.scanWg.Wait() // Wait for scanProject to finish before closing queue
-	close(i.fileQueue)
+	i.scanWg.Wait()
+	i.checkWg.Wait()
+
+	if i.filesToIndexChan != nil {
+		// checkFilesUpToDate is responsible for closing this channel.
+	}
+
+	i.indexingReadyOnce.Do(func() {
+		if i.indexingReady != nil {
+			close(i.indexingReady)
+		}
+	})
+
 	i.wg.Wait()
 	// Flush any remaining batch symbols
 	if err := i.flushBatch(); err != nil {
@@ -320,9 +374,10 @@ func (i *Indexer) Stop() {
 	i.batchMu.Lock()
 	i.batchFiles = nil
 	i.batchMu.Unlock()
-	// Recreate indexes after bulk insert
-	if err := i.storage.CreateIndexes(); err != nil {
-		log.Printf("Warning: failed to recreate indexes: %v", err)
+	if i.indexesDropped {
+		if err := i.storage.CreateIndexes(); err != nil {
+			log.Printf("Warning: failed to recreate indexes: %v", err)
+		}
 	}
 	// Force final WAL checkpoint to prevent WAL growth
 	if _, err := i.storage.DB().Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
@@ -331,9 +386,129 @@ func (i *Indexer) Stop() {
 	i.storage.Close()
 }
 
-func (i *Indexer) worker() {
+func (i *Indexer) workerFileToIndex() {
 	defer i.wg.Done()
 
+	for {
+		select {
+		case <-i.ctx.Done():
+			return
+		case <-i.indexingReady:
+			for f := range i.filesToIndexChan {
+				select {
+				case <-i.ctx.Done():
+					return
+				default:
+				}
+				if err := i.indexFileWithData(f); err != nil {
+					log.Printf("Failed to index file %s: %v", f.path, err)
+				}
+			}
+			return
+		}
+	}
+}
+
+func (i *Indexer) checkFilesUpToDate() {
+	defer i.checkWg.Done()
+	defer func() {
+		if i.filesToIndexChan != nil {
+			close(i.filesToIndexChan)
+		}
+		i.indexingReadyOnce.Do(func() {
+			if i.indexingReady != nil {
+				close(i.indexingReady)
+			}
+		})
+	}()
+
+	var batch []store.FileCheckInfo
+	var batchPaths []fileToIndex
+	batch = make([]store.FileCheckInfo, 0, 500)
+	batchPaths = make([]fileToIndex, 0, 500)
+
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		upToDateMap, err := i.storage.BatchCheckFilesUpToDate(batch)
+		if err != nil {
+			return err
+		}
+
+		for idx := range batchPaths {
+			f := batchPaths[idx]
+			if upToDateMap[f.path] {
+				i.mu.Lock()
+				i.indexedFiles[f.path] = true
+				i.mu.Unlock()
+				atomic.AddInt64(&i.filesUpToDate, 1)
+				i.reportStartupProgress(f.path)
+				continue
+			}
+
+			atomic.AddInt64(&i.filesToIndex, 1)
+			i.filesToIndexChan <- f
+			i.reportStartupProgress(f.path)
+
+			if atomic.LoadInt64(&i.filesToIndex) == 500 {
+				i.indexingReadyOnce.Do(func() {
+					if err := i.storage.DropIndexes(); err != nil {
+						log.Printf("Warning: failed to drop indexes: %v", err)
+					}
+					i.indexesDropped = true
+					close(i.indexingReady)
+				})
+			}
+		}
+
+		batch = batch[:0]
+		batchPaths = batchPaths[:0]
+		return nil
+	}
+
+	for st := range i.statChan {
+		atomic.AddInt64(&i.filesScanned, 1)
+
+		mtimeNs := st.info.ModTime().UnixNano()
+		size := st.info.Size()
+
+		maxSize := parseMaxFileSizeBytes()
+		if (maxSize > 0 && size > maxSize) || shouldIgnoreFilePath(st.path) {
+			if err := i.addToBatch(store.FileSymbols{FilePath: st.path, MtimeNs: mtimeNs, Size: size, Symbols: nil}); err != nil {
+				log.Printf("Failed to batch clear ignored file symbols: %v", err)
+			}
+			i.mu.Lock()
+			i.indexedFiles[st.path] = true
+			i.mu.Unlock()
+			i.reportStartupProgress(st.path)
+			continue
+		}
+
+		batch = append(batch, store.FileCheckInfo{FilePath: st.path, MtimeNs: mtimeNs, Size: size})
+		batchPaths = append(batchPaths, fileToIndex{path: st.path, mtimeNs: mtimeNs, size: size})
+		if len(batch) >= 500 {
+			if err := flush(); err != nil {
+				log.Printf("Failed to batch check file state: %v", err)
+			}
+		}
+	}
+
+	if err := flush(); err != nil {
+		log.Printf("Failed to batch check file state: %v", err)
+	}
+
+	// If we never hit the threshold, allow indexing to start (or finish) without dropping indexes.
+	i.indexingReadyOnce.Do(func() {
+		if i.indexingReady != nil {
+			close(i.indexingReady)
+		}
+	})
+}
+
+func (i *Indexer) worker() {
+	defer i.wg.Done()
+	// Deprecated legacy worker using fileQueue. Kept to avoid invasive changes.
 	for {
 		select {
 		case <-i.ctx.Done():
@@ -345,7 +520,6 @@ func (i *Indexer) worker() {
 			if err := i.indexFile(filePath); err != nil {
 				log.Printf("Failed to index file %s: %v", filePath, err)
 			}
-			i.reportStartupProgress(filePath)
 		}
 	}
 }
@@ -371,8 +545,13 @@ func (i *Indexer) reportStartupProgress(filePath string) {
 
 func (i *Indexer) scanProject() {
 	defer i.scanWg.Done()
+	defer func() {
+		if i.statChan != nil {
+			close(i.statChan)
+		}
+	}()
 
-	var files []string
+	var files []fileWithStat
 	var validRoots []string
 
 	// Filter out empty or invalid workspace roots
@@ -410,7 +589,7 @@ func (i *Indexer) scanProject() {
 			}
 
 			if i.shouldIndexFile(path) {
-				files = append(files, path)
+				files = append(files, fileWithStat{path: path, info: info})
 			}
 
 			return nil
@@ -431,9 +610,9 @@ func (i *Indexer) scanProject() {
 		i.startupProgressCb(0, total, "Starting indexing...")
 	}
 
-	for _, p := range files {
+	for _, f := range files {
 		select {
-		case i.fileQueue <- p:
+		case i.statChan <- f:
 		case <-i.ctx.Done():
 			return
 		}
@@ -470,8 +649,14 @@ func (i *Indexer) indexFile(filePath string) error {
 		atomic.AddInt64(&i.profileStats.statNs, time.Since(statStart).Nanoseconds())
 	}
 
-	mtimeNs := stat.ModTime().UnixNano()
-	size := stat.Size()
+	return i.indexFileWithData(fileToIndex{path: filePath, mtimeNs: stat.ModTime().UnixNano(), size: stat.Size()})
+}
+
+func (i *Indexer) indexFileWithData(f fileToIndex) error {
+	filePath := f.path
+	mtimeNs := f.mtimeNs
+	size := f.size
+	var err error
 
 	maxSize := parseMaxFileSizeBytes()
 	if (maxSize > 0 && size > maxSize) || shouldIgnoreFilePath(filePath) {
@@ -483,24 +668,6 @@ func (i *Indexer) indexFile(filePath string) error {
 		i.mu.Unlock()
 		if i.profile {
 			atomic.AddInt64(&i.profileStats.filesIgnored, 1)
-		}
-		return nil
-	}
-
-	upToDateStart := time.Now()
-	upToDate, err := i.storage.IsFileUpToDate(filePath, mtimeNs, size)
-	if err != nil {
-		return fmt.Errorf("failed to check file state: %w", err)
-	}
-	if i.profile {
-		atomic.AddInt64(&i.profileStats.stateNs, time.Since(upToDateStart).Nanoseconds())
-	}
-	if upToDate {
-		i.mu.Lock()
-		i.indexedFiles[filePath] = true
-		i.mu.Unlock()
-		if i.profile {
-			atomic.AddInt64(&i.profileStats.filesSkipped, 1)
 		}
 		return nil
 	}
@@ -554,6 +721,7 @@ func (i *Indexer) indexFile(filePath string) error {
 	i.mu.Lock()
 	i.indexedFiles[filePath] = true
 	i.mu.Unlock()
+	atomic.AddInt64(&i.filesIndexed, 1)
 
 	if parsePerFileIndexLogEnabled() {
 		log.Printf("Indexed file: %s (%d symbols)", filePath, len(symbols))

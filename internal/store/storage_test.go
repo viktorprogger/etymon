@@ -146,6 +146,59 @@ func TestFileStateUpToDate(t *testing.T) {
 	}
 }
 
+func TestBatchCheckFilesUpToDate(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_batch_filestate.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	fileUpToDate := "/test/up_to_date.php"
+	fileOutdated := "/test/outdated.php"
+	fileMissing := "/test/missing.php"
+
+	symbols := []analysis.Symbol{
+		{
+			Name:     "TestClass",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: fileUpToDate,
+			Range: analysis.Range{
+				StartPoint: analysis.Point{Row: 0, Column: 0},
+				EndPoint:   analysis.Point{Row: 10, Column: 0},
+			},
+		},
+	}
+
+	if err := storage.ReindexFileSymbols(fileUpToDate, 100, 10, symbols); err != nil {
+		t.Fatalf("ReindexFileSymbols returned error: %v", err)
+	}
+	if err := storage.ReindexFileSymbols(fileOutdated, 200, 20, symbols); err != nil {
+		t.Fatalf("ReindexFileSymbols returned error: %v", err)
+	}
+
+	checks := []FileCheckInfo{
+		{FilePath: fileUpToDate, MtimeNs: 100, Size: 10},
+		{FilePath: fileOutdated, MtimeNs: 201, Size: 20},
+		{FilePath: fileMissing, MtimeNs: 1, Size: 1},
+	}
+
+	got, err := storage.BatchCheckFilesUpToDate(checks)
+	if err != nil {
+		t.Fatalf("BatchCheckFilesUpToDate returned error: %v", err)
+	}
+	if got[fileUpToDate] != true {
+		t.Fatalf("Expected %s to be up to date", fileUpToDate)
+	}
+	if got[fileOutdated] != false {
+		t.Fatalf("Expected %s to be outdated", fileOutdated)
+	}
+	if got[fileMissing] != false {
+		t.Fatalf("Expected %s to be missing/outdated", fileMissing)
+	}
+}
+
 func TestClearAll(t *testing.T) {
 	dbPath := "/tmp/test_clearall.db"
 	defer os.Remove(dbPath)
