@@ -4,16 +4,16 @@ import (
 	"log"
 
 	"github.com/tliron/glsp/server"
-	"github.com/viktorprogger/etymon/internal/config"
-	"github.com/viktorprogger/etymon/internal/logger"
-	internalserver "github.com/viktorprogger/etymon/internal/server"
+	"github.com/viktorprogger/php-etymon/internal/config"
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	internalserver "github.com/viktorprogger/php-etymon/internal/server"
 )
 
 func main() {
 	logger.Init()
 
 	cfg := &config.Config{
-		ServerName:    "etymon",
+		ServerName:    "php-etymon",
 		ServerVersion: "1.0.0",
 	}
 
@@ -22,7 +22,7 @@ func main() {
 
 	glspServer := server.NewServer(&handler, cfg.ServerName, false)
 
-	logger.Info("starting Etymon server")
+	logger.Info("starting PHP Etymon server")
 	if err := glspServer.RunStdio(); err != nil {
 		logger.Error("server error", "error", err)
 		log.Fatal(err)

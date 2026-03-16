@@ -2,14 +2,14 @@
 
 help:
 	@echo "Available targets:"
-	@echo "  build           - Build the php-lsp binary"
+	@echo "  build           - Build the php-etymon binary"
 	@echo "  test            - Run all tests"
 	@echo "  lint            - Run golangci-lint"
 	@echo "  fmt             - Format code with gofmt"
 	@echo "  vet             - Run go vet"
 	@echo "  staticcheck     - Run staticcheck"
 	@echo "  clean           - Remove build artifacts"
-	@echo "  install         - Install php-lsp to GOPATH/bin"
+	@echo "  install         - Install php-etymon to GOPATH/bin"
 	@echo "  coverage        - Generate test coverage report"
 	@echo "  docker-build    - Build Docker image"
 	@echo "  docker-run      - Run Docker container"
@@ -19,8 +19,8 @@ help:
 	@echo "  release-check   - Check GoReleaser configuration"
 
 build:
-	@echo "Building php-lsp..."
-	@go build -o bin/php-lsp ./cmd/php-lsp
+	@echo "Building php-etymon..."
+	@go build -o bin/php-etymon ./cmd/php-etymon
 
 test:
 	@echo "Running tests..."
@@ -47,8 +47,8 @@ clean:
 	@rm -rf bin/ dist/ coverage.txt coverage.html
 
 install:
-	@echo "Installing php-lsp..."
-	@go install ./cmd/php-lsp
+	@echo "Installing php-etymon..."
+	@go install ./cmd/php-etymon
 
 coverage:
 	@echo "Generating coverage report..."
@@ -59,11 +59,11 @@ coverage:
 
 docker-build:
 	@echo "Building Docker image..."
-	@docker build -t php-lsp:latest .
+	@docker build -t php-etymon:latest .
 
 docker-run:
 	@echo "Running Docker container..."
-	@docker run --rm -it php-lsp:latest --version
+	@docker run --rm -it php-etymon:latest --version
 
 ci-test:
 	@echo "Running CI test suite..."

@@ -10,10 +10,10 @@ import (
 	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 2
+const IndexFormatVersion = 3
 
 //go:embed schema.sql
 var schemaSQL string

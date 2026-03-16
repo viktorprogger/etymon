@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/viktorprogger/etymon/internal/config"
-	"github.com/viktorprogger/etymon/internal/indexer"
-	"github.com/viktorprogger/etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/config"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
 func TestWorkspaceScanWithInitOptions(t *testing.T) {
@@ -22,8 +22,8 @@ func TestWorkspaceScanWithInitOptions(t *testing.T) {
 
 	// Simulate initialization options with workspace roots
 	initOpts := map[string]interface{}{
-		"workspaceRoots": []interface{}{"/home/viktor/projects/viktorprogger/php-lsp"},
-		"dbPath":         "/tmp/test-etymon-init.db",
+		"workspaceRoots": []interface{}{"/home/viktor/projects/viktorprogger/php-etymon"},
+		"dbPath":         "/tmp/test-php-etymon-init.db",
 	}
 
 	// Update config with init options like the server would
@@ -70,7 +70,7 @@ func TestWorkspaceScanWithInitOptions(t *testing.T) {
 	idx.Stop()
 
 	// Clean up
-	os.Remove("/tmp/test-etymon-init.db")
+	os.Remove("/tmp/test-php-etymon-init.db")
 
 	t.Log("Test completed successfully")
 }

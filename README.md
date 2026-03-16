@@ -1,4 +1,4 @@
-# PHP LSP Server
+# PHP Etymon LSP Server
 
 A production-ready Language Server Protocol (LSP) implementation for PHP written in Go, providing comprehensive code navigation and refactoring features.
 
@@ -8,28 +8,26 @@ A production-ready Language Server Protocol (LSP) implementation for PHP written
 - ✅ **Go to Definition** - Navigate to class, interface, trait, and method definitions
 - ✅ **Find References** - Locate all usages of symbols across the codebase
 - ✅ **Find Implementations** - Find classes that implement interfaces
-- ✅ **Code Lens** - PSR-4 compliance indicators
+- ✅ **Code Lens** - Usage and inheritance lenses (usages, extends, implements)
 
 ### Refactoring
 - ✅ **Symbol Rename** - Rename classes, interfaces, traits, enums with automatic reference updates
-- ✅ **Namespace Rename** - Rename namespaces with automatic updates across files
-- ✅ **File Operations** - Automatic namespace updates when moving/renaming files
 - ✅ **PHPDoc Updates** - Automatic PHPDoc reference updates during refactoring
 
 ### Infrastructure
-- ✅ **Tree-sitter Parsing** - Accurate AST-based PHP parsing
+- ✅ **Tree-sitter Parsing** - AST-based PHP parsing
 - ✅ **Background Indexing** - Concurrent indexing with progress reporting
 - ✅ **SQLite Storage** - Persistent symbol database for fast queries
 - ✅ **Structured Logging** - Configurable logging with contextual fields
-- ✅ **PSR-4 Support** - Full PSR-4 autoloading validation and compliance
+- ✅ **PSR-4 Support** - Psr-4-related indexing and refactoring utilities
 
 ## Architecture
 
 The server follows a clean, modular architecture with clear separation of concerns:
 
 ```
-php-lsp/
-├── cmd/php-lsp/          # Main entry point
+php-etymon/
+├── cmd/php-etymon/       # Main entry point
 ├── internal/             # Private application code
 │   ├── config/           # Configuration management
 │   ├── errors/           # Typed error handling
@@ -48,17 +46,18 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation.
 ## Implementation Status
 
 ### Production Ready ✅
-- Tree-sitter based PHP parsing with accurate AST analysis
-- Full LSP protocol implementation for code navigation
-- Symbol renaming with automatic reference updates
-- File operation handling with namespace refactoring
+- Tree-sitter based PHP parsing with AST analysis
+- LSP handlers for definition, references, implementations, rename, and code lens
+- Symbol renaming (classes/interfaces/traits/enums) with reference updates
 - Structured logging and error handling
-- Comprehensive test coverage
+
 
 ### In Progress 🚧
 - Code actions and quick fixes
 - Execute command handlers
 - Additional refactoring operations
+- File operations (move/rename) with namespace refactoring
+- Namespace rename
 
 ### Planned 📋
 - Auto-completion for classes and methods
@@ -72,8 +71,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation.
 
 ```bash
 # Clone the repository
-git clone https://github.com/viktorprogger/php-lsp-go.git
-cd php-lsp-go
+git clone https://github.com/viktorprogger/php-etymon.git
+cd php-etymon
 
 # Install dependencies
 go mod download
@@ -81,7 +80,7 @@ go mod download
 # Build the server
 make build
 # or
-go build -o bin/php-lsp ./cmd/php-lsp
+go build -o bin/php-etymon ./cmd/php-etymon
 
 # Install to GOPATH/bin
 make install
@@ -116,7 +115,7 @@ All tests passed! PHP LSP server is working correctly.
 2. Configure the server path in your settings:
 ```json
 {
-  "php-lsp.server.path": "/path/to/php-lsp-server"
+  "php-etymon.server.path": "/path/to/php-etymon"
 }
 ```
 
@@ -128,15 +127,15 @@ The server communicates via stdio and follows the LSP 3.16 specification, making
 ### Database
 
 The server automatically creates a SQLite database in your system's cache directory:
-- Linux: `~/.cache/php-lsp-go/PROJECT_ID/php-lsp.db`
-- macOS: `~/Library/Caches/php-lsp-go/PROJECT_ID/php-lsp.db`
-- Windows: `%LocalAppData%\php-lsp-go\PROJECT_ID\php-lsp.db`
+- Linux: `~/.cache/php-etymon/PROJECT_ID/php-etymon.db`
+- macOS: `~/Library/Caches/php-etymon/PROJECT_ID/php-etymon.db`
+- Windows: `%LocalAppData%\php-etymon\PROJECT_ID\php-etymon.db`
 
 You can override this via LSP initialization options:
 ```json
 {
   "initializationOptions": {
-    "dbPath": "/custom/path/to/php-lsp.db"
+    "dbPath": "/custom/path/to/php-etymon.db"
   }
 }
 ```
@@ -159,7 +158,7 @@ Example:
 ```bash
 export PHP_LSP_LOG_LEVEL=debug
 export PHP_LSP_WORKERS=8
-php-lsp
+php-etymon
 ```
 
 ## Development

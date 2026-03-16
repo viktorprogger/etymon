@@ -12,8 +12,8 @@ package fileops
 
 import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/logger"
-	"github.com/viktorprogger/etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
 // FileOperations handles PHP file and folder operations.

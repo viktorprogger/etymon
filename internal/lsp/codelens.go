@@ -10,9 +10,9 @@ import (
 	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/indexer"
-	"github.com/viktorprogger/etymon/internal/store"
-	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/store"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
 const codeLensCacheTTL = 10 * time.Minute
@@ -229,7 +229,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 
 		cmd := protocol.Command{
 			Title:   label,
-			Command: "etymon.showReferences",
+			Command: "php-etymon.showReferences",
 			Arguments: []any{
 				pathToURI(sym.FilePath),
 				protocol.Position{
@@ -312,7 +312,7 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 
 			cmd := protocol.Command{
 				Title:   "implements",
-				Command: "etymon.showReferences",
+				Command: "php-etymon.showReferences",
 				Arguments: []any{
 					pathToURI(sym.FilePath),
 					protocol.Position{
@@ -410,7 +410,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			method := parentMethods[0]
 			cmd = protocol.Command{
 				Title:   label,
-				Command: "etymon.showReferences",
+				Command: "php-etymon.showReferences",
 				Arguments: []any{
 					pathToURI(sym.FilePath),
 					protocol.Position{
@@ -455,7 +455,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 
 			cmd = protocol.Command{
 				Title:   label,
-				Command: "etymon.showReferences",
+				Command: "php-etymon.showReferences",
 				Arguments: []any{
 					pathToURI(sym.FilePath),
 					protocol.Position{
@@ -512,7 +512,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		parent := parents[0]
 		cmd = protocol.Command{
 			Title:   label,
-			Command: "etymon.showReferences",
+			Command: "php-etymon.showReferences",
 			Arguments: []any{
 				pathToURI(sym.FilePath),
 				protocol.Position{
@@ -557,7 +557,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 
 		cmd = protocol.Command{
 			Title:   label,
-			Command: "etymon.showReferences",
+			Command: "php-etymon.showReferences",
 			Arguments: []any{
 				pathToURI(sym.FilePath),
 				protocol.Position{

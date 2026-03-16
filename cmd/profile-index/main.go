@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 
-	"github.com/viktorprogger/etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
 )
 
 func main() {
@@ -24,7 +24,7 @@ func main() {
 
 	resolvedDBPath := *dbPath
 	if resolvedDBPath == "" {
-		f, err := os.CreateTemp("", "etymon-profile-index-*.db")
+		f, err := os.CreateTemp("", "php-etymon-profile-index-*.db")
 		if err != nil {
 			log.Fatal(err)
 		}

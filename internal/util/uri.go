@@ -18,7 +18,7 @@ import (
 	"strings"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/errors"
+	"github.com/viktorprogger/php-etymon/internal/errors"
 )
 
 func URIToPath(uri protocol.DocumentUri) (string, error) {

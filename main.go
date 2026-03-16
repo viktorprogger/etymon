@@ -5,12 +5,12 @@ import (
 	"os"
 
 	"github.com/tliron/glsp/server"
-	"github.com/viktorprogger/etymon/internal/config"
-	"github.com/viktorprogger/etymon/internal/logger"
-	internalServer "github.com/viktorprogger/etymon/internal/server"
+	"github.com/viktorprogger/php-etymon/internal/config"
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	internalServer "github.com/viktorprogger/php-etymon/internal/server"
 )
 
-const serverName = "etymon"
+const serverName = "php-etymon"
 
 func main() {
 	log.SetOutput(os.Stderr)

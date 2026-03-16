@@ -22,8 +22,8 @@ func TestNew(t *testing.T) {
 			envVars:     nil,
 			wantErr:     false,
 			validate: func(t *testing.T, cfg *Config) {
-				if cfg.ServerName != "etymon" {
-					t.Errorf("ServerName = %v, want etymon", cfg.ServerName)
+				if cfg.ServerName != "php-etymon" {
+					t.Errorf("ServerName = %v, want php-etymon", cfg.ServerName)
 				}
 				if cfg.ServerVersion != "1.0.0" {
 					t.Errorf("ServerVersion = %v, want 1.0.0", cfg.ServerVersion)

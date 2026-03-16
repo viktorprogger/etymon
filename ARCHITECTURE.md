@@ -1,8 +1,8 @@
-# PHP-LSP Architecture
+# PHP Etymon Architecture
 
 ## Overview
 
-php-lsp is a Language Server Protocol (LSP) implementation for PHP written in Go. It provides code navigation features including go-to-definition, find references, symbol renaming, and automatic refactoring for file operations.
+PHP Etymon is a Language Server Protocol (LSP) implementation for PHP written in Go. It provides code navigation features including go-to-definition, find references, symbol renaming, and automatic refactoring for file operations.
 
 ## Design Principles
 
@@ -15,9 +15,9 @@ php-lsp is a Language Server Protocol (LSP) implementation for PHP written in Go
 ## Project Structure
 
 ```
-php-lsp/
+php-etymon/
 ├── cmd/
-│   └── php-lsp/          # Main entry point
+│   └── php-etymon/       # Main entry point
 │       └── main.go       # Minimal bootstrap (30 lines)
 ├── internal/             # Private application code
 │   ├── config/           # Configuration management
@@ -333,7 +333,7 @@ internal/server/
 ```json
 {
   "initializationOptions": {
-    "dbPath": "/custom/path/to/php-lsp.db"
+    "dbPath": "/custom/path/to/php-etymon.db"
   }
 }
 ```

@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/viktorprogger/etymon/internal/config"
-	"github.com/viktorprogger/etymon/internal/indexer"
-	"github.com/viktorprogger/etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/config"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
 func TestWorkspaceScanWithValidRoot(t *testing.T) {
@@ -24,7 +24,7 @@ func TestWorkspaceScanWithValidRoot(t *testing.T) {
 	idxConfig := indexer.IndexerConfig{
 		RootPath:       cfg.RootPath,
 		WorkspaceRoots: cfg.WorkspaceRoots,
-		DBPath:         "/tmp/test-etymon-valid.db",
+		DBPath:         "/tmp/test-php-etymon-valid.db",
 	}
 
 	idx, err := indexer.NewIndexer(idxConfig)
@@ -48,7 +48,7 @@ func TestWorkspaceScanWithValidRoot(t *testing.T) {
 	idx.Stop()
 
 	// Clean up
-	os.Remove("/tmp/test-etymon-valid.db")
+	os.Remove("/tmp/test-php-etymon-valid.db")
 
 	t.Log("Test completed successfully")
 }

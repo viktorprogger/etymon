@@ -17,8 +17,8 @@
 В Go 1.26 (как и в 1.25+) работа с CGO стала еще прозрачнее, но для Tree-sitter нужен C-компилятор (gcc/clang).
 
 ```bash
-mkdir php-lsp-go && cd php-lsp-go
-go mod init github.com/yourname/php-lsp-go
+mkdir php-etymon && cd php-etymon
+go mod init github.com/yourname/php-etymon
 
 # Главная библиотека для биндингов (самая стабильная)
 go get github.com/smacker/go-tree-sitter
@@ -229,7 +229,7 @@ func main() {
         // Реализуй References и Implementation аналогично
 	}
 
-	server := server.NewServer(&handler, "my-php-lsp", false)
+	server := server.NewServer(&handler, "php-etymon", false)
 	server.RunStdio()
 }
 ```

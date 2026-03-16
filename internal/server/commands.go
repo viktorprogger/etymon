@@ -5,16 +5,16 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
 // HandleExecuteCommand executes a custom LSP command.
 //
 // Supported commands:
-//   - etymon.internal.reindexProject: Reindex the entire project
-//   - etymon.internal.getMoveClassInfo: Get information for moving a class
-//   - etymon.internal.moveClass: Move a class to a new location
-//   - etymon.internal.renameNamespace: Rename a namespace
+//   - php-etymon.internal.reindexProject: Reindex the entire project
+//   - php-etymon.internal.getMoveClassInfo: Get information for moving a class
+//   - php-etymon.internal.moveClass: Move a class to a new location
+//   - php-etymon.internal.renameNamespace: Rename a namespace
 func (s *Server) HandleExecuteCommand(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Info("execute command requested", "command", params.Command)
 

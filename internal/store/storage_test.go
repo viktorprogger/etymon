@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
 func TestNewStorage_CreatesDirectoryAutomatically(t *testing.T) {

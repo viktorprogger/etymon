@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/viktorprogger/etymon/internal/store"
+	"github.com/viktorprogger/php-etymon/internal/store"
 )
 
 func TestParseMaxFileSizeBytes(t *testing.T) {

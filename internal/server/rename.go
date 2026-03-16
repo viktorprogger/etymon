@@ -7,10 +7,10 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/logger"
-	"github.com/viktorprogger/etymon/internal/util"
-	"github.com/viktorprogger/etymon/pkg/analysis"
-	"github.com/viktorprogger/etymon/internal/store"
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/store"
+	"github.com/viktorprogger/php-etymon/internal/util"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
 func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.PrepareRenameParams) (any, error) {

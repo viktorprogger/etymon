@@ -93,7 +93,7 @@ linters-settings:
     check-exported: false
 
   goimports:
-    local-prefixes: github.com/viktorprogger/php-lsp-go
+    local-prefixes: github.com/viktorprogger/php-etymon
 
   gocritic:
     enabled-tags:

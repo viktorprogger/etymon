@@ -6,8 +6,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/viktorprogger/etymon/internal/indexer"
-	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
 func main() {

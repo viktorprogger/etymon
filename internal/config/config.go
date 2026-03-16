@@ -75,7 +75,7 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 	}
 
 	cfg := &Config{
-		ServerName:     "etymon",
+		ServerName:     "php-etymon",
 		ServerVersion:  "1.0.0",
 		RootPath:       rootPath,
 		WorkspaceRoots: workspaceRoots,
@@ -119,7 +119,7 @@ func getDefaultDBPath(rootPath string) (string, error) {
 
 	h := sha1.Sum([]byte(rootPath))
 	projectID := hex.EncodeToString(h[:])
-	return filepath.Join(cacheDir, "etymon", projectID, "etymon.db"), nil
+	return filepath.Join(cacheDir, "php-etymon", projectID, "php-etymon.db"), nil
 }
 
 func parseWorkers() int {

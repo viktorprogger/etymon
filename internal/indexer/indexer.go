@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/viktorprogger/etymon/internal/logger"
-	"github.com/viktorprogger/etymon/internal/store"
-	"github.com/viktorprogger/etymon/pkg/analysis"
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/store"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
 type Indexer struct {

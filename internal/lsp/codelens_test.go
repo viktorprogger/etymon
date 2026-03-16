@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/viktorprogger/etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
 )
 
 func TestBuildCodeLens_NilIndexer(t *testing.T) {

@@ -1,4 +1,4 @@
-project_name: etymon
+project_name: php-etymon
 
 before:
   hooks:
@@ -6,9 +6,9 @@ before:
     - go mod verify
 
 builds:
-  - id: etymon
-    main: ./cmd/etymon
-    binary: etymon
+  - id: php-etymon
+    main: ./cmd/php-etymon
+    binary: php-etymon
     env:
       - CGO_ENABLED=1
     goos:
@@ -30,7 +30,7 @@ builds:
       - -trimpath
 
 archives:
-  - id: etymon
+  - id: php-etymon
     format: tar.gz
     name_template: >-
       {{ .ProjectName }}_
@@ -86,13 +86,13 @@ changelog:
 release:
   github:
     owner: viktorprogger
-    name: etymon
+    name: php-etymon
   draft: false
   prerelease: auto
   mode: replace
   name_template: "{{.ProjectName}} v{{.Version}}"
   header: |
-    ## Etymon Server v{{.Version}}
+    ## PHP Etymon Server v{{.Version}}
     
     ### Installation
     
@@ -100,14 +100,14 @@ release:
     
     ### Changes
   footer: |
-    **Full Changelog**: https://github.com/viktorprogger/etymon/compare/{{.PreviousTag}}...{{.Tag}}
+    **Full Changelog**: https://github.com/viktorprogger/php-etymon/compare/{{.PreviousTag}}...{{.Tag}}
 
 announce:
   skip: false
 
 # Snapcraft (optional)
 snapcrafts:
-  - name: php-lsp
+  - name: php-etymon
     summary: Language Server Protocol implementation for PHP
     description: |
       A production-ready Language Server Protocol (LSP) implementation for PHP

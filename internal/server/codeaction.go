@@ -3,7 +3,7 @@ package server
 import (
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
 // HandleCodeAction provides code actions for the given range.

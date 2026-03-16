@@ -30,17 +30,17 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/config"
-	"github.com/viktorprogger/etymon/internal/indexer"
-	"github.com/viktorprogger/etymon/internal/logger"
-	"github.com/viktorprogger/etymon/internal/util"
+	"github.com/viktorprogger/php-etymon/internal/config"
+	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 const (
-	ReindexCommand          = "etymon.internal.reindexProject"
-	GetMoveClassInfoCommand = "etymon.internal.getMoveClassInfo"
-	MoveClassCommand        = "etymon.internal.moveClass"
-	RenameNamespaceCommand  = "etymon.internal.renameNamespace"
+	ReindexCommand          = "php-etymon.internal.reindexProject"
+	GetMoveClassInfoCommand = "php-etymon.internal.getMoveClassInfo"
+	MoveClassCommand        = "php-etymon.internal.moveClass"
+	RenameNamespaceCommand  = "php-etymon.internal.renameNamespace"
 )
 
 type Server struct {

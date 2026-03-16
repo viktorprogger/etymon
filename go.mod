@@ -1,4 +1,4 @@
-module github.com/viktorprogger/etymon
+module github.com/viktorprogger/php-etymon
 
 go 1.26
 

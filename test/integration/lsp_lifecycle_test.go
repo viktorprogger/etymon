@@ -10,8 +10,8 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/server"
-	"github.com/viktorprogger/etymon/internal/util"
+	"github.com/viktorprogger/php-etymon/internal/server"
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func TestLSPLifecycle_DefinitionAndReferences(t *testing.T) {

@@ -5,11 +5,11 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
 func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.InitializeParams) (any, error) {
-	logger.Info("initializing Etymon server", "workspace", params.RootURI)
+	logger.Info("initializing PHP Etymon server", "workspace", params.RootURI)
 
 	disableExecuteCommandProvider := false
 
@@ -58,7 +58,7 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 	s.config.RootPath = rootPath
 	s.SetContext(ctx)
 
-	progressToken := "etymon-index"
+	progressToken := "php-etymon-index"
 	progressCallback := CreateProgressCallback(ctx, progressToken)
 
 	if err := s.InitializeIndexer(ctx, progressCallback); err != nil {
@@ -128,7 +128,7 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 }
 
 func (s *Server) HandleInitialized(ctx *glsp.Context, params *protocol.InitializedParams) error {
-	logger.Info("Etymon server initialized")
+	logger.Info("PHP Etymon server initialized")
 	return nil
 }
 

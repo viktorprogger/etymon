@@ -32,7 +32,7 @@ jobs:
       run: go mod verify
 
     - name: Build
-      run: go build -v ./cmd/php-lsp
+      run: go build -v ./cmd/php-etymon
 
     - name: Run tests
       run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
@@ -98,4 +98,4 @@ jobs:
         GOOS: ${{ matrix.goos }}
         GOARCH: ${{ matrix.goarch }}
       run: |
-        go build -v -o php-lsp-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/php-lsp
+        go build -v -o php-etymon-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/php-etymon

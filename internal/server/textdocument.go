@@ -5,9 +5,9 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/viktorprogger/etymon/internal/logger"
-	"github.com/viktorprogger/etymon/internal/util"
-	"github.com/viktorprogger/etymon/internal/lsp"
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/lsp"
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func (s *Server) HandleDidOpen(ctx *glsp.Context, params *protocol.DidOpenTextDocumentParams) error {

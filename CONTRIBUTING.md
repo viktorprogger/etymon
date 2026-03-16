@@ -1,6 +1,6 @@
-# Contributing to PHP-LSP
+# Contributing to PHP Etymon
 
-Thank you for your interest in contributing to php-lsp! This document provides guidelines and instructions for contributing to the project.
+Thank you for your interest in contributing to php-etymon! This document provides guidelines and instructions for contributing to the project.
 
 ## Table of Contents
 
@@ -31,12 +31,12 @@ This project adheres to a code of conduct that all contributors are expected to 
 1. Fork the repository on GitHub
 2. Clone your fork locally:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/php-lsp-go.git
-   cd php-lsp-go
+   git clone https://github.com/YOUR_USERNAME/php-etymon.git
+   cd php-etymon
    ```
 3. Add the upstream repository:
    ```bash
-   git remote add upstream https://github.com/viktorprogger/php-lsp-go.git
+   git remote add upstream https://github.com/viktorprogger/php-etymon.git
    ```
 
 ## Development Setup
@@ -52,7 +52,7 @@ go mod download
 ```bash
 make build
 # or
-go build -o bin/php-lsp ./cmd/php-lsp
+go build -o bin/php-etymon ./cmd/php-etymon
 ```
 
 ### Run Tests
@@ -74,8 +74,8 @@ golangci-lint run
 ## Project Structure
 
 ```
-php-lsp/
-├── cmd/php-lsp/          # Main entry point
+php-etymon/
+├── cmd/php-etymon/       # Main entry point
 ├── internal/             # Private packages
 │   ├── config/           # Configuration management
 │   ├── errors/           # Error types
@@ -359,7 +359,7 @@ Fixes #123
 ### Bug Reports
 
 Include:
-- PHP-LSP version
+- PHP Etymon version
 - Go version
 - Operating system
 - Steps to reproduce
@@ -413,7 +413,7 @@ go tool pprof cpu.prof
 ### Database Inspection
 
 ```bash
-sqlite3 ~/.cache/php-lsp-go/PROJECT_ID/php-lsp.db
+sqlite3 ~/.cache/php-etymon/PROJECT_ID/php-etymon.db
 .tables
 .schema symbols
 SELECT * FROM symbols LIMIT 10;
@@ -437,4 +437,4 @@ Contributors will be recognized in:
 - GitHub contributors page
 - Release notes
 
-Thank you for contributing to php-lsp! 🎉
+Thank you for contributing to php-etymon! 🎉
