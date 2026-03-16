@@ -44,11 +44,11 @@ const (
 )
 
 type Server struct {
-	config  *config.Config
-	indexer *indexer.Indexer
-	docMgr  *DocumentManager
-	ctx     *glsp.Context
-	mu      sync.RWMutex
+	config         *config.Config
+	indexerManager *indexer.Manager
+	docMgr         *DocumentManager
+	ctx            *glsp.Context
+	mu             sync.RWMutex
 }
 
 func New(cfg *config.Config) *Server {
@@ -70,16 +70,29 @@ func (s *Server) GetContext() *glsp.Context {
 	return s.ctx
 }
 
-func (s *Server) SetIndexer(idx *indexer.Indexer) {
+func (s *Server) SetIndexerManager(mgr *indexer.Manager) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.indexer = idx
+	s.indexerManager = mgr
+}
+
+func (s *Server) GetIndexerManager() *indexer.Manager {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.indexerManager
 }
 
 func (s *Server) GetIndexer() *indexer.Indexer {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.indexer
+	if s.indexerManager == nil {
+		return nil
+	}
+	indexers := s.indexerManager.GetAllIndexers()
+	if len(indexers) == 0 {
+		return nil
+	}
+	return indexers[0]
 }
 
 func (s *Server) getFileContent(filePath string) ([]byte, error) {
@@ -104,8 +117,8 @@ func (s *Server) GetConfig() *config.Config {
 
 func (s *Server) Shutdown() error {
 	logger.Info("shutting down server")
-	if idx := s.GetIndexer(); idx != nil {
-		idx.Stop()
+	if mgr := s.GetIndexerManager(); mgr != nil {
+		mgr.Stop()
 	}
 	return nil
 }
@@ -181,26 +194,30 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 		logger.Info("Checking for initialization options in context")
 	}
 
-	idxConfig := indexer.IndexerConfig{
-		RootPath:                cfg.RootPath,
-		WorkspaceRoots:          cfg.WorkspaceRoots,
-		DBPath:                  cfg.DBPath,
-		StartupProgressCallback: progressCallback,
-		FileContentReader:       s.getFileContent,
+	mode := indexer.ModePerFolder
+	if cfg.MultiRootMode == "shared" {
+		mode = indexer.ModeShared
 	}
 
-	idx, err := indexer.NewIndexer(idxConfig)
+	mgrConfig := indexer.ManagerConfig{
+		Mode:              mode,
+		WorkspaceRoots:    cfg.WorkspaceRoots,
+		RootPath:          cfg.RootPath,
+		DBPath:            cfg.DBPath,
+		FileContentReader: s.getFileContent,
+		ProgressCallback:  progressCallback,
+	}
+
+	mgr, err := indexer.NewManager(mgrConfig)
 	if err != nil {
 		return err
 	}
 
-	s.SetIndexer(idx)
+	s.SetIndexerManager(mgr)
 
-	go func() {
-		if err := idx.Start(); err != nil {
-			logger.Error("indexer failed to start", "error", err)
-		}
-	}()
+	if err := mgr.Start(); err != nil {
+		return err
+	}
 
 	return nil
 }

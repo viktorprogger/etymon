@@ -43,6 +43,12 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 				s.config.DBPath = dbPath
 				logger.Info("Updated DB path from initialization options", "path", dbPath)
 			}
+
+			// Update multi-root mode if provided
+			if mode, ok := initOpts["multiRootMode"].(string); ok && mode != "" {
+				s.config.MultiRootMode = mode
+				logger.Info("Updated multi-root mode from initialization options", "mode", mode)
+			}
 		}
 	} else {
 		logger.Info("No initialization options received")

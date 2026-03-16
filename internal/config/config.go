@@ -37,6 +37,7 @@ type Config struct {
 	RootPath       string
 	WorkspaceRoots []string
 	DBPath         string
+	MultiRootMode  string
 
 	IndexerWorkers     int
 	IndexerBatchSize   int
@@ -60,6 +61,8 @@ type Config struct {
 // Returns an error if the configuration is invalid or required values are missing.
 func New(rootPath string, initOptions map[string]any) (*Config, error) {
 	workspaceRoots := []string{rootPath}
+	multiRootMode := "perFolder"
+
 	if initOptions != nil {
 		if roots, ok := initOptions["workspaceRoots"].([]interface{}); ok {
 			workspaceRoots = make([]string, 0, len(roots))
@@ -72,6 +75,10 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 				workspaceRoots = []string{rootPath}
 			}
 		}
+
+		if mode, ok := initOptions["multiRootMode"].(string); ok && mode != "" {
+			multiRootMode = mode
+		}
 	}
 
 	cfg := &Config{
@@ -79,6 +86,7 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 		ServerVersion:  "1.0.0",
 		RootPath:       rootPath,
 		WorkspaceRoots: workspaceRoots,
+		MultiRootMode:  multiRootMode,
 
 		IndexerWorkers:     parseWorkers(),
 		IndexerBatchSize:   parseBatchSize(),

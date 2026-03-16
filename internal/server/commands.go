@@ -40,19 +40,38 @@ func (s *Server) HandleExecuteCommand(ctx *glsp.Context, params *protocol.Execut
 func (s *Server) executeReindexProject(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Info("reindexing project")
 
-	idx := s.GetIndexer()
-	if idx == nil {
-		return nil, fmt.Errorf("indexer not initialized")
+	mgr := s.GetIndexerManager()
+	if mgr == nil {
+		return nil, fmt.Errorf("indexer manager not initialized")
 	}
 
-	// TODO: Implement full project reindexing
-	// This should:
-	// 1. Clear the current index
-	// 2. Scan all PHP files in the workspace
-	// 3. Reindex all files with progress reporting
+	progressToken := "php-etymon-reindex"
+	progressCallback := CreateProgressCallback(ctx, progressToken)
 
-	logger.Warn("project reindex not fully implemented")
-	return map[string]any{"status": "not_implemented"}, nil
+	var targetRoot string
+	if len(params.Arguments) > 0 {
+		if argMap, ok := params.Arguments[0].(map[string]interface{}); ok {
+			if root, ok := argMap["root"].(string); ok {
+				targetRoot = root
+			}
+		}
+	}
+
+	var err error
+	if targetRoot != "" {
+		logger.Info("reindexing specific root", "root", targetRoot)
+		err = mgr.ReindexRoot(targetRoot, progressCallback)
+	} else {
+		logger.Info("reindexing all roots")
+		err = mgr.ReindexAll(progressCallback)
+	}
+
+	if err != nil {
+		logger.Error("reindex failed", "error", err)
+		return nil, err
+	}
+
+	return map[string]any{"status": "success"}, nil
 }
 
 func (s *Server) executeGetMoveClassInfo(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {

@@ -45,17 +45,28 @@ func NewTestServer(t *testing.T) *TestServer {
 func (ts *TestServer) InitIndexer() *indexer.Indexer {
 	cfg := ts.GetConfig()
 
-	idx, err := indexer.NewIndexer(indexer.IndexerConfig{
+	mode := indexer.ModePerFolder
+	if cfg.MultiRootMode == "shared" {
+		mode = indexer.ModeShared
+	}
+
+	mgr, err := indexer.NewManager(indexer.ManagerConfig{
+		Mode:              mode,
+		WorkspaceRoots:    cfg.WorkspaceRoots,
 		RootPath:          cfg.RootPath,
 		DBPath:            cfg.DBPath,
 		FileContentReader: ts.getFileContent,
 	})
 	if err != nil {
-		ts.t.Fatalf("Failed to create indexer: %v", err)
+		ts.t.Fatalf("Failed to create indexer manager: %v", err)
 	}
 
-	ts.SetIndexer(idx)
-	return idx
+	ts.SetIndexerManager(mgr)
+	indexers := mgr.GetAllIndexers()
+	if len(indexers) == 0 {
+		ts.t.Fatal("No indexers created")
+	}
+	return indexers[0]
 }
 
 func (ts *TestServer) StartIndexer() {
