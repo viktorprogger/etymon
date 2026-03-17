@@ -43,6 +43,13 @@ func New(workspaceRoot string, idx *indexer.Indexer, getFileContent func(string)
 	}
 }
 
+// cleanPath returns a cleaned, consistent path for comparison purposes.
+// It applies filepath.Clean to normalize separators, remove double slashes,
+// resolve dots, and strip trailing separators.
+func cleanPath(p string) string {
+	return filepath.Clean(p)
+}
+
 // HandleFileRename handles renaming or moving a PHP file.
 func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.WorkspaceEdit, error) {
 	logger.Info("file rename requested", "old", oldPath, "new", newPath)
@@ -427,6 +434,7 @@ func (fo *FileOperations) GetMoveClassInfo(uri string, line, char int) (any, err
 
 	symbol, err := fo.indexer.GetSymbolAtPosition(filePath, line, char)
 	if err != nil || symbol == nil {
+		logger.Debug("GetMoveClassInfo: no symbol at position", "file", filePath, "line", line, "char", char)
 		return nil, nil
 	}
 
@@ -434,18 +442,22 @@ func (fo *FileOperations) GetMoveClassInfo(uri string, line, char int) (any, err
 		symbol.Kind != string(analysis.SymbolKindInterface) &&
 		symbol.Kind != string(analysis.SymbolKindTrait) &&
 		symbol.Kind != string(analysis.SymbolKindEnum) {
+		logger.Debug("GetMoveClassInfo: symbol is not a class-like type", "kind", symbol.Kind)
 		return nil, nil
 	}
 
 	mappings, err := fo.parsePSR4Mappings()
 	if err != nil {
+		logger.Debug("GetMoveClassInfo: failed to parse PSR-4 mappings", "err", err)
 		return nil, nil
 	}
 	expected, ok := fo.psr4ExpectedPath(mappings, symbol.Name)
 	if !ok {
+		logger.Debug("GetMoveClassInfo: symbol not under a PSR-4 root", "symbol", symbol.Name)
 		return nil, nil
 	}
 	if filepath.Clean(symbol.FilePath) != expected {
+		logger.Debug("GetMoveClassInfo: file path does not match PSR-4 expected path", "actual", symbol.FilePath, "expected", expected)
 		return nil, nil
 	}
 
@@ -474,6 +486,7 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 
 	symbol, err := fo.indexer.GetSymbolAtPosition(filePath, line, char)
 	if err != nil || symbol == nil {
+		logger.Debug("MoveClass: no symbol at position", "file", filePath, "line", line, "char", char)
 		return nil, nil
 	}
 
@@ -481,19 +494,23 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 		symbol.Kind != string(analysis.SymbolKindInterface) &&
 		symbol.Kind != string(analysis.SymbolKindTrait) &&
 		symbol.Kind != string(analysis.SymbolKindEnum) {
+		logger.Debug("MoveClass: symbol is not a class-like type", "kind", symbol.Kind)
 		return nil, nil
 	}
 
 	mappings, err := fo.parsePSR4Mappings()
 	if err != nil {
+		logger.Debug("MoveClass: failed to parse PSR-4 mappings", "err", err)
 		return nil, nil
 	}
 
 	expected, ok := fo.psr4ExpectedPath(mappings, symbol.Name)
 	if !ok {
+		logger.Debug("MoveClass: symbol not under a PSR-4 root", "symbol", symbol.Name)
 		return nil, nil
 	}
 	if filepath.Clean(symbol.FilePath) != expected {
+		logger.Debug("MoveClass: file path does not match PSR-4 expected path", "actual", symbol.FilePath, "expected", expected)
 		return nil, nil
 	}
 
@@ -506,11 +523,19 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 	newFullName := cleanNS + "\\" + short
 	newPath, ok := fo.psr4ExpectedPath(mappings, newFullName)
 	if !ok {
+		logger.Debug("MoveClass: new name not under a PSR-4 root", "newFullName", newFullName)
 		return nil, nil
+	}
+
+	if cleanPath(newPath) != cleanPath(filePath) {
+		if _, statErr := os.Stat(newPath); statErr == nil {
+			return nil, fmt.Errorf("destination file already exists: %s", newPath)
+		}
 	}
 
 	refs, err := fo.indexer.FindReferences(symbol.Name)
 	if err != nil {
+		logger.Debug("MoveClass: failed to find references", "symbol", symbol.Name, "err", err)
 		return nil, nil
 	}
 
@@ -541,18 +566,21 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		// Fall back to disk
 		b, err = os.ReadFile(filePath)
 		if err != nil {
+			logger.Debug("RenameNamespace: failed to read file", "file", filePath, "err", err)
 			return nil, nil
 		}
 	}
 
 	info := analysis.ExtractNamespaceAndAliases(b)
 	if info == nil {
+		logger.Debug("RenameNamespace: no namespace info in file", "file", filePath)
 		return nil, nil
 	}
 	oldNS := strings.Trim(strings.TrimSpace(info.Namespace), "\\")
 	newNS := strings.Trim(strings.TrimSpace(newNSRaw), "\\")
 
 	if oldNS == "" || newNS == "" || oldNS == newNS {
+		logger.Debug("RenameNamespace: no-op (empty or identical namespaces)", "old", oldNS, "new", newNS)
 		return nil, nil
 	}
 
@@ -592,11 +620,13 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 	}
 
 	if oldBase == "" || newBase == "" {
+		logger.Debug("RenameNamespace: could not determine rename base segments", "oldNS", oldNS, "newNS", newNS)
 		return nil, nil
 	}
 
 	mappings, err := fo.parsePSR4Mappings()
 	if err != nil {
+		logger.Debug("RenameNamespace: failed to parse PSR-4 mappings", "err", err)
 		return nil, nil
 	}
 
@@ -984,6 +1014,16 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 					bad = true
 					return werr
 				}
+				// Use Lstat to detect symlinks and avoid infinite loops on cyclic symlinks.
+				linfo, lstatErr := os.Lstat(p)
+				if lstatErr != nil {
+					bad = true
+					return lstatErr
+				}
+				if linfo.Mode()&os.ModeSymlink != 0 {
+					bad = true
+					return fmt.Errorf("symlink detected: %s", p)
+				}
 				if d.IsDir() {
 					return nil
 				}
@@ -1236,6 +1276,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 	}
 
 	if len(documentChanges) == 0 {
+		logger.Debug("RenameNamespace: no document changes produced", "oldBase", oldBase, "newBase", newBase)
 		return nil, nil
 	}
 
@@ -1506,11 +1547,16 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 			if resolved, ok := aliasMap[short]; ok && strings.TrimSpace(resolved) != "" && strings.TrimSpace(resolved) != strings.TrimSpace(full) {
 				base := short + "Alias"
 				alias := base
-				for i := 2; ; i++ {
+				const maxAliasAttempts = 100
+				for i := 2; i <= maxAliasAttempts; i++ {
 					if _, exists := aliasMap[alias]; !exists {
 						break
 					}
 					alias = fmt.Sprintf("%s%d", base, i)
+				}
+				if _, exists := aliasMap[alias]; exists {
+					logger.Debug("buildMoveClassWorkspaceEdit: could not find unique alias after max attempts", "base", base)
+					continue
 				}
 				aliasToUse = alias
 			}
@@ -1787,12 +1833,19 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 			base := newShortName + "Alias"
 			alias := base
 			if _, ok2 := aliasMap[alias]; ok2 {
-				for i := 2; ; i++ {
+				const maxAliasAttempts = 100
+				found := false
+				for i := 2; i <= maxAliasAttempts; i++ {
 					cand := fmt.Sprintf("%s%d", base, i)
 					if _, exists := aliasMap[cand]; !exists {
 						alias = cand
+						found = true
 						break
 					}
+				}
+				if !found {
+					logger.Debug("RenameNamespace: could not find unique alias after max attempts", "base", base)
+					return
 				}
 			}
 			insertText := "use " + newFullName + " as " + alias + ";\n"
@@ -2146,12 +2199,14 @@ func (fo *FileOperations) parsePSR4Mappings() (psr4Mappings, error) {
 		// Try reading from disk
 		b, err = os.ReadFile(composerPath)
 		if err != nil {
+			logger.Debug("parsePSR4Mappings: composer.json not found", "path", composerPath, "err", err)
 			return nil, nil
 		}
 	}
 
 	var doc map[string]any
 	if err := json.Unmarshal(b, &doc); err != nil {
+		logger.Debug("parsePSR4Mappings: failed to parse composer.json", "path", composerPath, "err", err)
 		return nil, nil
 	}
 
@@ -2218,6 +2273,7 @@ func (fo *FileOperations) parsePSR4Mappings() (psr4Mappings, error) {
 	}
 
 	if len(out) == 0 {
+		logger.Debug("parsePSR4Mappings: no PSR-4 mappings found in composer.json", "path", composerPath)
 		return nil, nil
 	}
 	return out, nil

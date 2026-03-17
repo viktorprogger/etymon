@@ -1015,3 +1015,31 @@ func TestMoveClass_Positive_PhpdocTagVariants_AreUpdated(t *testing.T) {
 		}
 	}
 }
+
+func TestMoveClass_Negative_DestinationAlreadyExists_ReturnsError(t *testing.T) {
+	root := t.TempDir()
+	ts := newTestServerForRoot(t, root)
+	writeFile(t, filepath.Join(root, "composer.json"), `{"autoload":{"psr-4":{"App\\":"src/","App2\\":"src2/"}}}`)
+
+	fooPath := filepath.Join(root, "src", "Foo.php")
+	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
+
+	// Pre-create the destination file so the move should fail.
+	destPath := filepath.Join(root, "src2", "Foo.php")
+	writeFile(t, destPath, "<?php\nnamespace App2;\nclass Foo {}\n")
+
+	idx := startServerIndexer(t, ts)
+	indexFiles(t, idx, fooPath, destPath)
+
+	params := &protocol.ExecuteCommandParams{
+		Command:   MoveClassCommand,
+		Arguments: []any{"file://" + fooPath, float64(2), float64(6), "App2"},
+	}
+	_, err := ts.executeMoveClass(nil, params)
+	if err == nil {
+		t.Fatalf("expected error when destination file already exists")
+	}
+	if !strings.Contains(err.Error(), "destination file already exists") {
+		t.Fatalf("expected 'destination file already exists' error, got: %v", err)
+	}
+}
