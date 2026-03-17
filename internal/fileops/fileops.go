@@ -558,6 +558,8 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 		return nil, err
 	}
 
+	// Phase 1: Validate input — ensure the cursor is on a moveable class-like symbol
+	// in a PSR-4-compliant single-namespace file.
 	content, err := fo.getContent(filePath)
 	if err == nil && analysis.CountNamespaceDefinitions(content) > 1 {
 		return nil, fmt.Errorf("move class not supported for files with multiple namespace blocks")
@@ -577,6 +579,7 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 		return nil, nil
 	}
 
+	// Phase 2: PSR-4 safety gate — both source and destination must be under a PSR-4 root.
 	mappings, err := fo.parsePSR4Mappings()
 	if err != nil {
 		logger.Debug("MoveClass: failed to parse PSR-4 mappings", "err", err)
@@ -612,12 +615,14 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 		}
 	}
 
+	// Phase 3: Collect all references to the symbol across the workspace.
 	refs, err := fo.indexer.FindReferences(symbol.Name)
 	if err != nil {
 		logger.Debug("MoveClass: failed to find references", "symbol", symbol.Name, "err", err)
 		return nil, nil
 	}
 
+	// Phase 4: Build the workspace edit (text edits + file rename operations).
 	edit, err := fo.buildMoveClassWorkspaceEdit(symbol.FilePath, newPath, symbol, refs, newFullName, cleanNS)
 	if err != nil {
 		return nil, err
@@ -640,6 +645,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		return nil, err
 	}
 
+	// Phase 1: Validate input — read the source file and determine the namespace to rename.
 	b, err := fo.getContent(filePath)
 	if err != nil {
 		// Fall back to disk
@@ -663,6 +669,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		return nil, nil
 	}
 
+	// Phase 2: Compute the rename base — the minimal namespace segment that changed.
 	oldParts := strings.Split(oldNS, "\\")
 	newParts := strings.Split(newNS, "\\")
 
@@ -721,6 +728,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		MoveFile  bool
 	}
 
+	// Phase 3: Walk the workspace to collect all PHP files and build per-file plans
+	// (old/new namespace, expected file paths, and whether the file needs to move).
 	plans := map[string]*filePlan{}
 	allPHP := []string{}
 	multiNamespaceFiles := []string{}
@@ -850,7 +859,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		addEdit(path, r, newText)
 	}
 
-	// Update declarations and usages in all PHP files
+	// Phase 4: Generate text edits — update namespace declarations, use statements,
+	// group-use clauses, and PHPDoc references across all affected PHP files.
 	for _, p := range allPHP {
 		fileB, ferr := readFileCached(p)
 		if ferr != nil {
@@ -1015,6 +1025,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		}
 	}
 
+	// Phase 5: Generate file rename operations — group individual file moves into
+	// directory renames where all files in a directory are being moved together.
 	movedFiles := map[string]string{}
 	for _, pl := range plans {
 		if !pl.MoveFile {
@@ -1239,7 +1251,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		})
 	}
 
-	// Add delete operations for empty directories
+	// Phase 6: Clean up empty directories — walk up from each renamed directory,
+	// deleting directories that are now empty (respecting PSR-4 root boundaries).
 	dirsToCheck := make([]string, 0, len(oldDirs))
 	for dir := range oldDirs {
 		dirsToCheck = append(dirsToCheck, dir)

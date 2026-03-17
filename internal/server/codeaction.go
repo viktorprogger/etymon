@@ -83,7 +83,7 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 				"uri":       params.TextDocument.URI,
 				"line":      params.Range.Start.Line,
 				"character": params.Range.Start.Character,
-				"command":   "php-lsp.internal.moveClass",
+				"command":   internalMoveClassAction,
 			},
 		}
 		actions = append(actions, action)
@@ -99,7 +99,7 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 					"uri":       params.TextDocument.URI,
 					"line":      params.Range.Start.Line,
 					"character": params.Range.Start.Character,
-					"command":   "php-lsp.internal.renameNamespace",
+					"command":   internalRenameNamespaceAction,
 					"namespace": namespace,
 				},
 			}
@@ -129,22 +129,22 @@ func (s *Server) HandleResolveCodeAction(ctx *glsp.Context, params *protocol.Cod
 	}
 
 	switch command {
-	case "php-lsp.internal.moveClass":
+	case internalMoveClassAction:
 		return &protocol.CodeAction{
 			Title: "Move Class",
 			Kind:  params.Kind,
 			Command: &protocol.Command{
 				Title:   "Move Class",
-				Command: "php-lsp.moveClass",
+				Command: MoveClassClientCommand,
 			},
 		}, nil
-	case "php-lsp.internal.renameNamespace":
+	case internalRenameNamespaceAction:
 		return &protocol.CodeAction{
 			Title: "Rename Namespace",
 			Kind:  params.Kind,
 			Command: &protocol.Command{
 				Title:   "Rename Namespace",
-				Command: "php-lsp.renameNamespace",
+				Command: RenameNamespaceClientCommand,
 			},
 		}, nil
 	default:
