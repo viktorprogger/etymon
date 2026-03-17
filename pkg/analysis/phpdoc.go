@@ -5,6 +5,100 @@ import (
 	"strings"
 )
 
+// phpBuiltinTypes is the set of PHP built-in type names that should not be indexed as class usages.
+var phpBuiltinTypes = map[string]bool{
+	"int": true, "integer": true, "float": true, "double": true,
+	"string": true, "bool": true, "boolean": true, "true": true, "false": true,
+	"null": true, "void": true, "never": true, "mixed": true, "object": true,
+	"array": true, "iterable": true, "callable": true, "resource": true,
+	"self": true, "static": true, "parent": true, "class-string": true,
+}
+
+// ExtractPhpDocUsageSymbols extracts class references from PHPDoc comments as usage symbols.
+// It covers two cases:
+//  1. Fully-qualified names like \A\Foo or A\Foo\Bar — indexed directly.
+//  2. Short names imported via "use" statements that are only referenced in PHPDoc,
+//     not in code — these are resolved via the file's alias map.
+func ExtractPhpDocUsageSymbols(content []byte) []Symbol {
+	if len(content) == 0 {
+		return nil
+	}
+
+	info := ExtractNamespaceAndAliases(content)
+	aliases := map[string]string{}
+	if info != nil {
+		for k, v := range info.Aliases {
+			aliases[k] = strings.TrimPrefix(strings.TrimSpace(v), "\\")
+		}
+	}
+
+	// Collect type tokens from PHPDoc using the existing scanner.
+	// The replaceToken func keeps:
+	//   - FQN tokens (contain backslash)
+	//   - Short names that are explicitly imported via "use" (in aliases map)
+	// Built-in PHP types are excluded.
+	edits := findPhpDocEdits(content, func(tok string) (string, bool) {
+		trimmed := strings.TrimPrefix(tok, "\\")
+		if strings.Contains(trimmed, "\\") {
+			// FQN: keep it
+			return tok, true
+		}
+		// Short name: keep only if it's in the alias map (PHPDoc-only use import)
+		if _, ok := aliases[trimmed]; ok {
+			return tok, true
+		}
+		return "", false
+	})
+
+	if len(edits) == 0 {
+		return nil
+	}
+
+	byteToLineCol := func(off int) (int, int) {
+		before := content[:off]
+		line := bytes.Count(before, []byte("\n"))
+		col := off
+		if lastNL := bytes.LastIndex(before, []byte("\n")); lastNL >= 0 {
+			col = off - lastNL - 1
+		}
+		return line, col
+	}
+
+	var symbols []Symbol
+	for _, e := range edits {
+		tok := string(content[e.Start:e.End])
+		name := strings.TrimPrefix(tok, "\\")
+
+		// Resolve short names via alias map
+		if !strings.Contains(name, "\\") {
+			if resolved, ok := aliases[name]; ok {
+				name = resolved
+			} else {
+				continue // not resolvable — skip
+			}
+		}
+
+		name = strings.TrimPrefix(strings.TrimSpace(name), "\\")
+		if name == "" || phpBuiltinTypes[strings.ToLower(name)] {
+			continue
+		}
+
+		sl, sc := byteToLineCol(e.Start)
+		el, ec := byteToLineCol(e.End)
+		symbols = append(symbols, Symbol{
+			Name: name,
+			Kind: SymbolKindUsage,
+			Range: Range{
+				StartByte:  uint32(e.Start),
+				EndByte:    uint32(e.End),
+				StartPoint: Point{Row: sl, Column: sc},
+				EndPoint:   Point{Row: el, Column: ec},
+			},
+		})
+	}
+	return symbols
+}
+
 type PhpDocEdit struct {
 	Start int
 	End   int
@@ -202,6 +296,22 @@ func PhpDocHasTypeReference(content []byte, fullName string) bool {
 	}
 
 	return PhpDocHasResolvableShortTypeReference(content, fullName)
+}
+
+// IsOffsetInsidePhpDoc reports whether the given byte offset is inside a PHPDoc block (/** ... */).
+func IsOffsetInsidePhpDoc(content []byte, offset int) bool {
+	if offset < 0 || offset >= len(content) {
+		return false
+	}
+	start := bytes.LastIndex(content[:offset], []byte("/**"))
+	if start < 0 {
+		return false
+	}
+	between := content[start:offset]
+	if bytes.Contains(between, []byte("*/")) {
+		return false
+	}
+	return bytes.Index(content[offset:], []byte("*/")) >= 0
 }
 
 func findPhpDocEdits(content []byte, replaceToken func(string) (string, bool)) []PhpDocEdit {

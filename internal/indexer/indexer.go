@@ -705,6 +705,10 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	if err != nil {
 		return fmt.Errorf("failed to extract symbols: %w", err)
 	}
+	for _, s := range analysis.ExtractPhpDocUsageSymbols(content) {
+		s.FilePath = filePath
+		symbols = append(symbols, s)
+	}
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
 	}

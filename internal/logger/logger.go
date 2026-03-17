@@ -21,6 +21,28 @@ import (
 
 var Logger *slog.Logger
 
+func ensureLogger() *slog.Logger {
+	if Logger != nil {
+		return Logger
+	}
+
+	opts := &slog.HandlerOptions{
+		Level:     parseLogLevel(),
+		AddSource: true,
+	}
+
+	var handler slog.Handler
+	if parseFormatFromEnv() == "json" {
+		handler = slog.NewJSONHandler(os.Stderr, opts)
+	} else {
+		handler = slog.NewTextHandler(os.Stderr, opts)
+	}
+
+	Logger = slog.New(handler)
+	slog.SetDefault(Logger)
+	return Logger
+}
+
 // Init initializes the global logger with configuration from environment variables.
 // It should be called once at application startup before any logging occurs.
 //
@@ -83,7 +105,7 @@ func parseFormatFromEnv() string {
 //
 //	logger.Debug("processing file", "path", filePath, "size", fileSize)
 func Debug(msg string, args ...any) {
-	Logger.Debug(msg, args...)
+	ensureLogger().Debug(msg, args...)
 }
 
 // Info logs an info-level message with optional key-value pairs.
@@ -93,7 +115,7 @@ func Debug(msg string, args ...any) {
 //
 //	logger.Info("server started", "port", 8080, "version", version)
 func Info(msg string, args ...any) {
-	Logger.Info(msg, args...)
+	ensureLogger().Info(msg, args...)
 }
 
 // Warn logs a warning-level message with optional key-value pairs.
@@ -103,7 +125,7 @@ func Info(msg string, args ...any) {
 //
 //	logger.Warn("file not found, using default", "path", configPath)
 func Warn(msg string, args ...any) {
-	Logger.Warn(msg, args...)
+	ensureLogger().Warn(msg, args...)
 }
 
 // Error logs an error-level message with optional key-value pairs.
@@ -113,9 +135,9 @@ func Warn(msg string, args ...any) {
 //
 //	logger.Error("failed to index file", "path", filePath, "error", err)
 func Error(msg string, args ...any) {
-	Logger.Error(msg, args...)
+	ensureLogger().Error(msg, args...)
 }
 
 func With(args ...any) *slog.Logger {
-	return Logger.With(args...)
+	return ensureLogger().With(args...)
 }

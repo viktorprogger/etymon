@@ -5,6 +5,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
@@ -77,42 +78,67 @@ func (s *Server) executeReindexProject(ctx *glsp.Context, params *protocol.Execu
 func (s *Server) executeGetMoveClassInfo(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Debug("get move class info requested")
 
-	// TODO: Implement get move class info
-	// This should return information about:
-	// 1. Current class location
-	// 2. Possible target locations based on PSR-4
-	// 3. Impact analysis (number of references, etc.)
+	if len(params.Arguments) < 3 {
+		return nil, fmt.Errorf("not enough arguments")
+	}
 
-	logger.Warn("get move class info not yet implemented")
-	return map[string]any{"status": "not_implemented"}, nil
+	uri, _ := params.Arguments[0].(string)
+	line, lok := params.Arguments[1].(float64)
+	ch, cok := params.Arguments[2].(float64)
+	if !lok || !cok {
+		return nil, fmt.Errorf("invalid position arguments")
+	}
+
+	if s.GetIndexer() == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent)
+	return fo.GetMoveClassInfo(uri, int(line), int(ch))
 }
 
 func (s *Server) executeMoveClass(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Debug("move class requested")
 
-	// TODO: Implement move class
-	// This should:
-	// 1. Validate the move is PSR-4 compliant
-	// 2. Update the class file location
-	// 3. Update namespace in the file
-	// 4. Update all references across the codebase
-	// 5. Return workspace edit for the client to apply
+	if len(params.Arguments) < 4 {
+		return nil, fmt.Errorf("not enough arguments")
+	}
 
-	logger.Warn("move class not yet implemented")
-	return map[string]any{"status": "not_implemented"}, nil
+	uri, _ := params.Arguments[0].(string)
+	line, lok := params.Arguments[1].(float64)
+	ch, cok := params.Arguments[2].(float64)
+	newNS, _ := params.Arguments[3].(string)
+	if !lok || !cok {
+		return nil, fmt.Errorf("invalid position arguments")
+	}
+
+	if s.GetIndexer() == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent)
+	return fo.MoveClass(uri, int(line), int(ch), newNS)
 }
 
 func (s *Server) executeRenameNamespace(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Debug("rename namespace requested")
 
-	// TODO: Implement rename namespace
-	// This should:
-	// 1. Find all files in the namespace
-	// 2. Update namespace declarations
-	// 3. Update all use statements
-	// 4. Update all references
-	// 5. Return workspace edit for the client to apply
+	if len(params.Arguments) < 4 {
+		return nil, fmt.Errorf("not enough arguments")
+	}
 
-	logger.Warn("rename namespace not yet implemented")
-	return map[string]any{"status": "not_implemented"}, nil
+	uri, _ := params.Arguments[0].(string)
+	line, lok := params.Arguments[1].(float64)
+	ch, cok := params.Arguments[2].(float64)
+	newNS, _ := params.Arguments[3].(string)
+	if !lok || !cok {
+		return nil, fmt.Errorf("invalid position arguments")
+	}
+
+	if s.GetIndexer() == nil {
+		return nil, fmt.Errorf("indexer not initialized")
+	}
+
+	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent)
+	return fo.RenameNamespace(uri, int(line), int(ch), newNS)
 }

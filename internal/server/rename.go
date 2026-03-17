@@ -93,9 +93,28 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 
 	if err == nil && namespace != "" {
 		logger.Info("detected namespace rename", "old", namespace, "new", params.NewName)
-		// TODO: Implement namespace rename via command execution
-		// This will be implemented in commands.go
-		return nil, fmt.Errorf("namespace rename not yet implemented in refactored code")
+		cmdParams := &protocol.ExecuteCommandParams{
+			Command: RenameNamespaceCommand,
+			Arguments: []any{
+				string(params.TextDocument.URI),
+				float64(params.Position.Line),
+				float64(params.Position.Character),
+				params.NewName,
+			},
+		}
+		resAny, err := s.executeRenameNamespace(ctx, cmdParams)
+		if err != nil {
+			return nil, err
+		}
+		if resAny == nil {
+			return nil, nil
+		}
+		res, _ := resAny.(map[string]any)
+		if res == nil {
+			return nil, nil
+		}
+		wsEdit, _ := res["workspaceEdit"].(*protocol.WorkspaceEdit)
+		return wsEdit, nil
 	}
 
 	logger.Debug("not a namespace rename, checking for symbol rename")
