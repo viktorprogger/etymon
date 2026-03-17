@@ -2,9 +2,6 @@
 //
 // It provides functionality for:
 //   - File and folder rename operations
-//   - PSR-4 compliance validation
-//   - Namespace updates during file operations
-//   - Use statement management
 package fileops
 
 import (
@@ -15,8 +12,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	treesitter "github.com/tree-sitter/go-tree-sitter"
@@ -26,6 +25,52 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/util"
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
+
+// PerformanceMetrics contains timing and memory usage information for operations
+type PerformanceMetrics struct {
+	Operation    string                 `json:"operation"`
+	StartTime    time.Time              `json:"startTime"`
+	EndTime      time.Time              `json:"endTime"`
+	Duration     time.Duration          `json:"duration"`
+	MemoryBefore runtime.MemStats       `json:"memoryBefore"`
+	MemoryAfter  runtime.MemStats       `json:"memoryAfter"`
+	MemoryUsed   uint64                 `json:"memoryUsed"`
+	Additional   map[string]interface{} `json:"additional,omitempty"`
+}
+
+// NewPerformanceMetrics creates a new metrics collector for an operation
+func NewPerformanceMetrics(operation string) *PerformanceMetrics {
+	var memBefore runtime.MemStats
+	runtime.ReadMemStats(&memBefore)
+
+	return &PerformanceMetrics{
+		Operation:    operation,
+		StartTime:    time.Now(),
+		MemoryBefore: memBefore,
+		Additional:   make(map[string]interface{}),
+	}
+}
+
+// Finish marks the operation as completed and calculates final metrics
+func (pm *PerformanceMetrics) Finish() {
+	pm.EndTime = time.Now()
+	pm.Duration = pm.EndTime.Sub(pm.StartTime)
+
+	var memAfter runtime.MemStats
+	runtime.ReadMemStats(&memAfter)
+	pm.MemoryAfter = memAfter
+
+	if memAfter.Alloc > pm.MemoryBefore.Alloc {
+		pm.MemoryUsed = memAfter.Alloc - pm.MemoryBefore.Alloc
+	} else {
+		pm.MemoryUsed = 0
+	}
+}
+
+// AddAdditionalMetric adds an operation-specific metric
+func (pm *PerformanceMetrics) AddAdditionalMetric(key string, value interface{}) {
+	pm.Additional[key] = value
+}
 
 // FileOperations handles PHP file and folder operations.
 type FileOperations struct {
@@ -48,6 +93,40 @@ func New(workspaceRoot string, idx *indexer.Indexer, getFileContent func(string)
 // resolve dots, and strip trailing separators.
 func cleanPath(p string) string {
 	return filepath.Clean(p)
+}
+
+// findUseInsertionPoint returns the byte offset at which a new `use` statement
+// should be inserted in a PHP source file. It returns the end offset of the
+// last existing `use` statement, or the end of the `namespace` declaration if
+// there are no use statements, or 0 if neither is present.
+func findUseInsertionPoint(content []byte) int {
+	lines := bytes.SplitAfter(content, []byte("\n"))
+	off := 0
+	pos := 0
+	afterNamespace := 0
+	for _, ln := range lines {
+		trim := bytes.TrimLeft(ln, " \t\r")
+		if bytes.HasPrefix(trim, []byte("namespace ")) {
+			afterNamespace = pos + len(ln)
+		}
+		pos += len(ln)
+	}
+	if afterNamespace > 0 {
+		off = afterNamespace
+	}
+	pos = 0
+	lastUseEnd := 0
+	for _, ln := range lines {
+		trim := bytes.TrimLeft(ln, " \t\r")
+		if bytes.HasPrefix(trim, []byte("use ")) {
+			lastUseEnd = pos + len(ln)
+		}
+		pos += len(ln)
+	}
+	if lastUseEnd > off {
+		off = lastUseEnd
+	}
+	return off
 }
 
 // HandleFileRename handles renaming or moving a PHP file.
@@ -647,6 +726,23 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 	multiNamespaceFiles := []string{}
 	byPath := map[string][]protocol.TextEdit{}
 
+	// fileCache memoizes file reads so each file is read at most once per operation.
+	fileCache := map[string][]byte{}
+	readFileCached := func(path string) ([]byte, error) {
+		if b, ok := fileCache[path]; ok {
+			return b, nil
+		}
+		b, ferr := fo.getContent(path)
+		if ferr != nil {
+			b, ferr = os.ReadFile(path)
+			if ferr != nil {
+				return nil, ferr
+			}
+		}
+		fileCache[path] = b
+		return b, nil
+	}
+
 	shouldSkipDir := func(name string) bool {
 		return name == "vendor" || name == ".git" || name == ".idea" || name == ".vscode" || name == "node_modules"
 	}
@@ -664,12 +760,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".php") {
 			return nil
 		}
-		fileB, ferr := fo.getContent(path)
+		fileB, ferr := readFileCached(path)
 		if ferr != nil {
-			fileB, ferr = os.ReadFile(path)
-			if ferr != nil {
-				return nil
-			}
+			return nil
 		}
 		if analysis.CountNamespaceDefinitions(fileB) > 1 {
 			multiNamespaceFiles = append(multiNamespaceFiles, path)
@@ -731,12 +824,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		if startOffset < 0 || endOffset < startOffset {
 			return
 		}
-		fileB, ferr := fo.getContent(path)
+		fileB, ferr := readFileCached(path)
 		if ferr != nil {
-			fileB, ferr = os.ReadFile(path)
-			if ferr != nil {
-				return
-			}
+			return
 		}
 		sl, sc := offsetToPoint(fileB, startOffset)
 		el, ec := offsetToPoint(fileB, endOffset)
@@ -748,12 +838,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 	}
 
 	addInsertOffsetEdit := func(path string, off int, newText string) {
-		fileB, ferr := fo.getContent(path)
+		fileB, ferr := readFileCached(path)
 		if ferr != nil {
-			fileB, ferr = os.ReadFile(path)
-			if ferr != nil {
-				return
-			}
+			return
 		}
 		sl, sc := offsetToPoint(fileB, off)
 		r := protocol.Range{
@@ -765,12 +852,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 
 	// Update declarations and usages in all PHP files
 	for _, p := range allPHP {
-		fileB, ferr := fo.getContent(p)
+		fileB, ferr := readFileCached(p)
 		if ferr != nil {
-			fileB, ferr = os.ReadFile(p)
-			if ferr != nil {
-				continue
-			}
+			continue
 		}
 
 		locs := analysis.FindNamespaceBaseReplacements(fileB, oldBase)
@@ -804,12 +888,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 	if fo.indexer != nil && len(multiNamespaceFiles) > 0 {
 		untouchedSymbols := map[string]struct{}{}
 		for _, mf := range multiNamespaceFiles {
-			mfB, ferr := fo.getContent(mf)
+			mfB, ferr := readFileCached(mf)
 			if ferr != nil {
-				mfB, ferr = os.ReadFile(mf)
-				if ferr != nil {
-					continue
-				}
+				continue
 			}
 			mfNSInfo := analysis.ExtractNamespaceAndAliases(mfB)
 			if mfNSInfo == nil {
@@ -871,40 +952,12 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		}
 
 		for path, deps := range neededImportsByFile {
-			fileB, ferr := fo.getContent(path)
+			fileB, ferr := readFileCached(path)
 			if ferr != nil {
-				fileB, ferr = os.ReadFile(path)
-				if ferr != nil {
-					continue
-				}
+				continue
 			}
 
-			off := 0
-			lines := bytes.SplitAfter(fileB, []byte("\n"))
-			pos := 0
-			afterNamespace := 0
-			for _, ln := range lines {
-				trim := bytes.TrimLeft(ln, " \t\r")
-				if bytes.HasPrefix(trim, []byte("namespace ")) {
-					afterNamespace = pos + len(ln)
-				}
-				pos += len(ln)
-			}
-			if afterNamespace > 0 {
-				off = afterNamespace
-			}
-			pos = 0
-			lastUseEnd := 0
-			for _, ln := range lines {
-				trim := bytes.TrimLeft(ln, " \t\r")
-				if bytes.HasPrefix(trim, []byte("use ")) {
-					lastUseEnd = pos + len(ln)
-				}
-				pos += len(ln)
-			}
-			if lastUseEnd > off {
-				off = lastUseEnd
-			}
+			off := findUseInsertionPoint(fileB)
 
 			toInsert := make([]string, 0, len(deps))
 			for full := range deps {
@@ -923,12 +976,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 
 	// Remove redundant simple use statements
 	for p, pl := range plans {
-		fileB, ferr := fo.getContent(p)
+		fileB, ferr := readFileCached(p)
 		if ferr != nil {
-			fileB, ferr = os.ReadFile(p)
-			if ferr != nil {
-				continue
-			}
+			continue
 		}
 		fileNSInfo := analysis.ExtractNamespaceAndAliases(fileB)
 		if fileNSInfo == nil {
@@ -1296,6 +1346,19 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 	newFullName string,
 	newNamespace string,
 ) (*protocol.WorkspaceEdit, error) {
+	metrics := NewPerformanceMetrics("buildMoveClassWorkspaceEdit")
+	defer func() {
+		metrics.Finish()
+		logger.Debug("build move class workspace edit metrics", "metrics", map[string]interface{}{
+			"operation":         metrics.Operation,
+			"durationMs":        metrics.Duration.Milliseconds(),
+			"memoryUsedBytes":   metrics.MemoryUsed,
+			"referenceCount":    len(references),
+			"oldDefinitionFile": oldDefinitionFile,
+			"newDefinitionFile": newDefinitionFile,
+		})
+	}()
+
 	fileContents := map[string][]byte{}
 	oldFullName := ""
 	if definitionSymbol != nil {
@@ -1560,32 +1623,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 				}
 				aliasToUse = alias
 			}
-			off := 0
-			lines := bytes.SplitAfter(content, []byte("\n"))
-			pos := 0
-			afterNamespace := 0
-			for _, ln := range lines {
-				trim := bytes.TrimLeft(ln, " \t\r")
-				if bytes.HasPrefix(trim, []byte("namespace ")) {
-					afterNamespace = pos + len(ln)
-				}
-				pos += len(ln)
-			}
-			if afterNamespace > 0 {
-				off = afterNamespace
-			}
-			pos = 0
-			lastUseEnd := 0
-			for _, ln := range lines {
-				trim := bytes.TrimLeft(ln, " \t\r")
-				if bytes.HasPrefix(trim, []byte("use ")) {
-					lastUseEnd = pos + len(ln)
-				}
-				pos += len(ln)
-			}
-			if lastUseEnd > off {
-				off = lastUseEnd
-			}
+			off := findUseInsertionPoint(content)
 			insertText := "use " + full
 			if aliasToUse != short {
 				insertText += " as " + aliasToUse
@@ -1741,32 +1779,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 			if bytes.Contains(content, []byte("new "+className)) || bytes.Contains(content, []byte(className+"::")) {
 				fullClassName := newNamespace + "\\" + className
 				insertText := "use " + fullClassName + ";\n"
-				lines := bytes.SplitAfter(content, []byte("\n"))
-				off := 0
-				pos := 0
-				afterNamespace := 0
-				for _, ln := range lines {
-					trim := bytes.TrimLeft(ln, " \t\r")
-					if bytes.HasPrefix(trim, []byte("namespace ")) {
-						afterNamespace = pos + len(ln)
-					}
-					pos += len(ln)
-				}
-				if afterNamespace > 0 {
-					off = afterNamespace
-				}
-				pos = 0
-				lastUseEnd := 0
-				for _, ln := range lines {
-					trim := bytes.TrimLeft(ln, " \t\r")
-					if bytes.HasPrefix(trim, []byte("use ")) {
-						lastUseEnd = pos + len(ln)
-					}
-					pos += len(ln)
-				}
-				if lastUseEnd > off {
-					off = lastUseEnd
-				}
+				off := findUseInsertionPoint(content)
 				addReplaceOffsetEdit(path, off, off, insertText)
 			}
 		}
@@ -1849,32 +1862,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 				}
 			}
 			insertText := "use " + newFullName + " as " + alias + ";\n"
-			off := 0
-			lines := bytes.SplitAfter(content, []byte("\n"))
-			pos := 0
-			afterNamespace := 0
-			for _, ln := range lines {
-				trim := bytes.TrimLeft(ln, " \t\r")
-				if bytes.HasPrefix(trim, []byte("namespace ")) {
-					afterNamespace = pos + len(ln)
-				}
-				pos += len(ln)
-			}
-			if afterNamespace > 0 {
-				off = afterNamespace
-			}
-			pos = 0
-			lastUseEnd := 0
-			for _, ln := range lines {
-				trim := bytes.TrimLeft(ln, " \t\r")
-				if bytes.HasPrefix(trim, []byte("use ")) {
-					lastUseEnd = pos + len(ln)
-				}
-				pos += len(ln)
-			}
-			if lastUseEnd > off {
-				off = lastUseEnd
-			}
+			off := findUseInsertionPoint(content)
 			addReplaceOffsetEdit(path, off, off, insertText)
 			aliasedPhpDocByFile[path] = alias
 			phpDocAliasEdits := analysis.FindPhpDocEditsForFullyQualifiedSymbolReplacement(content, oldFullName, alias)
@@ -1886,32 +1874,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		if !analysis.PhpDocHasResolvableShortTypeReference(content, oldFullName) {
 			return
 		}
-		off := 0
-		lines := bytes.SplitAfter(content, []byte("\n"))
-		pos := 0
-		afterNamespace := 0
-		for _, ln := range lines {
-			trim := bytes.TrimLeft(ln, " \t\r")
-			if bytes.HasPrefix(trim, []byte("namespace ")) {
-				afterNamespace = pos + len(ln)
-			}
-			pos += len(ln)
-		}
-		if afterNamespace > 0 {
-			off = afterNamespace
-		}
-		pos = 0
-		lastUseEnd := 0
-		for _, ln := range lines {
-			trim := bytes.TrimLeft(ln, " \t\r")
-			if bytes.HasPrefix(trim, []byte("use ")) {
-				lastUseEnd = pos + len(ln)
-			}
-			pos += len(ln)
-		}
-		if lastUseEnd > off {
-			off = lastUseEnd
-		}
+		off := findUseInsertionPoint(content)
 		insertText := "use " + newFullName + ";\n"
 		addReplaceOffsetEdit(path, off, off, insertText)
 		phpDocInsertedUseByFile[path] = true
@@ -1938,32 +1901,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		if resolved, ok := aliasMap[newShortName]; ok && resolved != "" && resolved != oldFullName {
 			return
 		}
-		off := 0
-		lines := bytes.SplitAfter(content, []byte("\n"))
-		pos := 0
-		afterNamespace := 0
-		for _, ln := range lines {
-			trim := bytes.TrimLeft(ln, " \t\r")
-			if bytes.HasPrefix(trim, []byte("namespace ")) {
-				afterNamespace = pos + len(ln)
-			}
-			pos += len(ln)
-		}
-		if afterNamespace > 0 {
-			off = afterNamespace
-		}
-		pos = 0
-		lastUseEnd := 0
-		for _, ln := range lines {
-			trim := bytes.TrimLeft(ln, " \t\r")
-			if bytes.HasPrefix(trim, []byte("use ")) {
-				lastUseEnd = pos + len(ln)
-			}
-			pos += len(ln)
-		}
-		if lastUseEnd > off {
-			off = lastUseEnd
-		}
+		off := findUseInsertionPoint(content)
 		addReplaceOffsetEdit(path, off, off, "use "+newFullName+";\n")
 	}
 
