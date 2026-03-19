@@ -454,8 +454,8 @@ class PropertyController
 		t.Fatalf("Expected command in resolved action")
 	}
 
-	if resolved.Command.Command != "php-lsp.moveClass" {
-		t.Fatalf("Expected command 'php-lsp.moveClass', got %q", resolved.Command.Command)
+	if resolved.Command.Command != "php-etymon.moveClass" {
+		t.Fatalf("Expected command 'php-etymon.moveClass', got %q", resolved.Command.Command)
 	}
 }
 
@@ -530,8 +530,8 @@ class TestClass
 	if resolved.Command == nil {
 		t.Fatalf("Expected command in resolved action")
 	}
-	if resolved.Command.Command != "php-lsp.moveClass" {
-		t.Fatalf("Expected command 'php-lsp.moveClass', got %q", resolved.Command.Command)
+	if resolved.Command.Command != "php-etymon.moveClass" {
+		t.Fatalf("Expected command 'php-etymon.moveClass', got %q", resolved.Command.Command)
 	}
 }
 

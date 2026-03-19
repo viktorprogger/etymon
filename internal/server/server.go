@@ -38,12 +38,12 @@ import (
 
 const (
 	// LSP commands sent to the client to trigger user-facing operations.
-	MoveClassClientCommand        = "php-lsp.moveClass"
-	RenameNamespaceClientCommand  = "php-lsp.renameNamespace"
+	MoveClassClientCommand        = "php-etymon.moveClass"
+	RenameNamespaceClientCommand  = "php-etymon.renameNamespace"
 
 	// Internal code-action discriminators used in code action data payloads.
-	internalMoveClassAction        = "php-lsp.internal.moveClass"
-	internalRenameNamespaceAction  = "php-lsp.internal.renameNamespace"
+	internalMoveClassAction        = "php-etymon.internal.moveClass"
+	internalRenameNamespaceAction  = "php-etymon.internal.renameNamespace"
 
 	// LSP execute-command identifiers.
 	ReindexCommand          = "php-etymon.internal.reindexProject"
