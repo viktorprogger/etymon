@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/viktorprogger/php-etymon/internal/logger"
 )
@@ -37,6 +38,51 @@ type ManagerConfig struct {
 	DBPath            string
 	FileContentReader func(filePath string) ([]byte, error)
 	ProgressCallback  ProgressCallback
+}
+
+// wrapMultiRootCallback splits one combined callback into n per-root callbacks.
+// Each per-root callback tracks its own current/total; the combined callback
+// is invoked with (minPct, 100, message) so the caller sees the slowest root.
+// The "end" condition (current >= total) is only reached when every root is done.
+func wrapMultiRootCallback(n int, combined ProgressCallback) []ProgressCallback {
+	callbacks := make([]ProgressCallback, n)
+	if combined == nil || n <= 1 {
+		for i := range callbacks {
+			callbacks[i] = combined
+		}
+		return callbacks
+	}
+
+	dones := make([]int32, n)
+	totals := make([]int32, n)
+	var mu sync.Mutex
+
+	for i := 0; i < n; i++ {
+		i := i
+		callbacks[i] = func(current, total int, message string) {
+			atomic.StoreInt32(&dones[i], int32(current))
+			atomic.StoreInt32(&totals[i], int32(total))
+
+			minPct := 100
+			for j := 0; j < n; j++ {
+				t := int(atomic.LoadInt32(&totals[j]))
+				c := int(atomic.LoadInt32(&dones[j]))
+				if t <= 0 {
+					minPct = 0
+					break
+				}
+				pct := (c * 100) / t
+				if pct < minPct {
+					minPct = pct
+				}
+			}
+
+			mu.Lock()
+			combined(minPct, 100, message)
+			mu.Unlock()
+		}
+	}
+	return callbacks
 }
 
 func NewManager(config ManagerConfig) (*Manager, error) {
@@ -81,7 +127,8 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 
 		m.sharedIndexer = idx
 	} else {
-		for _, root := range config.WorkspaceRoots {
+		callbacks := wrapMultiRootCallback(len(config.WorkspaceRoots), config.ProgressCallback)
+		for i, root := range config.WorkspaceRoots {
 			dbPath, err := getDefaultDBPath(root)
 			if err != nil {
 				cancel()
@@ -92,7 +139,7 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 				RootPath:                root,
 				WorkspaceRoots:          []string{root},
 				DBPath:                  dbPath,
-				StartupProgressCallback: config.ProgressCallback,
+				StartupProgressCallback: callbacks[i],
 				FileContentReader:       config.FileContentReader,
 			}
 
@@ -231,17 +278,19 @@ func (m *Manager) ReindexRoot(root string, progressCallback ProgressCallback) er
 func (m *Manager) ReindexAll(progressCallback ProgressCallback) error {
 	indexers := m.GetAllIndexers()
 
+	callbacks := wrapMultiRootCallback(len(indexers), progressCallback)
+
 	var wg sync.WaitGroup
 	errChan := make(chan error, len(indexers))
 
-	for _, idx := range indexers {
+	for i, idx := range indexers {
 		wg.Add(1)
-		go func(i *Indexer) {
+		go func(idx *Indexer, cb ProgressCallback) {
 			defer wg.Done()
-			if err := i.ReindexAll(progressCallback); err != nil {
+			if err := idx.ReindexAll(cb); err != nil {
 				errChan <- err
 			}
-		}(idx)
+		}(idx, callbacks[i])
 	}
 
 	wg.Wait()
