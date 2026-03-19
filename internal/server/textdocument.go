@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -72,6 +73,8 @@ func (s *Server) HandleDidClose(ctx *glsp.Context, params *protocol.DidCloseText
 }
 
 func (s *Server) HandleCodeLens(ctx *glsp.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
+	start := time.Now()
+
 	idx := s.GetIndexer()
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
@@ -88,7 +91,9 @@ func (s *Server) HandleCodeLens(ctx *glsp.Context, params *protocol.CodeLensPara
 		return nil, nil
 	}
 
-	return lsp.BuildCodeLens(idx, filePath, content)
+	result, err := lsp.BuildCodeLens(idx, filePath, content)
+	logger.Debug("code lens built", "file", filePath, "count", len(result), "durationMs", time.Since(start).Milliseconds())
+	return result, err
 }
 
 func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.DefinitionParams) (any, error) {

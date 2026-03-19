@@ -3,6 +3,7 @@ package server
 import (
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -14,6 +15,7 @@ import (
 
 // HandleCodeAction provides code actions for the given range.
 func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeActionParams) (any, error) {
+	start := time.Now()
 	logger.Debug("code action requested", "uri", params.TextDocument.URI)
 
 	idx := s.GetIndexer()
@@ -107,11 +109,13 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 		}
 	}
 
+	logger.Debug("code action done", "uri", params.TextDocument.URI, "count", len(actions), "durationMs", time.Since(start).Milliseconds())
 	return actions, nil
 }
 
 // HandleResolveCodeAction resolves additional information for a code action.
 func (s *Server) HandleResolveCodeAction(ctx *glsp.Context, params *protocol.CodeAction) (*protocol.CodeAction, error) {
+	start := time.Now()
 	logger.Debug("code action resolve requested")
 
 	if params.Data == nil {
@@ -128,26 +132,29 @@ func (s *Server) HandleResolveCodeAction(ctx *glsp.Context, params *protocol.Cod
 		return params, nil
 	}
 
+	var result *protocol.CodeAction
 	switch command {
 	case internalMoveClassAction:
-		return &protocol.CodeAction{
+		result = &protocol.CodeAction{
 			Title: "Move Class",
 			Kind:  params.Kind,
 			Command: &protocol.Command{
 				Title:   "Move Class",
 				Command: MoveClassClientCommand,
 			},
-		}, nil
+		}
 	case internalRenameNamespaceAction:
-		return &protocol.CodeAction{
+		result = &protocol.CodeAction{
 			Title: "Rename Namespace",
 			Kind:  params.Kind,
 			Command: &protocol.Command{
 				Title:   "Rename Namespace",
 				Command: RenameNamespaceClientCommand,
 			},
-		}, nil
+		}
 	default:
-		return params, nil
+		result = params
 	}
+	logger.Debug("code action resolve done", "command", command, "durationMs", time.Since(start).Milliseconds())
+	return result, nil
 }

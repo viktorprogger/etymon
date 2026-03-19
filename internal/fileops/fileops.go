@@ -615,6 +615,8 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 		}
 	}
 
+	pm := NewPerformanceMetrics("MoveClass")
+
 	// Phase 3: Collect all references to the symbol across the workspace.
 	refs, err := fo.indexer.FindReferences(symbol.Name)
 	if err != nil {
@@ -628,9 +630,17 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 		return nil, err
 	}
 
+	pm.Finish()
+
 	return map[string]any{
 		"newPath":       newPath,
 		"workspaceEdit": edit,
+		"metrics": map[string]any{
+			"durationMs":      pm.Duration.Milliseconds(),
+			"memoryUsedBytes": pm.MemoryUsed,
+			"refCount":        len(refs),
+			"editCount":       len(edit.DocumentChanges),
+		},
 	}, nil
 }
 
@@ -668,6 +678,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		logger.Debug("RenameNamespace: no-op (empty or identical namespaces)", "old", oldNS, "new", newNS)
 		return nil, nil
 	}
+
+	pm := NewPerformanceMetrics("RenameNamespace")
 
 	// Phase 2: Compute the rename base — the minimal namespace segment that changed.
 	oldParts := strings.Split(oldNS, "\\")
@@ -1343,10 +1355,18 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		return nil, nil
 	}
 
+	pm.Finish()
+
 	return map[string]any{
 		"oldBase":       oldBase,
 		"newBase":       newBase,
 		"workspaceEdit": &protocol.WorkspaceEdit{DocumentChanges: documentChanges},
+		"metrics": map[string]any{
+			"durationMs":      pm.Duration.Milliseconds(),
+			"memoryUsedBytes": pm.MemoryUsed,
+			"fileCount":       len(plans),
+			"editCount":       len(documentChanges),
+		},
 	}, nil
 }
 
