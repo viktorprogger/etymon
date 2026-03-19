@@ -251,7 +251,7 @@ class PropertyController {
 	idx := startIndexerForRoot(t, tempDir)
 	indexFiles(t, idx, oldFile)
 
-	fo := New(tempDir, idx, os.ReadFile)
+	fo := New(tempDir, idx, os.ReadFile, nil)
 
 	edit, err := fo.HandleFolderRename(oldDir, newDir)
 	if err != nil {

@@ -31,6 +31,7 @@ import (
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/viktorprogger/php-etymon/internal/config"
+	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -58,12 +59,14 @@ type Server struct {
 	docMgr         *DocumentManager
 	ctx            *glsp.Context
 	mu             sync.RWMutex
+	psr4Cache      *fileops.PSR4Cache
 }
 
 func New(cfg *config.Config) *Server {
 	return &Server{
-		config: cfg,
-		docMgr: NewDocumentManager(),
+		config:    cfg,
+		docMgr:    NewDocumentManager(),
+		psr4Cache: fileops.NewPSR4Cache(),
 	}
 }
 

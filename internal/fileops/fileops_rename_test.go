@@ -159,7 +159,7 @@ func TestHandleFileRename_MoveUpdatesNamespaceAndReferences(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, oldPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(oldPath, newPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -206,7 +206,7 @@ func TestHandleFolderRename_UpdatesAllNamespacesAndReferences(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, userPath, productPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFolderRename(oldFolderPath, newFolderPath)
 	if err != nil {
 		t.Fatalf("HandleFolderRename failed: %v", err)
@@ -250,7 +250,7 @@ func TestFileRename_PSR4_SingleClass_UpdatesClassNameAndReferences(t *testing.T)
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, fooPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(fooPath, barPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -292,7 +292,7 @@ func TestFileRename_NonPSR4_NoChanges(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, legacyPath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	newPath := filepath.Join(root, "legacy", "customer.php")
 
 	edit, err := fo.HandleFileRename(legacyPath, newPath)
@@ -315,7 +315,7 @@ func TestFileRename_MultipleNamespaces_Skipped(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, multiPath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	newPath := filepath.Join(root, "src", "MultiNew.php")
 
 	edit, err := fo.HandleFileRename(multiPath, newPath)
@@ -342,7 +342,7 @@ func TestFileRename_WithAliasedImports_PreservesAlias(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, fooPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(fooPath, barPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -377,7 +377,7 @@ func TestFileRename_WithGroupUse_UpdatesGroupUse(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, fooPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(fooPath, barPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -409,7 +409,7 @@ func TestFileRename_WithPHPDocReferences_UpdatesPHPDoc(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, fooPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(fooPath, barPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -439,7 +439,7 @@ func TestFileRename_CaseOnlyChange_HandlesCorrectly(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, fooPath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(fooPath, FOOPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -477,7 +477,7 @@ func TestFolderRename_ShallowFolder_UpdatesAllFiles(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, userPath, productPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFolderRename(oldFolderPath, newFolderPath)
 	if err != nil {
 		t.Fatalf("HandleFolderRename failed: %v", err)
@@ -540,7 +540,7 @@ func TestFolderRename_DeepHierarchy_UpdatesRecursively(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, modelPath, servicePath, repoPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFolderRename(oldFolderPath, newFolderPath)
 	if err != nil {
 		t.Fatalf("HandleFolderRename failed: %v", err)
@@ -599,7 +599,7 @@ func TestFolderRename_MixedPSR4AndNonPSR4_OnlyUpdatesPSR4(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, psr4Path, nonPsr4Path)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFolderRename(oldFolderPath, newFolderPath)
 	if err != nil {
 		t.Fatalf("HandleFolderRename failed: %v", err)
@@ -638,7 +638,7 @@ func TestFolderRename_EmptyFolder_NoErrors(t *testing.T) {
 	os.MkdirAll(oldFolderPath, 0755)
 
 	idx := startIndexerForRoot(t, root)
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 
 	edit, err := fo.HandleFolderRename(oldFolderPath, newFolderPath)
 	if err != nil {
@@ -666,7 +666,7 @@ func TestFolderRename_WithMultiNamespaceFiles_SkipsThoseFiles(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, goodPath, multiPath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFolderRename(oldFolderPath, newFolderPath)
 	if err != nil {
 		t.Fatalf("HandleFolderRename failed: %v", err)
@@ -711,7 +711,7 @@ func TestFolderMove_UpdatesAllNamespaces(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, userPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFolderRename(oldFolderPath, newFolderPath)
 	if err != nil {
 		t.Fatalf("HandleFolderRename failed: %v", err)
@@ -756,7 +756,7 @@ func TestBatchOperation_MultipleFiles_AllUpdated(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, userPath, orderPath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 
 	// Rename User -> Customer
 	userEdit, err := fo.HandleFileRename(userPath, customerPath)
@@ -807,7 +807,7 @@ func TestBatchOperation_AtomicUpdate_SingleWorkspaceEdit(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, userPath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(userPath, customerPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -993,7 +993,7 @@ class User {
 		writeFile(t, oldPath, content)
 
 		newPath := filepath.Join(root, "src", "Services", "Customer.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1048,7 +1048,7 @@ class TestClass {
 		writeFile(t, oldPath, content)
 
 		newPath := filepath.Join(root, "NewTest.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1117,7 +1117,7 @@ class Controller {
 		useContent := string(useContentBytes)
 
 		newPath := filepath.Join(root, "Services", "User.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1205,7 +1205,7 @@ class Controller {
 		useContent := string(useContentBytes)
 
 		newPath := filepath.Join(root, "Customer.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1358,7 +1358,7 @@ class Consumer {
 
 	var refs []store.UsageInfo
 
-	fo := New(root, nil, os.ReadFile)
+	fo := New(root, nil, os.ReadFile, nil)
 	edit, err := fo.buildMoveClassWorkspaceEdit(
 		oldPath,
 		newPath,
@@ -1420,7 +1420,7 @@ func TestFileMove_DifferentNamespace_UpdatesNamespaceAndReferences(t *testing.T)
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, oldPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(oldPath, newPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -1468,7 +1468,7 @@ func TestFileMove_ToSameNamespaceAsImporter_RemovesRedundantUse(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, oldPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(oldPath, newPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -1512,7 +1512,7 @@ func TestFileMove_AcrossPSR4Roots_UpdatesCorrectly(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, oldPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(oldPath, newPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -1558,7 +1558,7 @@ func TestFileMove_NonPSR4_Skipped(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, oldPath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(oldPath, newPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -1583,7 +1583,7 @@ func TestFileMove_WithRename_UpdatesBoth(t *testing.T) {
 	idx := startIndexerForRoot(t, root)
 	indexFiles(t, idx, oldPath, usagePath)
 
-	fo := New(root, idx, os.ReadFile)
+	fo := New(root, idx, os.ReadFile, nil)
 	edit, err := fo.HandleFileRename(oldPath, newPath)
 	if err != nil {
 		t.Fatalf("HandleFileRename failed: %v", err)
@@ -1658,7 +1658,7 @@ class Controller {
 		}
 
 		newPath := filepath.Join(root, "src", "Services", "Customer.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1715,7 +1715,7 @@ class TestClass {
 }`)
 
 		newPath := filepath.Join(root, "src", "Services", "NewLocation.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1770,7 +1770,7 @@ namespace Second\Namespace {
 }`)
 
 		newPath := filepath.Join(root, "src", "Services", "MultiNamespaceNew.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1833,7 +1833,7 @@ class AuthService {
 }`)
 
 		newPath := filepath.Join(root, "src", "Controllers", "AdminController.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1891,7 +1891,7 @@ class User {
 }`)
 
 		newPath := filepath.Join(root, "src", "Models", "Customer.php")
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -1978,7 +1978,7 @@ class Controller {
 			{FilePath: controllerPath, Line: 5, Col: 20, EndLine: 5, EndCol: 37},
 		}
 
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,
@@ -2078,7 +2078,7 @@ class UserValidator {
 			EndCol:   17,
 		}
 
-		fo := New(root, nil, os.ReadFile)
+		fo := New(root, nil, os.ReadFile, nil)
 		edit, err := fo.buildMoveClassWorkspaceEdit(
 			oldPath,
 			newPath,

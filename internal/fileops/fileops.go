@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -72,19 +73,65 @@ func (pm *PerformanceMetrics) AddAdditionalMetric(key string, value interface{})
 	pm.Additional[key] = value
 }
 
+// PSR4Cache is a thread-safe, mtime-invalidated cache for PSR-4 mappings parsed
+// from composer.json. Create one instance per workspace and share it across all
+// FileOperations instances so the file is read at most once per change.
+type PSR4Cache struct {
+	mu       sync.RWMutex
+	mappings psr4Mappings
+	mtime    int64 // UnixNano of composer.json when mappings were loaded; 0 = not loaded
+}
+
+// NewPSR4Cache creates an empty cache.
+func NewPSR4Cache() *PSR4Cache {
+	return &PSR4Cache{}
+}
+
+// get returns the cached mappings if composer.json has not changed since the
+// last load. composerPath must be the absolute path to composer.json.
+func (c *PSR4Cache) get(composerPath string) (psr4Mappings, bool) {
+	info, err := os.Stat(composerPath)
+	if err != nil {
+		return nil, false
+	}
+	currentMtime := info.ModTime().UnixNano()
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.mtime != 0 && c.mtime == currentMtime {
+		return c.mappings, true
+	}
+	return nil, false
+}
+
+// set stores mappings together with the current mtime of composer.json.
+func (c *PSR4Cache) set(composerPath string, mappings psr4Mappings) {
+	info, err := os.Stat(composerPath)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mtime = info.ModTime().UnixNano()
+	c.mappings = mappings
+}
+
 // FileOperations handles PHP file and folder operations.
 type FileOperations struct {
 	workspaceRoot  string
 	indexer        *indexer.Indexer
 	getFileContent func(string) ([]byte, error)
+	psr4Cache      *PSR4Cache
 }
 
 // New creates a new FileOperations instance.
-func New(workspaceRoot string, idx *indexer.Indexer, getFileContent func(string) ([]byte, error)) *FileOperations {
+// cache may be nil, in which case composer.json is parsed on every call.
+func New(workspaceRoot string, idx *indexer.Indexer, getFileContent func(string) ([]byte, error), cache *PSR4Cache) *FileOperations {
 	return &FileOperations{
 		workspaceRoot:  workspaceRoot,
 		indexer:        idx,
 		getFileContent: getFileContent,
+		psr4Cache:      cache,
 	}
 }
 
@@ -2164,6 +2211,20 @@ func (fo *FileOperations) getContent(path string) ([]byte, error) {
 type psr4Mappings map[string][]string
 
 func (fo *FileOperations) parsePSR4Mappings() (psr4Mappings, error) {
+	composerPath := filepath.Join(fo.workspaceRoot, "composer.json")
+	if fo.psr4Cache != nil {
+		if mappings, ok := fo.psr4Cache.get(composerPath); ok {
+			return mappings, nil
+		}
+	}
+	mappings, err := fo.loadPSR4Mappings()
+	if err == nil && fo.psr4Cache != nil {
+		fo.psr4Cache.set(composerPath, mappings)
+	}
+	return mappings, err
+}
+
+func (fo *FileOperations) loadPSR4Mappings() (psr4Mappings, error) {
 	composerPath := filepath.Join(fo.workspaceRoot, "composer.json")
 	b, err := fo.getContent(composerPath)
 	if err != nil {

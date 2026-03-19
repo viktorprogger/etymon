@@ -1012,23 +1012,21 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 		// If definition not found, fall through to original logic
 	}
 
-	// If not on a usage, look for declarations (original behavior)
-	symbols, err := i.storage.GetAllSymbols()
+	// If not on a usage, look for declarations in this file only
+	symbols, err := i.storage.GetSymbolsByFile(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get all symbols: %w", err)
+		return nil, fmt.Errorf("failed to get symbols for file: %w", err)
 	}
 
-	// Find symbols closest to the requested line
+	// Find symbol closest to the requested line
 	var closestSymbol *store.SymbolInfo
 	minDistance := 1000000
 
-	for _, symbol := range symbols {
-		if symbol.FilePath == filePath {
-			distance := abs(symbol.Line - line)
-			if distance < minDistance {
-				minDistance = distance
-				closestSymbol = &symbol
-			}
+	for idx := range symbols {
+		distance := abs(symbols[idx].Line - line)
+		if distance < minDistance {
+			minDistance = distance
+			closestSymbol = &symbols[idx]
 		}
 	}
 

@@ -93,7 +93,7 @@ func (s *Server) executeGetMoveClassInfo(ctx *glsp.Context, params *protocol.Exe
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent)
+	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent, s.psr4Cache)
 	return fo.GetMoveClassInfo(uri, int(line), int(ch))
 }
 
@@ -116,7 +116,7 @@ func (s *Server) executeMoveClass(ctx *glsp.Context, params *protocol.ExecuteCom
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent)
+	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent, s.psr4Cache)
 	return fo.MoveClass(uri, int(line), int(ch), newNS)
 }
 
@@ -139,6 +139,6 @@ func (s *Server) executeRenameNamespace(ctx *glsp.Context, params *protocol.Exec
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent)
+	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent, s.psr4Cache)
 	return fo.RenameNamespace(uri, int(line), int(ch), newNS)
 }

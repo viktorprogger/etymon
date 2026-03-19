@@ -72,7 +72,7 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 		isDir := info.IsDir()
 		logger.Debug("rename operation", "path", oldPath, "isDirectory", isDir)
 
-		fileOps := fileops.New(s.config.RootPath, idx, s.getFileContent)
+		fileOps := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
 
 		var edit *protocol.WorkspaceEdit
 		if isDir {

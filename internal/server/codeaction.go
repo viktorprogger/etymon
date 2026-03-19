@@ -3,6 +3,7 @@ package server
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tliron/glsp"
@@ -28,8 +29,6 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 		return []protocol.CodeAction{}, nil
 	}
 
-	var actions []protocol.CodeAction
-
 	shouldIncludeMove := false
 	shouldIncludeRename := false
 	if len(params.Context.Only) == 0 {
@@ -46,55 +45,67 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 		}
 	}
 
+	var (
+		moveAction   *protocol.CodeAction
+		renameAction *protocol.CodeAction
+		wg           sync.WaitGroup
+	)
+
 	if shouldIncludeMove {
-		symbol, err := idx.GetSymbolAtPosition(
-			filePath,
-			int(params.Range.Start.Line),
-			int(params.Range.Start.Character),
-		)
-		if err != nil || symbol == nil {
-			return actions, nil
-		}
-
-		if symbol.Kind != string(analysis.SymbolKindClass) &&
-			symbol.Kind != string(analysis.SymbolKindInterface) &&
-			symbol.Kind != string(analysis.SymbolKindTrait) &&
-			symbol.Kind != string(analysis.SymbolKindEnum) {
-			return actions, nil
-		}
-
-		fo := fileops.New(s.config.RootPath, idx, s.getFileContent)
-		expected, ok := fo.ExpectedPathForClass(symbol.Name)
-		if !ok {
-			return actions, nil
-		}
-		cleanActual := filepath.Clean(symbol.FilePath)
-		if cleanActual != expected {
-			expectedDir := filepath.Dir(expected)
-			actualDir := filepath.Dir(cleanActual)
-			if filepath.Base(expected) != filepath.Base(cleanActual) ||
-				!(actualDir == expectedDir || strings.HasPrefix(actualDir+string(filepath.Separator), expectedDir+string(filepath.Separator))) {
-				return actions, nil
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			symbol, err := idx.GetSymbolAtPosition(
+				filePath,
+				int(params.Range.Start.Line),
+				int(params.Range.Start.Character),
+			)
+			if err != nil || symbol == nil {
+				return
 			}
-		}
-
-		action := protocol.CodeAction{
-			Title: "Move Class",
-			Kind:  &[]protocol.CodeActionKind{"refactor.move"}[0],
-			Data: map[string]any{
-				"uri":       params.TextDocument.URI,
-				"line":      params.Range.Start.Line,
-				"character": params.Range.Start.Character,
-				"command":   internalMoveClassAction,
-			},
-		}
-		actions = append(actions, action)
+			if symbol.Kind != string(analysis.SymbolKindClass) &&
+				symbol.Kind != string(analysis.SymbolKindInterface) &&
+				symbol.Kind != string(analysis.SymbolKindTrait) &&
+				symbol.Kind != string(analysis.SymbolKindEnum) {
+				return
+			}
+			fo := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
+			expected, ok := fo.ExpectedPathForClass(symbol.Name)
+			if !ok {
+				return
+			}
+			cleanActual := filepath.Clean(symbol.FilePath)
+			if cleanActual != expected {
+				expectedDir := filepath.Dir(expected)
+				actualDir := filepath.Dir(cleanActual)
+				if filepath.Base(expected) != filepath.Base(cleanActual) ||
+					!(actualDir == expectedDir || strings.HasPrefix(actualDir+string(filepath.Separator), expectedDir+string(filepath.Separator))) {
+					return
+				}
+			}
+			a := protocol.CodeAction{
+				Title: "Move Class",
+				Kind:  &[]protocol.CodeActionKind{"refactor.move"}[0],
+				Data: map[string]any{
+					"uri":       params.TextDocument.URI,
+					"line":      params.Range.Start.Line,
+					"character": params.Range.Start.Character,
+					"command":   internalMoveClassAction,
+				},
+			}
+			moveAction = &a
+		}()
 	}
 
 	if shouldIncludeRename {
-		namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Range.Start.Line), int(params.Range.Start.Character))
-		if err == nil && namespace != "" {
-			action := protocol.CodeAction{
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Range.Start.Line), int(params.Range.Start.Character))
+			if err != nil || namespace == "" {
+				return
+			}
+			a := protocol.CodeAction{
 				Title: "Rename Namespace",
 				Kind:  &[]protocol.CodeActionKind{"refactor.rename"}[0],
 				Data: map[string]any{
@@ -105,8 +116,18 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 					"namespace": namespace,
 				},
 			}
-			actions = append(actions, action)
-		}
+			renameAction = &a
+		}()
+	}
+
+	wg.Wait()
+
+	var actions []protocol.CodeAction
+	if moveAction != nil {
+		actions = append(actions, *moveAction)
+	}
+	if renameAction != nil {
+		actions = append(actions, *renameAction)
 	}
 
 	logger.Debug("code action done", "uri", params.TextDocument.URI, "count", len(actions), "durationMs", time.Since(start).Milliseconds())

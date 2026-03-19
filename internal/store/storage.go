@@ -337,6 +337,7 @@ func (s *Storage) CreateIndexes() error {
 		"CREATE INDEX IF NOT EXISTS idx_implementations_class ON implementations(class_name)",
 		"CREATE INDEX IF NOT EXISTS idx_usages_symbol ON usages(symbol_name)",
 		"CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)",
+		"CREATE INDEX IF NOT EXISTS idx_usages_file_pos ON usages(file_path, line, col, end_line, end_col)",
 		"CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path)",
 	}
 	for _, stmt := range indexes {
@@ -992,6 +993,48 @@ func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 			return nil, err
 		}
 		symbols = append(symbols, info)
+	}
+
+	return symbols, nil
+}
+
+// GetSymbolsByFile returns all symbols (any kind) defined in the given file.
+func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols
+		WHERE file_path = ?
+		ORDER BY line
+	`
+
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query symbols by file: %w", err)
+	}
+	defer rows.Close()
+
+	var symbols []SymbolInfo
+	for rows.Next() {
+		var symbol SymbolInfo
+		err := rows.Scan(
+			&symbol.ID,
+			&symbol.Name,
+			&symbol.Kind,
+			&symbol.FilePath,
+			&symbol.Line,
+			&symbol.Col,
+			&symbol.EndLine,
+			&symbol.EndCol,
+			&symbol.ParentName,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan symbol: %w", err)
+		}
+		symbols = append(symbols, symbol)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating symbols: %w", err)
 	}
 
 	return symbols, nil
