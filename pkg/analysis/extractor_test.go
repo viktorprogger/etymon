@@ -249,6 +249,85 @@ final class C extends Base implements I1 {
 	}
 }
 
+func TestExtractSymbols_MethodCallUsages(t *testing.T) {
+	src := []byte(`<?php
+namespace App\Services;
+
+class Worker {
+    public function run(): void {
+        $this->process();
+        $this?->nullsafeProcess();
+        self::helper();
+        static::helper();
+        parent::legacy();
+        $unknown->process();
+        $unknown?->nullsafeProcess();
+        $this->getHelper()->chained();
+        $var::dynMethod();
+    }
+}
+
+class Caller {
+    public function go(): void {
+        Worker::helper();
+    }
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract error: %v", err)
+	}
+
+	usages := map[string]int{}
+	for _, s := range symbols {
+		if s.Kind == SymbolKindUsage {
+			usages[s.Name]++
+		}
+	}
+	t.Logf("usages: %v", usages)
+
+	// $this->process() → App\Services\Worker::process
+	if usages["App\\Services\\Worker::process"] != 1 {
+		t.Errorf("$this->process(): want 1 usage of App\\Services\\Worker::process, got %d", usages["App\\Services\\Worker::process"])
+	}
+	// $this?->nullsafeProcess() → App\Services\Worker::nullsafeProcess
+	if usages["App\\Services\\Worker::nullsafeProcess"] != 1 {
+		t.Errorf("$this?->nullsafeProcess(): want 1 usage of App\\Services\\Worker::nullsafeProcess, got %d", usages["App\\Services\\Worker::nullsafeProcess"])
+	}
+	// self::helper() and static::helper() → 2 usages of App\Services\Worker::helper
+	// Worker::helper() from Caller adds a 3rd
+	if usages["App\\Services\\Worker::helper"] != 3 {
+		t.Errorf("self::, static::, Worker:: each add one: want 3 usages of App\\Services\\Worker::helper, got %d", usages["App\\Services\\Worker::helper"])
+	}
+	// parent::legacy() — parent class unknown at index time, stored as bare name
+	if usages["legacy"] != 1 {
+		t.Errorf("parent::legacy(): want bare usage 'legacy' (count 1), got %d", usages["legacy"])
+	}
+	// $unknown->process() — unknown object type, bare name
+	if usages["process"] != 1 {
+		t.Errorf("$unknown->process(): want bare usage 'process' (count 1), got %d; $this->process() must not contribute", usages["process"])
+	}
+	// $unknown?->nullsafeProcess() — unknown object type, bare name
+	if usages["nullsafeProcess"] != 1 {
+		t.Errorf("$unknown?->nullsafeProcess(): want bare usage 'nullsafeProcess' (count 1), got %d; $this?-> must not contribute", usages["nullsafeProcess"])
+	}
+	// $this->getHelper()->chained() — object of chained call is not $this, bare name
+	if usages["chained"] != 1 {
+		t.Errorf("chained call: want bare usage 'chained' (count 1), got %d", usages["chained"])
+	}
+	// $var::dynMethod() — variable scope, cannot resolve class, bare name
+	if usages["dynMethod"] != 1 {
+		t.Errorf("$var::dynMethod(): want bare usage 'dynMethod' (count 1), got %d", usages["dynMethod"])
+	}
+}
+
 func TestExtractFirstClassLikeName(t *testing.T) {
 	src := []byte(`<?php
 namespace A;

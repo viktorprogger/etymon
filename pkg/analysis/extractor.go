@@ -1357,10 +1357,49 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
 		if p := c.Node.Parent(); p != nil {
 			switch p.Kind() {
-			case "member_call_expression":
-				name = content
+			case "member_call_expression", "nullsafe_member_call_expression":
+				// For $this->method() and $this?->method(), the class is known — store with full context.
+				// For $obj->method() where $obj type is unknown, store bare method name.
+				objNode := p.ChildByFieldName("object")
+				if objNode != nil && objNode.Kind() == "variable_name" && nodeText(objNode, doc.Content) == "$this" {
+					if className := findEnclosingClassName(&c.Node, doc, nsInfo); className != "" {
+						name = className + "::" + content
+					} else {
+						name = content
+					}
+				} else {
+					name = content
+				}
 			case "member_access_expression":
 				name = strings.TrimPrefix(content, "$")
+			case "scoped_call_expression":
+				// The query captures both the class (scope field) and the method (name field).
+				// Only the method name node needs special treatment.
+				methodNode := p.ChildByFieldName("name")
+				if methodNode != nil && methodNode.Id() == c.Node.Id() {
+					// This is the method name — resolve the class from the scope.
+					className := ""
+					scopeNode := p.ChildByFieldName("scope")
+					if scopeNode != nil {
+						switch scopeNode.Kind() {
+						case "relative_scope":
+							// self:: and static:: resolve to the enclosing class.
+							// parent:: would require an inheritance lookup — fall back to bare name.
+							scopeText := nodeText(scopeNode, doc.Content)
+							if scopeText == "self" || scopeText == "static" {
+								className = findEnclosingClassName(&c.Node, doc, nsInfo)
+							}
+						case "name", "qualified_name":
+							className = resolveQualifiedNameWithNamespace(nodeText(scopeNode, doc.Content), nsInfo, localNS)
+						}
+					}
+					if className != "" {
+						name = className + "::" + content
+					} else {
+						name = content
+					}
+				}
+				// else: the scope (class) node — keep the default resolved class name.
 			}
 		}
 		return &Symbol{

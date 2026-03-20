@@ -443,6 +443,110 @@ func TestFindReferences(t *testing.T) {
 	}
 }
 
+func TestFindReferences_MethodUsage(t *testing.T) {
+	// Usages stored with full class context (e.g. from $this->method()) are matched.
+	// Bare method name usages (from $obj->method() with unknown type) are intentionally
+	// NOT matched — they are too ambiguous to attribute to a specific class.
+	dbPath := filepath.Join(t.TempDir(), "test_method_refs.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	symbols := []analysis.Symbol{
+		// $this->myMethod() inside MyClass — stored with full context
+		{Name: "App\\MyClass::myMethod", Kind: analysis.SymbolKindUsage, FilePath: "/test/MyClass.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 8, Column: 8}, EndPoint: analysis.Point{Row: 8, Column: 16}}},
+		// MyClass::myMethod() explicit static call — full context
+		{Name: "App\\MyClass::myMethod", Kind: analysis.SymbolKindUsage, FilePath: "/test/other.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 3, Column: 4}, EndPoint: analysis.Point{Row: 3, Column: 12}}},
+		// $obj->myMethod() — unknown type, stored as bare name, must NOT match
+		{Name: "myMethod", Kind: analysis.SymbolKindUsage, FilePath: "/test/caller.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 10, Column: 8}, EndPoint: analysis.Point{Row: 10, Column: 16}}},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("IndexSymbols: %v", err)
+	}
+
+	refs, err := storage.FindReferences("App\\MyClass::myMethod")
+	if err != nil {
+		t.Fatalf("FindReferences: %v", err)
+	}
+
+	if len(refs) != 2 {
+		t.Fatalf("want 2 references (full-context usages only), got %d: %v", len(refs), refs)
+	}
+	for _, r := range refs {
+		if r.SymbolName == "myMethod" {
+			t.Errorf("bare 'myMethod' usage must not be returned by FindReferences(App\\MyClass::myMethod)")
+		}
+	}
+}
+
+func TestFindReferences_MethodNoFalsePositivesAcrossClasses(t *testing.T) {
+	// When usages are stored with full class context (e.g. from $this->method() or
+	// ClassName::method()), FindReferences must not return usages belonging to a
+	// different class that happens to share the same method name.
+	dbPath := filepath.Join(t.TempDir(), "test_no_false_positives.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	symbols := []analysis.Symbol{
+		// Two classes each with a method named "handle"
+		{Name: "App\\Http\\Controller::handle", Kind: analysis.SymbolKindMethod, ParentName: "App\\Http\\Controller", FilePath: "/controller.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 3, Column: 4}, EndPoint: analysis.Point{Row: 3, Column: 10}}},
+		{Name: "App\\Console\\Command::handle", Kind: analysis.SymbolKindMethod, ParentName: "App\\Console\\Command", FilePath: "/command.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 3, Column: 4}, EndPoint: analysis.Point{Row: 3, Column: 10}}},
+
+		// Caller A: $this->handle() inside Controller — stored as App\Http\Controller::handle
+		{Name: "App\\Http\\Controller::handle", Kind: analysis.SymbolKindUsage, FilePath: "/controller.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 5, Column: 8}, EndPoint: analysis.Point{Row: 5, Column: 14}}},
+
+		// Caller B: $this->handle() inside Command — stored as App\Console\Command::handle
+		{Name: "App\\Console\\Command::handle", Kind: analysis.SymbolKindUsage, FilePath: "/command.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 5, Column: 8}, EndPoint: analysis.Point{Row: 5, Column: 14}}},
+
+		// Ambiguous dynamic call: $obj->handle() — stored as bare "handle"
+		{Name: "handle", Kind: analysis.SymbolKindUsage, FilePath: "/other.php",
+			Range: analysis.Range{StartPoint: analysis.Point{Row: 2, Column: 4}, EndPoint: analysis.Point{Row: 2, Column: 10}}},
+	}
+
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("IndexSymbols: %v", err)
+	}
+
+	// Controller::handle: only its own exact usage — ambiguous bare 'handle' is NOT returned
+	controllerRefs, err := storage.FindReferences("App\\Http\\Controller::handle")
+	if err != nil {
+		t.Fatalf("FindReferences(Controller::handle): %v", err)
+	}
+	if len(controllerRefs) != 1 {
+		t.Fatalf("FindReferences(Controller::handle): want 1 ref, got %d: %v", len(controllerRefs), controllerRefs)
+	}
+	if controllerRefs[0].FilePath != "/controller.php" {
+		t.Errorf("FindReferences(Controller::handle): expected /controller.php, got %s", controllerRefs[0].FilePath)
+	}
+
+	// Command::handle: only its own exact usage, no bleed from Controller or bare 'handle'
+	commandRefs, err := storage.FindReferences("App\\Console\\Command::handle")
+	if err != nil {
+		t.Fatalf("FindReferences(Command::handle): %v", err)
+	}
+	if len(commandRefs) != 1 {
+		t.Fatalf("FindReferences(Command::handle): want 1 ref, got %d: %v", len(commandRefs), commandRefs)
+	}
+	if commandRefs[0].FilePath != "/command.php" {
+		t.Errorf("FindReferences(Command::handle): expected /command.php, got %s", commandRefs[0].FilePath)
+	}
+}
+
 func TestClearFile(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test_clearfile.db")
 

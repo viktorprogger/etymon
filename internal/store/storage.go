@@ -13,7 +13,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 4
+const IndexFormatVersion = 6
 
 //go:embed schema.sql
 var schemaSQL string
@@ -566,85 +566,6 @@ func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
 	return tx.Commit()
 }
 
-func (s *Storage) indexSymbol(tx *sql.Tx, symbol analysis.Symbol) error {
-	switch symbol.Kind {
-	case analysis.SymbolKindClass, analysis.SymbolKindInterface:
-		if err := s.insertSymbol(tx, symbol); err != nil {
-			return err
-		}
-		if symbol.ParentName != "" {
-			if err := s.insertInheritance(tx, symbol.Name, symbol.ParentName); err != nil {
-				return err
-			}
-		}
-		for _, iface := range symbol.Interfaces {
-			if err := s.insertImplementation(tx, symbol.Name, iface); err != nil {
-				return err
-			}
-		}
-
-	case analysis.SymbolKindFunction, analysis.SymbolKindMethod, analysis.SymbolKindProperty:
-		if err := s.insertSymbol(tx, symbol); err != nil {
-			return err
-		}
-
-	case analysis.SymbolKindUsage:
-		if err := s.insertUsage(tx, symbol); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (s *Storage) insertSymbol(tx *sql.Tx, symbol analysis.Symbol) error {
-	query := `
-		INSERT OR REPLACE INTO symbols 
-		(name, kind, file_path, line, col, end_line, end_col, parent_name)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`
-	_, err := tx.Exec(query,
-		symbol.Name,
-		string(symbol.Kind),
-		symbol.FilePath,
-		symbol.Range.StartPoint.Row+1,
-		symbol.Range.StartPoint.Column,
-		symbol.Range.EndPoint.Row+1,
-		symbol.Range.EndPoint.Column,
-		symbol.ParentName,
-	)
-	return err
-}
-
-func (s *Storage) insertInheritance(tx *sql.Tx, childName, parentName string) error {
-	query := `INSERT OR REPLACE INTO inheritance (child_name, parent_name) VALUES (?, ?)`
-	_, err := tx.Exec(query, childName, parentName)
-	return err
-}
-
-func (s *Storage) insertImplementation(tx *sql.Tx, className, interfaceName string) error {
-	query := `INSERT OR REPLACE INTO implementations (class_name, interface_name) VALUES (?, ?)`
-	_, err := tx.Exec(query, className, interfaceName)
-	return err
-}
-
-func (s *Storage) insertUsage(tx *sql.Tx, symbol analysis.Symbol) error {
-	query := `
-		INSERT OR REPLACE INTO usages 
-		(symbol_name, file_path, line, col, end_line, end_col)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`
-	_, err := tx.Exec(query,
-		symbol.Name,
-		symbol.FilePath,
-		symbol.Range.StartPoint.Row+1,
-		symbol.Range.StartPoint.Column,
-		symbol.Range.EndPoint.Row+1,
-		symbol.Range.EndPoint.Column,
-	)
-	return err
-}
-
 func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 	query := `
 		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
@@ -705,7 +626,7 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
-		FROM usages 
+		FROM usages
 		WHERE symbol_name = ? OR symbol_name = ? OR symbol_name = ?
 		ORDER BY file_path, line
 	`
