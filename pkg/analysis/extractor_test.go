@@ -328,6 +328,94 @@ class Caller {
 	}
 }
 
+func TestExtractSymbols_InterfaceUsageFalsePositives(t *testing.T) {
+	// Regression test: FindReferences for an interface must not return false positives
+	// for unrelated use statements, class constant accesses, or property declarations
+	// that happen to appear in the same file as real usages.
+	src := []byte(`<?php
+
+namespace RealForce\CRM\Modules\Property\Application;
+
+use RealForce\CRM\Modules\Property\Infrastructure\Persistence\PropertyRepository;
+use RealForce\CRM\Modules\Publication\Application\PublicationReadServiceInterface;
+
+class PropertyActorFactory {}
+class PropertyAccessSelectionPolicy {}
+
+class SomeService implements PropertyQueryServiceInterface {
+    public array $config = [
+        PropertyAccessSelectionPolicy::class => PropertyAccessSelectionPolicy::class,
+    ];
+
+    private readonly PropertyActorFactory $actorFactory;
+
+    public function __construct(
+        private readonly PropertyActorFactory $actorFactory,
+        PropertyRepository $repo,
+        PublicationReadServiceInterface $pubService,
+    ) {}
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract error: %v", err)
+	}
+
+	for _, s := range symbols {
+		t.Logf("symbol: kind=%-12s name=%s range=%d:%d-%d:%d",
+			s.Kind, s.Name,
+			s.Range.StartPoint.Row, s.Range.StartPoint.Column,
+			s.Range.EndPoint.Row, s.Range.EndPoint.Column,
+		)
+	}
+
+	// The interface usage from "implements PropertyQueryServiceInterface" should be present.
+	// It's a short name resolved to the enclosing namespace.
+	interfaceFQN := `RealForce\CRM\Modules\Property\Application\PropertyQueryServiceInterface`
+	var interfaceUsages []Symbol
+	for _, s := range symbols {
+		if s.Kind == SymbolKindUsage && s.Name == interfaceFQN {
+			interfaceUsages = append(interfaceUsages, s)
+		}
+	}
+	if len(interfaceUsages) == 0 {
+		t.Errorf("expected at least one usage of %s, got 0", interfaceFQN)
+	}
+
+	// False positives: usages of these symbols must NOT be stored as PropertyQueryServiceInterface
+	falsePositiveNames := []string{
+		`RealForce\CRM\Modules\Property\Infrastructure\Persistence\PropertyRepository`,
+		`RealForce\CRM\Modules\Publication\Application\PublicationReadServiceInterface`,
+		`RealForce\CRM\Modules\Property\Application\PropertyActorFactory`,
+		`RealForce\CRM\Modules\Property\Application\PropertyAccessSelectionPolicy`,
+	}
+	for _, fp := range falsePositiveNames {
+		for _, s := range symbols {
+			if s.Kind == SymbolKindUsage && s.Name == interfaceFQN {
+				// Check that no usage of the interface is at the same position as
+				// usages of other symbols
+				for _, other := range symbols {
+					if other.Kind == SymbolKindUsage && other.Name == fp {
+						if s.Range.StartPoint.Row == other.Range.StartPoint.Row &&
+							s.Range.StartPoint.Column == other.Range.StartPoint.Column {
+							t.Errorf("false positive: usage of %s stored at same position as usage of %s (line %d, col %d)",
+								interfaceFQN, fp,
+								s.Range.StartPoint.Row, s.Range.StartPoint.Column)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestExtractFirstClassLikeName(t *testing.T) {
 	src := []byte(`<?php
 namespace A;

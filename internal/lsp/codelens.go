@@ -108,6 +108,26 @@ func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
 			InvalidateCodeLensCache(dep.FilePath)
 		}
 	}
+
+	// Invalidate code lens for definition files of all symbols used in the changed file.
+	// This ensures that when a consumer file changes, the definition file's code lens
+	// (which shows usage counts/locations) is also refreshed.
+	usages, err := idx.FindUsagesByFile(docPath)
+	if err != nil {
+		log.Printf("Failed to find usages for cache invalidation in %s: %v", docPath, err)
+		return
+	}
+	for _, u := range usages {
+		def, err := idx.FindDefinition(u.SymbolName)
+		if err != nil || def == nil || def.FilePath == docPath {
+			continue
+		}
+		if _, ok := seen[def.FilePath]; ok {
+			continue
+		}
+		seen[def.FilePath] = struct{}{}
+		InvalidateCodeLensCache(def.FilePath)
+	}
 }
 
 func InvalidateCodeLensCache(docPath string) {
