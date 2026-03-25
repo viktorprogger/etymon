@@ -14,9 +14,9 @@ import (
 func (s *Server) HandleDidOpen(ctx *glsp.Context, params *protocol.DidOpenTextDocumentParams) error {
 	s.docMgr.Set(params.TextDocument.URI, []byte(params.TextDocument.Text))
 
-	if idx := s.GetIndexer(); idx != nil {
-		filePath, err := util.URIToPath(params.TextDocument.URI)
-		if err == nil {
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err == nil {
+		if idx := s.GetIndexerForFile(filePath); idx != nil {
 			go func() {
 				if err := idx.ReindexFile(filePath); err != nil {
 					logger.Error("failed to reindex opened file", "path", filePath, "error", err)
@@ -43,7 +43,7 @@ func (s *Server) HandleDidSave(ctx *glsp.Context, params *protocol.DidSaveTextDo
 		return nil
 	}
 
-	if idx := s.GetIndexer(); idx != nil {
+	if idx := s.GetIndexerForFile(filePath); idx != nil {
 		go func() {
 			if err := idx.ReindexFile(filePath); err != nil {
 				logger.Error("failed to reindex file", "path", filePath, "error", err)
@@ -75,14 +75,14 @@ func (s *Server) HandleDidClose(ctx *glsp.Context, params *protocol.DidCloseText
 func (s *Server) HandleCodeLens(ctx *glsp.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
 	start := time.Now()
 
-	idx := s.GetIndexer()
-	if idx == nil {
-		return nil, fmt.Errorf("indexer not initialized")
-	}
-
 	filePath, err := util.URIToPath(params.TextDocument.URI)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+
+	idx := s.GetIndexerForFile(filePath)
+	if idx == nil {
+		return nil, fmt.Errorf("indexer not initialized")
 	}
 
 	content, err := s.docMgr.GetContent(params.TextDocument.URI, filePath)
@@ -102,7 +102,7 @@ func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.Definition
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	idx := s.GetIndexer()
+	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
@@ -140,7 +140,7 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	idx := s.GetIndexer()
+	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
@@ -188,7 +188,7 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	idx := s.GetIndexer()
+	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}

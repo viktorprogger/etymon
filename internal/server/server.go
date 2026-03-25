@@ -107,6 +107,15 @@ func (s *Server) GetIndexer() *indexer.Indexer {
 	return indexers[0]
 }
 
+func (s *Server) GetIndexerForFile(filePath string) *indexer.Indexer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.indexerManager == nil {
+		return nil
+	}
+	return s.indexerManager.GetIndexerForFile(filePath)
+}
+
 func (s *Server) getFileContent(filePath string) ([]byte, error) {
 	uri := util.PathToURI(filePath)
 

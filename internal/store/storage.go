@@ -650,6 +650,63 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 	return references, nil
 }
 
+// FindUsageAtPosition finds the usage record at the given 1-based (line, col) position.
+// Returns nil, nil if no usage is found at the position.
+func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInfo, error) {
+	query := `
+		SELECT symbol_name, file_path, line, col, end_line, end_col
+		FROM usages
+		WHERE file_path = ?
+		ORDER BY line, col
+	`
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query usages: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var u UsageInfo
+		if err := rows.Scan(&u.SymbolName, &u.FilePath, &u.Line, &u.Col, &u.EndLine, &u.EndCol); err != nil {
+			return nil, fmt.Errorf("failed to scan usage: %w", err)
+		}
+		if line >= u.Line && line <= u.EndLine &&
+			col >= u.Col && col <= u.EndCol {
+			return &u, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating usages: %w", err)
+	}
+	return nil, nil
+}
+
+func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
+	query := `
+		SELECT symbol_name, file_path, line, col, end_line, end_col
+		FROM usages
+		WHERE file_path = ?
+	`
+
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var usages []UsageInfo
+	for rows.Next() {
+		var info UsageInfo
+		err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol)
+		if err != nil {
+			return nil, err
+		}
+		usages = append(usages, info)
+	}
+
+	return usages, nil
+}
+
 func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error) {
 	query := `
 		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name

@@ -19,13 +19,13 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 	start := time.Now()
 	logger.Debug("code action requested", "uri", params.TextDocument.URI)
 
-	idx := s.GetIndexer()
-	if idx == nil {
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err != nil {
 		return []protocol.CodeAction{}, nil
 	}
 
-	filePath, err := util.URIToPath(params.TextDocument.URI)
-	if err != nil {
+	idx := s.GetIndexerForFile(filePath)
+	if idx == nil {
 		return []protocol.CodeAction{}, nil
 	}
 

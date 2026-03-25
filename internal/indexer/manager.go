@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -228,7 +229,8 @@ func (m *Manager) GetIndexerForFile(filePath string) *Indexer {
 	}
 
 	for root, idx := range m.indexers {
-		if filepath.HasPrefix(filePath, root) {
+		rel, err := filepath.Rel(root, filePath)
+		if err == nil && !strings.HasPrefix(rel, "..") {
 			return idx
 		}
 	}

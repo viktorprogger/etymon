@@ -45,7 +45,7 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 		}
 	}
 
-	idx := s.GetIndexer()
+	idx := s.GetIndexerForFile(filePath)
 	if idx != nil {
 		symbol, err := idx.GetSymbolAtPosition(
 			filePath,
@@ -118,7 +118,7 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 	}
 
 	logger.Debug("not a namespace rename, checking for symbol rename")
-	idx := s.GetIndexer()
+	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}

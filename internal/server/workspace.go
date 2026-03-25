@@ -22,11 +22,6 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 		return &protocol.WorkspaceEdit{}, nil
 	}
 
-	idx := s.GetIndexer()
-	if idx == nil {
-		return nil, fmt.Errorf("indexer not initialized")
-	}
-
 	var allDocumentChanges []any
 	processedFiles := make(map[string]bool)
 
@@ -72,6 +67,12 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 		isDir := info.IsDir()
 		logger.Debug("rename operation", "path", oldPath, "isDirectory", isDir)
 
+		idx := s.GetIndexerForFile(oldPath)
+		if idx == nil {
+			logger.Error("indexer not initialized for file", "path", oldPath)
+			continue
+		}
+
 		fileOps := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
 
 		var edit *protocol.WorkspaceEdit
@@ -116,11 +117,6 @@ func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.Rename
 		return fmt.Errorf("params cannot be nil")
 	}
 
-	idx := s.GetIndexer()
-	if idx == nil {
-		return nil
-	}
-
 	var reindexErrors []error
 
 	for _, fileOp := range params.Files {
@@ -157,6 +153,11 @@ func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.Rename
 			}
 		} else {
 			logger.Debug("reindexing file", "path", newPath)
+			idx := s.GetIndexerForFile(newPath)
+			if idx == nil {
+				logger.Warn("no indexer for file", "path", newPath)
+				continue
+			}
 			if err := idx.ReindexFile(newPath); err != nil {
 				logger.Error("failed to reindex file", "path", newPath, "error", err)
 				reindexErrors = append(reindexErrors, err)
@@ -172,16 +173,10 @@ func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.Rename
 }
 
 func (s *Server) reindexDirectory(dirPath string) error {
-	idx := s.GetIndexer()
-	if idx == nil {
-		return fmt.Errorf("indexer not initialized")
-	}
-
 	return s.walkAndReindex(dirPath)
 }
 
 func (s *Server) walkAndReindex(dirPath string) error {
-	idx := s.GetIndexer()
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		return err
@@ -198,6 +193,11 @@ func (s *Server) walkAndReindex(dirPath string) error {
 				logger.Error("failed to walk directory", "path", fullPath, "error", err)
 			}
 		} else if entry.Name()[len(entry.Name())-4:] == ".php" {
+			idx := s.GetIndexerForFile(fullPath)
+			if idx == nil {
+				logger.Warn("no indexer for file", "path", fullPath)
+				continue
+			}
 			if err := idx.ReindexFile(fullPath); err != nil {
 				logger.Error("failed to reindex file", "path", fullPath, "error", err)
 			}

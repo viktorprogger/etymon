@@ -636,3 +636,98 @@ func TestReindexFiles(t *testing.T) {
 		t.Errorf("Expected 1 symbol, got %d", len(syms))
 	}
 }
+
+func TestFindUsageAtPosition(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_usage_at_pos.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	// DB stores line as Row+1 (1-based), col as Column (0-based).
+	// Usage: "MyClass" at file.php, line 5, col 10..20 (DB coords).
+	// In analysis terms: Row=4, Column=10, EndRow=4, EndColumn=20.
+	filePath := "/test/file.php"
+	symbols := []analysis.Symbol{
+		{
+			Name:     "MyClass",
+			Kind:     analysis.SymbolKindUsage,
+			FilePath: filePath,
+			Range: analysis.Range{
+				StartPoint: analysis.Point{Row: 4, Column: 10},
+				EndPoint:   analysis.Point{Row: 4, Column: 20},
+			},
+		},
+	}
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("IndexSymbols: %v", err)
+	}
+
+	// Hit: position inside the usage range.
+	u, err := storage.FindUsageAtPosition(filePath, 5, 15)
+	if err != nil {
+		t.Fatalf("FindUsageAtPosition (hit): %v", err)
+	}
+	if u == nil {
+		t.Fatal("FindUsageAtPosition (hit): expected non-nil, got nil")
+	}
+	if u.SymbolName != "MyClass" {
+		t.Errorf("FindUsageAtPosition (hit): expected SymbolName 'MyClass', got '%s'", u.SymbolName)
+	}
+
+	// Boundary: exactly at start col.
+	u, err = storage.FindUsageAtPosition(filePath, 5, 10)
+	if err != nil {
+		t.Fatalf("FindUsageAtPosition (boundary start col): %v", err)
+	}
+	if u == nil {
+		t.Fatal("FindUsageAtPosition (boundary start col): expected non-nil, got nil")
+	}
+
+	// Boundary: exactly at end col.
+	u, err = storage.FindUsageAtPosition(filePath, 5, 20)
+	if err != nil {
+		t.Fatalf("FindUsageAtPosition (boundary end col): %v", err)
+	}
+	if u == nil {
+		t.Fatal("FindUsageAtPosition (boundary end col): expected non-nil, got nil")
+	}
+
+	// Miss: wrong line.
+	u, err = storage.FindUsageAtPosition(filePath, 4, 15)
+	if err != nil {
+		t.Fatalf("FindUsageAtPosition (wrong line): %v", err)
+	}
+	if u != nil {
+		t.Errorf("FindUsageAtPosition (wrong line): expected nil, got %+v", u)
+	}
+
+	// Miss: col before start.
+	u, err = storage.FindUsageAtPosition(filePath, 5, 9)
+	if err != nil {
+		t.Fatalf("FindUsageAtPosition (col before start): %v", err)
+	}
+	if u != nil {
+		t.Errorf("FindUsageAtPosition (col before start): expected nil, got %+v", u)
+	}
+
+	// Miss: col after end.
+	u, err = storage.FindUsageAtPosition(filePath, 5, 21)
+	if err != nil {
+		t.Fatalf("FindUsageAtPosition (col after end): %v", err)
+	}
+	if u != nil {
+		t.Errorf("FindUsageAtPosition (col after end): expected nil, got %+v", u)
+	}
+
+	// Miss: wrong file.
+	u, err = storage.FindUsageAtPosition("/other/file.php", 5, 15)
+	if err != nil {
+		t.Fatalf("FindUsageAtPosition (wrong file): %v", err)
+	}
+	if u != nil {
+		t.Errorf("FindUsageAtPosition (wrong file): expected nil, got %+v", u)
+	}
+}

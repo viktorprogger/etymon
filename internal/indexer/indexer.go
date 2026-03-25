@@ -996,6 +996,10 @@ func (i *Indexer) FindSymbolsByFile(filePath string) ([]store.SymbolInfo, error)
 	return i.storage.FindSymbolsByFile(filePath)
 }
 
+func (i *Indexer) FindUsagesByFile(filePath string) ([]store.UsageInfo, error) {
+	return i.storage.FindUsagesByFile(filePath)
+}
+
 func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {
 	return i.storage.FindSymbolByName(symbolName)
 }
@@ -1038,39 +1042,8 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 }
 
 func (i *Indexer) getUsageAtPosition(filePath string, line, column int) (*store.UsageInfo, error) {
-	// Get all usages for this file
-	query := `
-		SELECT symbol_name, file_path, line, col, end_line, end_col
-		FROM usages 
-		WHERE file_path = ?
-		ORDER BY line, col
-	`
-
-	rows, err := i.storage.DB().Query(query, filePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query usages: %w", err)
-	}
-	defer rows.Close()
-
-	// LSP provides 0-based coordinates, database stores 1-based
-	adjustedLine := line + 1
-	adjustedColumn := column + 1
-
-	for rows.Next() {
-		var usage store.UsageInfo
-		err := rows.Scan(&usage.SymbolName, &usage.FilePath, &usage.Line, &usage.Col, &usage.EndLine, &usage.EndCol)
-		if err != nil {
-			continue
-		}
-
-		// Check if the position is within this usage
-		if (adjustedLine >= usage.Line && adjustedLine <= usage.EndLine) &&
-			(adjustedColumn >= usage.Col && adjustedColumn <= usage.EndCol) {
-			return &usage, nil
-		}
-	}
-
-	return nil, fmt.Errorf("no usage found at position %d:%d", line, column)
+	// LSP coordinates are 0-based; DB stores 1-based
+	return i.storage.FindUsageAtPosition(filePath, line+1, column+1)
 }
 
 func abs(x int) int {

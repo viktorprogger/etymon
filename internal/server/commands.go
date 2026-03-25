@@ -7,6 +7,7 @@ import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 // HandleExecuteCommand executes a custom LSP command.
@@ -89,11 +90,16 @@ func (s *Server) executeGetMoveClassInfo(ctx *glsp.Context, params *protocol.Exe
 		return nil, fmt.Errorf("invalid position arguments")
 	}
 
-	if s.GetIndexer() == nil {
+	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+	idx := s.GetIndexerForFile(filePath)
+	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent, s.psr4Cache)
+	fo := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
 	return fo.GetMoveClassInfo(uri, int(line), int(ch))
 }
 
@@ -112,11 +118,16 @@ func (s *Server) executeMoveClass(ctx *glsp.Context, params *protocol.ExecuteCom
 		return nil, fmt.Errorf("invalid position arguments")
 	}
 
-	if s.GetIndexer() == nil {
+	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+	idx := s.GetIndexerForFile(filePath)
+	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent, s.psr4Cache)
+	fo := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
 	return fo.MoveClass(uri, int(line), int(ch), newNS)
 }
 
@@ -135,10 +146,15 @@ func (s *Server) executeRenameNamespace(ctx *glsp.Context, params *protocol.Exec
 		return nil, fmt.Errorf("invalid position arguments")
 	}
 
-	if s.GetIndexer() == nil {
+	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+	idx := s.GetIndexerForFile(filePath)
+	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	fo := fileops.New(s.config.RootPath, s.GetIndexer(), s.getFileContent, s.psr4Cache)
+	fo := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
 	return fo.RenameNamespace(uri, int(line), int(ch), newNS)
 }
