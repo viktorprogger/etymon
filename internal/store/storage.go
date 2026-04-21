@@ -518,7 +518,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 			}
 
 		case analysis.SymbolKindUsage:
-			// Создаем уникальный ключ для дедупликации
+			// Create unique key for deduplication
 			usageKey := fmt.Sprintf("%s:%d:%d:%d:%d",
 				symbol.FilePath,
 				symbol.Range.StartPoint.Row+1,
@@ -618,7 +618,7 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 	normalized := strings.TrimPrefix(strings.TrimSpace(symbolName), "\\")
 	withLeading := "\\" + normalized
 
-	// Извлекаем короткое имя для поиска
+	// Extract short name for search
 	shortName := normalized
 	if lastBackslash := strings.LastIndex(normalized, "\\"); lastBackslash >= 0 {
 		shortName = normalized[lastBackslash+1:]

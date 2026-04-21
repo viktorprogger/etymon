@@ -1565,12 +1565,12 @@ func FindUseStatementsByNamespace(content []byte, namespace string) [][2]int {
 			return
 		}
 		if n.Kind() == "namespace_use_declaration" {
-			// Получаем полный текст use declaration
+			// Get full text of use declaration
 			r := n.Range()
 			useText := string(content[r.StartByte:r.EndByte])
 
-			// Проверяем, начинается ли use statement с указанного неймспейса
-			// Поддерживаем форматы:
+			// Check if use statement starts with specified namespace
+			// Supported formats:
 			// use App\OldNamespace\ClassName;
 			// use App\OldNamespace\{Class1, Class2};
 			// use App\OldNamespace\ClassName as Alias;

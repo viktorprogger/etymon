@@ -8,7 +8,7 @@ import (
 
 func TestHandlersWithoutIndexer(t *testing.T) {
 	ts := NewTestServer(t)
-	// Не инициализируем indexer - проверяем поведение без него
+	// Don't initialize indexer - test behavior without it
 
 	uri := protocol.DocumentUri("file:///test.php")
 	content := "<?php\nclass Test {}\n"
@@ -95,7 +95,7 @@ func TestHandlersWithoutIndexer(t *testing.T) {
 
 func TestGetIndexerForFileLogging(t *testing.T) {
 	ts := NewTestServer(t)
-	// Не инициализируем indexer
+	// Don't initialize indexer
 
 	filePath := "/test/path.php"
 	idx := ts.Server.GetIndexerForFile(filePath)
@@ -103,6 +103,6 @@ func TestGetIndexerForFileLogging(t *testing.T) {
 	if idx != nil {
 		t.Error("expected nil indexer when not initialized")
 	}
-	// Логирование проверяется визуально в тестовом выводе или через mock logger
-	// В реальном проекте можно добавить mock logger для проверки
+	// Logging is checked visually in test output or via mock logger
+	// In a real project, you can add a mock logger for verification
 }
