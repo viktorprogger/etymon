@@ -39,12 +39,12 @@ import (
 
 const (
 	// LSP commands sent to the client to trigger user-facing operations.
-	MoveClassClientCommand        = "php-etymon.moveClass"
-	RenameNamespaceClientCommand  = "php-etymon.renameNamespace"
+	MoveClassClientCommand       = "php-etymon.moveClass"
+	RenameNamespaceClientCommand = "php-etymon.renameNamespace"
 
 	// Internal code-action discriminators used in code action data payloads.
-	internalMoveClassAction        = "php-etymon.internal.moveClass"
-	internalRenameNamespaceAction  = "php-etymon.internal.renameNamespace"
+	internalMoveClassAction       = "php-etymon.internal.moveClass"
+	internalRenameNamespaceAction = "php-etymon.internal.renameNamespace"
 
 	// LSP execute-command identifiers.
 	ReindexCommand          = "php-etymon.internal.reindexProject"
@@ -102,6 +102,10 @@ func (s *Server) GetIndexer() *indexer.Indexer {
 	}
 	indexers := s.indexerManager.GetAllIndexers()
 	if len(indexers) == 0 {
+		return nil
+	}
+	if len(indexers) > 1 {
+		logger.Warn("GetIndexer() called with multiple indexers, use GetIndexerForFile() instead", "count", len(indexers))
 		return nil
 	}
 	return indexers[0]

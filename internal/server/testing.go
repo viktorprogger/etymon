@@ -69,8 +69,7 @@ func (ts *TestServer) InitIndexer() *indexer.Indexer {
 	return indexers[0]
 }
 
-func (ts *TestServer) StartIndexer() {
-	idx := ts.GetIndexer()
+func (ts *TestServer) StartIndexer(idx *indexer.Indexer) {
 	if idx == nil {
 		ts.t.Fatal("Indexer not initialized")
 	}
