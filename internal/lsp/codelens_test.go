@@ -10,14 +10,16 @@ import (
 )
 
 func TestBuildCodeLens_NilIndexer(t *testing.T) {
-	_, err := BuildCodeLens(nil, "/tmp/test.php", []byte("<?php ?>"))
+	cache := NewCodeLensCache()
+	_, err := BuildCodeLens(cache, nil, "/tmp/test.php", []byte("<?php ?>"))
 	if err == nil {
 		t.Fatalf("expected error when indexer is nil")
 	}
 }
 
 func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
-	ClearCodeLensCache()
+	cache := NewCodeLensCache()
+	defer cache.Clear()
 
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "test.db")
@@ -62,7 +64,7 @@ func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
 		t.Fatalf("flush: %v", err)
 	}
 
-	lenses1, err := BuildCodeLens(idx, childPath, child)
+	lenses1, err := BuildCodeLens(cache, idx, childPath, child)
 	if err != nil {
 		t.Fatalf("BuildCodeLens error: %v", err)
 	}
@@ -90,7 +92,7 @@ func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
 	}
 
 	// Ensure we cache by calling again; result should be identical in length.
-	lenses2, err := BuildCodeLens(idx, childPath, child)
+	lenses2, err := BuildCodeLens(cache, idx, childPath, child)
 	if err != nil {
 		t.Fatalf("BuildCodeLens(2) error: %v", err)
 	}
@@ -98,8 +100,8 @@ func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
 		t.Fatalf("expected cached lenses count %d, got %d", len(lenses1), len(lenses2))
 	}
 
-	InvalidateCodeLensCache(childPath)
-	lenses3, err := BuildCodeLens(idx, childPath, child)
+	cache.Invalidate(childPath)
+	lenses3, err := BuildCodeLens(cache, idx, childPath, child)
 	if err != nil {
 		t.Fatalf("BuildCodeLens(3) error: %v", err)
 	}
@@ -109,6 +111,7 @@ func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
 }
 
 func TestBuildCodeLens_IgnoresNonSymbolNodes(t *testing.T) {
+	cache := NewCodeLensCache()
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "test.db")
 
@@ -131,7 +134,7 @@ func TestBuildCodeLens_IgnoresNonSymbolNodes(t *testing.T) {
 		t.Fatalf("reindex: %v", err)
 	}
 
-	lenses, err := BuildCodeLens(idx, path, src)
+	lenses, err := BuildCodeLens(cache, idx, path, src)
 	if err != nil {
 		t.Fatalf("BuildCodeLens error: %v", err)
 	}

@@ -7,7 +7,7 @@ import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
 
-func storeTestEntry(path string, ttl time.Duration) *codeLensCacheEntry {
+func storeTestEntry(cache *CodeLensCache, path string, ttl time.Duration) *codeLensCacheEntry {
 	testLenses := []protocol.CodeLens{
 		{
 			Range: protocol.Range{
@@ -18,28 +18,29 @@ func storeTestEntry(path string, ttl time.Duration) *codeLensCacheEntry {
 	}
 	entry := &codeLensCacheEntry{lenses: testLenses}
 	entry.timer = time.AfterFunc(ttl, func() {
-		codeLensCacheMu.Lock()
-		defer codeLensCacheMu.Unlock()
-		delete(codeLensCache, path)
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		delete(cache.cache, path)
 	})
-	codeLensCacheMu.Lock()
-	codeLensCache[path] = entry
-	codeLensCacheMu.Unlock()
+	cache.mu.Lock()
+	cache.cache[path] = entry
+	cache.mu.Unlock()
 	return entry
 }
 
 func TestCodeLensCache(t *testing.T) {
 	testPath := "/test/file.php"
+	cache := NewCodeLensCache()
 
 	t.Run("cache stores and retrieves entries", func(t *testing.T) {
-		InvalidateCodeLensCache(testPath)
+		cache.Invalidate(testPath)
 
-		original := storeTestEntry(testPath, 10*time.Minute)
-		defer InvalidateCodeLensCache(testPath)
+		original := storeTestEntry(cache, testPath, 10*time.Minute)
+		defer cache.Invalidate(testPath)
 
-		codeLensCacheMu.Lock()
-		cached, ok := codeLensCache[testPath]
-		codeLensCacheMu.Unlock()
+		cache.mu.Lock()
+		cached, ok := cache.cache[testPath]
+		cache.mu.Unlock()
 		if !ok || cached == nil {
 			t.Fatal("Expected cache entry to exist")
 		}
@@ -49,83 +50,83 @@ func TestCodeLensCache(t *testing.T) {
 	})
 
 	t.Run("timer evicts entry after expiration", func(t *testing.T) {
-		InvalidateCodeLensCache(testPath)
+		cache.Invalidate(testPath)
 
-		storeTestEntry(testPath, 50*time.Millisecond)
+		storeTestEntry(cache, testPath, 50*time.Millisecond)
 
-		codeLensCacheMu.Lock()
-		_, ok := codeLensCache[testPath]
-		codeLensCacheMu.Unlock()
+		cache.mu.Lock()
+		_, ok := cache.cache[testPath]
+		cache.mu.Unlock()
 		if !ok {
 			t.Fatal("Expected cache entry to exist immediately after creation")
 		}
 
 		time.Sleep(100 * time.Millisecond)
 
-		codeLensCacheMu.Lock()
-		_, ok = codeLensCache[testPath]
-		codeLensCacheMu.Unlock()
+		cache.mu.Lock()
+		_, ok = cache.cache[testPath]
+		cache.mu.Unlock()
 		if ok {
 			t.Error("Expected cache entry to be evicted by timer")
 		}
 	})
 
 	t.Run("timer resets on access", func(t *testing.T) {
-		InvalidateCodeLensCache(testPath)
+		cache.Invalidate(testPath)
 
-		entry := storeTestEntry(testPath, 80*time.Millisecond)
+		entry := storeTestEntry(cache, testPath, 80*time.Millisecond)
 
 		time.Sleep(50 * time.Millisecond)
 
 		entry.timer.Stop()
 		entry.timer = time.AfterFunc(80*time.Millisecond, func() {
-			codeLensCacheMu.Lock()
-			defer codeLensCacheMu.Unlock()
-			delete(codeLensCache, testPath)
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			delete(cache.cache, testPath)
 		})
 
 		time.Sleep(50 * time.Millisecond)
 
-		codeLensCacheMu.Lock()
-		_, ok := codeLensCache[testPath]
-		codeLensCacheMu.Unlock()
+		cache.mu.Lock()
+		_, ok := cache.cache[testPath]
+		cache.mu.Unlock()
 		if !ok {
 			t.Error("Expected cache entry to still exist after timer reset")
 		}
 
 		time.Sleep(100 * time.Millisecond)
 
-		codeLensCacheMu.Lock()
-		_, ok = codeLensCache[testPath]
-		codeLensCacheMu.Unlock()
+		cache.mu.Lock()
+		_, ok = cache.cache[testPath]
+		cache.mu.Unlock()
 		if ok {
 			t.Error("Expected cache entry to be evicted after reset timer expired")
 		}
 	})
 
-	t.Run("InvalidateCodeLensCache removes entry and stops timer", func(t *testing.T) {
-		InvalidateCodeLensCache(testPath)
+	t.Run("Invalidate removes entry and stops timer", func(t *testing.T) {
+		cache.Invalidate(testPath)
 
-		storeTestEntry(testPath, 10*time.Minute)
+		storeTestEntry(cache, testPath, 10*time.Minute)
 
-		codeLensCacheMu.Lock()
-		_, ok := codeLensCache[testPath]
-		codeLensCacheMu.Unlock()
+		cache.mu.Lock()
+		_, ok := cache.cache[testPath]
+		cache.mu.Unlock()
 		if !ok {
 			t.Fatal("Expected cache entry to exist before invalidation")
 		}
 
-		InvalidateCodeLensCache(testPath)
+		cache.Invalidate(testPath)
 
-		codeLensCacheMu.Lock()
-		_, ok = codeLensCache[testPath]
-		codeLensCacheMu.Unlock()
+		cache.mu.Lock()
+		_, ok = cache.cache[testPath]
+		cache.mu.Unlock()
 		if ok {
 			t.Error("Expected cache entry to be removed after invalidation")
 		}
 	})
 
-	t.Run("InvalidateCodeLensCache is safe for missing entries", func(t *testing.T) {
-		InvalidateCodeLensCache("/nonexistent/file.php")
+	t.Run("Invalidate is safe for missing entries", func(t *testing.T) {
+		cache.Invalidate("/nonexistent/file.php")
 	})
 }

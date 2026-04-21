@@ -52,7 +52,7 @@ func (s *Server) HandleDidSave(ctx *glsp.Context, params *protocol.DidSaveTextDo
 				logger.Error("failed to flush indexer", "path", filePath, "error", err)
 			}
 
-			lsp.InvalidateDependentCodeLensCache(idx, filePath)
+			lsp.InvalidateDependentCodeLensCache(s.codeLensCache, idx, filePath)
 		}()
 	}
 
@@ -68,7 +68,7 @@ func (s *Server) HandleDidClose(ctx *glsp.Context, params *protocol.DidCloseText
 		return nil
 	}
 
-	lsp.InvalidateCodeLensCache(filePath)
+	s.codeLensCache.Invalidate(filePath)
 	return nil
 }
 
@@ -91,7 +91,7 @@ func (s *Server) HandleCodeLens(ctx *glsp.Context, params *protocol.CodeLensPara
 		return nil, nil
 	}
 
-	result, err := lsp.BuildCodeLens(idx, filePath, content)
+	result, err := lsp.BuildCodeLens(s.codeLensCache, idx, filePath, content)
 	logger.Debug("code lens built", "file", filePath, "count", len(result), "durationMs", time.Since(start).Milliseconds())
 	return result, err
 }

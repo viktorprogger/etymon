@@ -34,6 +34,7 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/lsp"
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
@@ -60,13 +61,15 @@ type Server struct {
 	ctx            *glsp.Context
 	mu             sync.RWMutex
 	psr4Cache      *fileops.PSR4Cache
+	codeLensCache  *lsp.CodeLensCache
 }
 
 func New(cfg *config.Config) *Server {
 	return &Server{
-		config:    cfg,
-		docMgr:    NewDocumentManager(),
-		psr4Cache: fileops.NewPSR4Cache(),
+		config:        cfg,
+		docMgr:        NewDocumentManager(),
+		psr4Cache:     fileops.NewPSR4Cache(),
+		codeLensCache: lsp.NewCodeLensCache(),
 	}
 }
 

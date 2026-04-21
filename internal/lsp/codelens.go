@@ -22,25 +22,43 @@ type codeLensCacheEntry struct {
 	timer  *time.Timer
 }
 
-var (
-	codeLensCacheMu sync.Mutex
-	codeLensCache   = map[string]*codeLensCacheEntry{}
-)
+type CodeLensCache struct {
+	mu    sync.Mutex
+	cache map[string]*codeLensCacheEntry
+}
 
-func ClearCodeLensCache() {
-	codeLensCacheMu.Lock()
-	defer codeLensCacheMu.Unlock()
-
-	for k, entry := range codeLensCache {
-		if entry != nil && entry.timer != nil {
-			entry.timer.Stop()
-		}
-		delete(codeLensCache, k)
+func NewCodeLensCache() *CodeLensCache {
+	return &CodeLensCache{
+		cache: make(map[string]*codeLensCacheEntry),
 	}
 }
 
-func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
-	InvalidateCodeLensCache(docPath)
+func (c *CodeLensCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for k, entry := range c.cache {
+		if entry != nil && entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(c.cache, k)
+	}
+}
+
+func (c *CodeLensCache) Invalidate(docPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if entry, ok := c.cache[docPath]; ok {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(c.cache, docPath)
+	}
+}
+
+func InvalidateDependentCodeLensCache(cache *CodeLensCache, idx *indexer.Indexer, docPath string) {
+	cache.Invalidate(docPath)
 
 	if idx == nil {
 		return
@@ -105,61 +123,55 @@ func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
 				continue
 			}
 			seen[dep.FilePath] = struct{}{}
-			InvalidateCodeLensCache(dep.FilePath)
+			cache.Invalidate(dep.FilePath)
 		}
 	}
 
 	// Invalidate code lens for definition files of all symbols used in the changed file.
 	// This ensures that when a consumer file changes, the definition file's code lens
-	// (which shows usage counts/locations) is also refreshed.
+	// (e.g., "implements" lens) is updated.
 	usages, err := idx.FindUsagesByFile(docPath)
 	if err != nil {
 		logger.Error("failed to find usages for cache invalidation", "path", docPath, "error", err)
 		return
 	}
-	for _, u := range usages {
-		def, err := idx.FindDefinition(u.SymbolName)
-		if err != nil || def == nil || def.FilePath == docPath {
+	for _, usage := range usages {
+		def, err := idx.FindDefinition(usage.SymbolName)
+		if err != nil {
+			continue
+		}
+		if def == nil {
+			continue
+		}
+		if def.FilePath == docPath {
 			continue
 		}
 		if _, ok := seen[def.FilePath]; ok {
 			continue
 		}
 		seen[def.FilePath] = struct{}{}
-		InvalidateCodeLensCache(def.FilePath)
+		cache.Invalidate(def.FilePath)
 	}
 }
 
-func InvalidateCodeLensCache(docPath string) {
-	codeLensCacheMu.Lock()
-	defer codeLensCacheMu.Unlock()
-
-	if entry, ok := codeLensCache[docPath]; ok {
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		delete(codeLensCache, docPath)
-	}
-}
-
-func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]protocol.CodeLens, error) {
-	codeLensCacheMu.Lock()
-	if entry, ok := codeLensCache[docPath]; ok {
+func BuildCodeLens(cache *CodeLensCache, idx *indexer.Indexer, docPath string, content []byte) ([]protocol.CodeLens, error) {
+	cache.mu.Lock()
+	if entry, ok := cache.cache[docPath]; ok {
 		if entry.timer != nil {
 			entry.timer.Stop()
 		}
 		entry.timer = time.AfterFunc(codeLensCacheTTL, func() {
-			codeLensCacheMu.Lock()
-			defer codeLensCacheMu.Unlock()
-			if cur, ok := codeLensCache[docPath]; ok && cur == entry {
-				delete(codeLensCache, docPath)
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			if cur, ok := cache.cache[docPath]; ok && cur == entry {
+				delete(cache.cache, docPath)
 			}
 		})
 		lenses := entry.lenses
-		codeLensCacheMu.Unlock()
+		cache.mu.Unlock()
 		return lenses, nil
 	}
-	codeLensCacheMu.Unlock()
+	cache.mu.Unlock()
 
 	if idx == nil {
 		return nil, fmt.Errorf("indexer is nil")
@@ -266,23 +278,23 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 		})
 	}
 
-	codeLensCacheMu.Lock()
-	if old, ok := codeLensCache[docPath]; ok {
+	cache.mu.Lock()
+	if old, ok := cache.cache[docPath]; ok {
 		if old.timer != nil {
 			old.timer.Stop()
 		}
-		delete(codeLensCache, docPath)
+		delete(cache.cache, docPath)
 	}
 	entry := &codeLensCacheEntry{lenses: lenses}
 	entry.timer = time.AfterFunc(codeLensCacheTTL, func() {
-		codeLensCacheMu.Lock()
-		defer codeLensCacheMu.Unlock()
-		if cur, ok := codeLensCache[docPath]; ok && cur == entry {
-			delete(codeLensCache, docPath)
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if cur, ok := cache.cache[docPath]; ok && cur == entry {
+			delete(cache.cache, docPath)
 		}
 	})
-	codeLensCache[docPath] = entry
-	codeLensCacheMu.Unlock()
+	cache.cache[docPath] = entry
+	cache.mu.Unlock()
 
 	return lenses, nil
 }
