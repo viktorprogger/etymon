@@ -39,17 +39,23 @@ type PerformanceMetrics struct {
 	Additional   map[string]interface{} `json:"additional,omitempty"`
 }
 
-// NewPerformanceMetrics creates a new metrics collector for an operation
-func NewPerformanceMetrics(operation string) *PerformanceMetrics {
-	var memBefore runtime.MemStats
-	runtime.ReadMemStats(&memBefore)
+func perfMetricsEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("PHP_LSP_PROFILE")))
+	return v == "1" || v == "true" || v == "yes"
+}
 
-	return &PerformanceMetrics{
-		Operation:    operation,
-		StartTime:    time.Now(),
-		MemoryBefore: memBefore,
-		Additional:   make(map[string]interface{}),
+// NewPerformanceMetrics creates a new metrics collector for an operation.
+// Memory stats are only collected when PHP_LSP_PROFILE=true to avoid stop-the-world pauses.
+func NewPerformanceMetrics(operation string) *PerformanceMetrics {
+	pm := &PerformanceMetrics{
+		Operation:  operation,
+		StartTime:  time.Now(),
+		Additional: make(map[string]interface{}),
 	}
+	if perfMetricsEnabled() {
+		runtime.ReadMemStats(&pm.MemoryBefore)
+	}
+	return pm
 }
 
 // Finish marks the operation as completed and calculates final metrics
@@ -57,14 +63,13 @@ func (pm *PerformanceMetrics) Finish() {
 	pm.EndTime = time.Now()
 	pm.Duration = pm.EndTime.Sub(pm.StartTime)
 
-	var memAfter runtime.MemStats
-	runtime.ReadMemStats(&memAfter)
-	pm.MemoryAfter = memAfter
-
-	if memAfter.Alloc > pm.MemoryBefore.Alloc {
-		pm.MemoryUsed = memAfter.Alloc - pm.MemoryBefore.Alloc
-	} else {
-		pm.MemoryUsed = 0
+	if perfMetricsEnabled() {
+		var memAfter runtime.MemStats
+		runtime.ReadMemStats(&memAfter)
+		pm.MemoryAfter = memAfter
+		if memAfter.Alloc > pm.MemoryBefore.Alloc {
+			pm.MemoryUsed = memAfter.Alloc - pm.MemoryBefore.Alloc
+		}
 	}
 }
 

@@ -3,7 +3,6 @@ package lsp
 import (
 	"context"
 	"fmt"
-	"log"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,6 +10,7 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
@@ -48,7 +48,7 @@ func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
 
 	symbols, err := idx.FindSymbolsByFile(docPath)
 	if err != nil {
-		log.Printf("Failed to find symbols for cache invalidation in %s: %v", docPath, err)
+		logger.Error("failed to find symbols for cache invalidation", "path", docPath, "error", err)
 		return
 	}
 
@@ -114,7 +114,7 @@ func InvalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
 	// (which shows usage counts/locations) is also refreshed.
 	usages, err := idx.FindUsagesByFile(docPath)
 	if err != nil {
-		log.Printf("Failed to find usages for cache invalidation in %s: %v", docPath, err)
+		logger.Error("failed to find usages for cache invalidation", "path", docPath, "error", err)
 		return
 	}
 	for _, u := range usages {
@@ -167,7 +167,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 
 	doc, err := analysis.Parse(context.Background(), content, docPath)
 	if err != nil {
-		log.Printf("Failed to parse file for code lens: %v", err)
+		logger.Error("failed to parse file for code lens", "error", err)
 		return nil, nil
 	}
 	if doc.Tree != nil {
@@ -176,7 +176,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 
 	symbols, err := analysis.ExtractSymbols(doc)
 	if err != nil {
-		log.Printf("Failed to extract symbols for code lens: %v", err)
+		logger.Error("failed to extract symbols for code lens", "error", err)
 		return nil, nil
 	}
 
@@ -220,7 +220,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 
 		refs, err := idx.FindReferences(sym.Name)
 		if err != nil {
-			log.Printf("Failed to find references for %s: %v", sym.Name, err)
+			logger.Error("failed to find references", "symbol", sym.Name, "error", err)
 			continue
 		}
 
@@ -396,7 +396,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		// Find parent classes
 		parents, err := idx.FindParents(cleanParentName)
 		if err != nil {
-			log.Printf("buildExtendsLens: FindParents error for %s: %v", cleanParentName, err)
+			logger.Error("buildExtendsLens: FindParents error", "symbol", cleanParentName, "error", err)
 			return nil
 		}
 
@@ -512,7 +512,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 
 	parents, err := idx.FindParents(symbolName)
 	if err != nil {
-		log.Printf("buildExtendsLens: FindParents error for %s: %v", symbolName, err)
+		logger.Error("buildExtendsLens: FindParents error", "symbol", symbolName, "error", err)
 		return nil
 	}
 

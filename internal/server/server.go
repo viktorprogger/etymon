@@ -113,7 +113,11 @@ func (s *Server) GetIndexerForFile(filePath string) *indexer.Indexer {
 	if s.indexerManager == nil {
 		return nil
 	}
-	return s.indexerManager.GetIndexerForFile(filePath)
+	idx := s.indexerManager.GetIndexerForFile(filePath)
+	if idx == nil {
+		logger.Warn("no indexer found for file", "path", filePath, "roots", s.indexerManager.GetRoots())
+	}
+	return idx
 }
 
 func (s *Server) getFileContent(filePath string) ([]byte, error) {

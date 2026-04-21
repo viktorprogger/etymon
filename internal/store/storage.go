@@ -4,12 +4,12 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
@@ -271,7 +271,7 @@ func (s *Storage) DropIndexes() error {
 	}
 	// Force WAL checkpoint after dropping indexes to prevent WAL growth
 	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		log.Printf("Warning: failed to checkpoint WAL after dropping indexes: %v", err)
+		logger.Warn("failed to checkpoint WAL after dropping indexes", "error", err)
 	}
 	return nil
 }
@@ -347,7 +347,7 @@ func (s *Storage) CreateIndexes() error {
 	}
 	// Force WAL checkpoint after creating indexes to prevent WAL growth
 	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		log.Printf("Warning: failed to checkpoint WAL after creating indexes: %v", err)
+		logger.Warn("failed to checkpoint WAL after creating indexes", "error", err)
 	}
 	return nil
 }
@@ -366,14 +366,14 @@ func (s *Storage) initSchema() error {
 
 	// Try to set WAL mode, with fallback if database is locked
 	if _, err := s.db.Exec("PRAGMA journal_mode = WAL"); err != nil {
-		log.Printf("Warning: failed to set WAL mode, trying checkpoint: %v", err)
+		logger.Warn("failed to set WAL mode, trying checkpoint", "error", err)
 		// Try to checkpoint and reset WAL
 		if _, err2 := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err2 != nil {
-			log.Printf("Warning: failed to checkpoint WAL: %v", err2)
+			logger.Warn("failed to checkpoint WAL", "error", err2)
 		}
 		// Try WAL mode again
 		if _, err3 := s.db.Exec("PRAGMA journal_mode = WAL"); err3 != nil {
-			log.Printf("Warning: failed to set WAL mode after checkpoint, continuing without WAL: %v", err3)
+			logger.Warn("failed to set WAL mode after checkpoint, continuing without WAL", "error", err3)
 		}
 	}
 
@@ -466,7 +466,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 	var inheritanceArgs []any
 	var implementationArgs []any
 
-	// Используем map для дедупликации usage
+	// Use a map for usage deduplication
 	usageKeySet := make(map[string]bool)
 
 	flush := func() error {
@@ -487,7 +487,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		usageArgs = usageArgs[:0]
 		inheritanceArgs = inheritanceArgs[:0]
 		implementationArgs = implementationArgs[:0]
-		// Очищаем set для следующего батча
+		// Clear the set for the next batch
 		for k := range usageKeySet {
 			delete(usageKeySet, k)
 		}
