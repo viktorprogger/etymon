@@ -1,33 +1,33 @@
 CREATE TABLE IF NOT EXISTS symbols (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,       -- Например: "User" или "App\Models\User"
+    name TEXT NOT NULL,       -- e.g. "User" or "App\Models\User"
     kind TEXT NOT NULL,       -- "class", "method", "interface", "property"
     file_path TEXT NOT NULL,
     line INTEGER,
     col INTEGER,
     end_line INTEGER,
     end_col INTEGER,
-    parent_name TEXT,         -- Для методов и свойств
+    parent_name TEXT,         -- For methods and properties
     UNIQUE(name, kind, file_path, line, col)
 );
 
--- Таблица наследования (критична для Inheritance/Implementation)
+-- Inheritance table (required for Inheritance/Implementation lookups)
 CREATE TABLE IF NOT EXISTS inheritance (
-    child_name TEXT NOT NULL, -- Кто наследует (FQCN)
-    parent_name TEXT NOT NULL, -- Кого наследует (FQCN)
+    child_name TEXT NOT NULL,  -- Who inherits (FQCN)
+    parent_name TEXT NOT NULL, -- Who is inherited (FQCN)
     PRIMARY KEY(child_name, parent_name)
 );
 
--- Таблица реализаций интерфейсов
+-- Interface implementation table
 CREATE TABLE IF NOT EXISTS implementations (
-    class_name TEXT NOT NULL,    -- Кто реализует (FQCN)
-    interface_name TEXT NOT NULL, -- Какой интерфейс (FQCN)
+    class_name TEXT NOT NULL,     -- Who implements (FQCN)
+    interface_name TEXT NOT NULL, -- Which interface (FQCN)
     PRIMARY KEY(class_name, interface_name)
 );
 
--- Таблица использований символов (для references)
+-- Symbol usages table (for references)
 CREATE TABLE IF NOT EXISTS usages (
-    symbol_name TEXT NOT NULL,   -- Какой символ используется
+    symbol_name TEXT NOT NULL,   -- Which symbol is used
     file_path TEXT NOT NULL,
     line INTEGER,
     col INTEGER,
