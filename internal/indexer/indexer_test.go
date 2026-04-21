@@ -48,14 +48,14 @@ func TestParseSkipPathSubstrings(t *testing.T) {
 }
 
 func TestShouldIgnoreFilePath(t *testing.T) {
-	t.Setenv("PHP_LSP_SKIP_PATH_SUBSTRINGS", "tcpdf/fonts,custom_data")
-	if !shouldIgnoreFilePath("/a/b/TCPDF/FONTS/cid0cs.php") {
+	skips := []string{"tcpdf/fonts", "custom_data"}
+	if !shouldIgnoreFilePath("/a/b/TCPDF/FONTS/cid0cs.php", skips) {
 		t.Fatalf("expected path to be ignored")
 	}
-	if !shouldIgnoreFilePath("/x/custom_data/dev/file.php") {
+	if !shouldIgnoreFilePath("/x/custom_data/dev/file.php", skips) {
 		t.Fatalf("expected path to be ignored")
 	}
-	if shouldIgnoreFilePath("/x/app/src/Controller.php") {
+	if shouldIgnoreFilePath("/x/app/src/Controller.php", skips) {
 		t.Fatalf("expected path to not be ignored")
 	}
 }
