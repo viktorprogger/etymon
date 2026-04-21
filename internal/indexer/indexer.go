@@ -28,7 +28,7 @@ type Indexer struct {
 	scanWg            sync.WaitGroup
 	checkWg           sync.WaitGroup
 	mu                sync.RWMutex
-	indexedFiles      map[string]bool
+	indexedFiles      map[string]struct{}
 	profile           bool
 	profileStats      profilingStats
 	batchMu           sync.Mutex
@@ -253,7 +253,7 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		workers:           workers,
 		ctx:               ctx,
 		cancel:            cancel,
-		indexedFiles:      make(map[string]bool),
+		indexedFiles:      make(map[string]struct{}),
 		profile:           parseProfileEnabled(),
 		batchSize:         parseBatchSize(),
 		startupProgressCb: config.StartupProgressCallback,
@@ -309,7 +309,7 @@ func (i *Indexer) Start() error {
 	logger.Info("starting indexer", "workers", i.workers, "path", i.rootPath)
 
 	i.mu.Lock()
-	i.indexedFiles = make(map[string]bool)
+	i.indexedFiles = make(map[string]struct{})
 	i.mu.Unlock()
 
 	i.statChan = make(chan fileWithStat, 1000)
@@ -438,7 +438,7 @@ func (i *Indexer) checkFilesUpToDate() {
 			f := batchPaths[idx]
 			if upToDateMap[f.path] {
 				i.mu.Lock()
-				i.indexedFiles[f.path] = true
+				i.indexedFiles[f.path] = struct{}{}
 				i.mu.Unlock()
 				atomic.AddInt64(&i.filesUpToDate, 1)
 				i.reportStartupProgress(f.path)
@@ -476,7 +476,7 @@ func (i *Indexer) checkFilesUpToDate() {
 				logger.Error("failed to batch clear ignored file symbols", "error", err)
 			}
 			i.mu.Lock()
-			i.indexedFiles[st.path] = true
+			i.indexedFiles[st.path] = struct{}{}
 			i.mu.Unlock()
 			i.reportStartupProgress(st.path)
 			continue
@@ -642,7 +642,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 			return fmt.Errorf("failed to batch clear ignored file symbols: %w", err)
 		}
 		i.mu.Lock()
-		i.indexedFiles[filePath] = true
+		i.indexedFiles[filePath] = struct{}{}
 		i.mu.Unlock()
 		if i.profile {
 			atomic.AddInt64(&i.profileStats.filesIgnored, 1)
@@ -701,7 +701,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	}
 
 	i.mu.Lock()
-	i.indexedFiles[filePath] = true
+	i.indexedFiles[filePath] = struct{}{}
 	i.mu.Unlock()
 	atomic.AddInt64(&i.filesIndexed, 1)
 
@@ -809,7 +809,7 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 	}
 
 	i.mu.Lock()
-	i.indexedFiles = make(map[string]bool)
+	i.indexedFiles = make(map[string]struct{})
 	i.mu.Unlock()
 
 	var files []string
@@ -915,7 +915,7 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 		}
 
 		i.mu.Lock()
-		i.indexedFiles[res.filePath] = true
+		i.indexedFiles[res.filePath] = struct{}{}
 		i.mu.Unlock()
 
 		if progressCallback != nil {
