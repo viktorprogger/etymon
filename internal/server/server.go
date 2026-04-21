@@ -94,23 +94,6 @@ func (s *Server) GetIndexerManager() *indexer.Manager {
 	return s.indexerManager
 }
 
-func (s *Server) GetIndexer() *indexer.Indexer {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.indexerManager == nil {
-		return nil
-	}
-	indexers := s.indexerManager.GetAllIndexers()
-	if len(indexers) == 0 {
-		return nil
-	}
-	if len(indexers) > 1 {
-		logger.Warn("GetIndexer() called with multiple indexers, use GetIndexerForFile() instead", "count", len(indexers))
-		return nil
-	}
-	return indexers[0]
-}
-
 func (s *Server) GetIndexerForFile(filePath string) *indexer.Indexer {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

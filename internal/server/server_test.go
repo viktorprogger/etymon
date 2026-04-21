@@ -35,37 +35,6 @@ func TestServerSetGetContext(t *testing.T) {
 	}
 }
 
-func TestServerSetGetIndexer(t *testing.T) {
-	ts := NewTestServer(t)
-
-	idx := ts.InitIndexer()
-	if idx == nil {
-		t.Fatal("Indexer should not be nil")
-	}
-
-	retrieved := ts.GetIndexer()
-	if retrieved != idx {
-		t.Error("Retrieved indexer should match set indexer in single-root mode")
-	}
-}
-
-func TestGetIndexerMultiRoot(t *testing.T) {
-	ts := NewTestServer(t)
-
-	cfg := ts.GetConfig()
-	cfg.WorkspaceRoots = []string{ts.TmpDir(), ts.TmpDir() + "/second"}
-
-	idx := ts.InitIndexer()
-	if idx == nil {
-		t.Fatal("Indexer should not be nil")
-	}
-
-	retrieved := ts.GetIndexer()
-	if retrieved != nil {
-		t.Error("GetIndexer should return nil in multi-root mode")
-	}
-}
-
 func TestDocumentManager(t *testing.T) {
 	ts := NewTestServer(t)
 
