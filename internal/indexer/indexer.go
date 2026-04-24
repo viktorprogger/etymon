@@ -668,7 +668,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	if err != nil {
 		return fmt.Errorf("failed to extract symbols: %w", err)
 	}
-	for _, s := range analysis.ExtractPhpDocUsageSymbols(content) {
+	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
 		s.FilePath = filePath
 		symbols = append(symbols, s)
 	}
@@ -902,6 +902,10 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 	case <-i.ctx.Done():
 		return fmt.Errorf("indexer stopped")
 	default:
+	}
+
+	if progressCallback != nil {
+		progressCallback(total, total, "Indexing completed")
 	}
 
 	logger.Info("full reindex completed", "files", total)

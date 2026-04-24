@@ -61,6 +61,7 @@ type Server struct {
 	mu             sync.RWMutex
 	psr4Cache      *fileops.PSR4Cache
 	codeLensCache  *codeLensCache
+	reindexQueue   *reindexQueue
 }
 
 func New(cfg *config.Config) *Server {
@@ -69,6 +70,7 @@ func New(cfg *config.Config) *Server {
 		docMgr:        NewDocumentManager(),
 		psr4Cache:     fileops.NewPSR4Cache(),
 		codeLensCache: newCodeLensCache(),
+		reindexQueue:  newReindexQueue(),
 	}
 }
 

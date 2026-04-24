@@ -17,11 +17,11 @@ func (s *Server) HandleDidOpen(ctx *glsp.Context, params *protocol.DidOpenTextDo
 	filePath, err := util.URIToPath(params.TextDocument.URI)
 	if err == nil {
 		if idx := s.GetIndexerForFile(filePath); idx != nil {
-			go func() {
+			s.reindexQueue.Submit(filePath, func() {
 				if err := idx.ReindexFile(filePath); err != nil {
 					logger.Error("failed to reindex opened file", "path", filePath, "error", err)
 				}
-			}()
+			})
 		}
 	}
 
@@ -44,7 +44,7 @@ func (s *Server) HandleDidSave(ctx *glsp.Context, params *protocol.DidSaveTextDo
 	}
 
 	if idx := s.GetIndexerForFile(filePath); idx != nil {
-		go func() {
+		s.reindexQueue.Submit(filePath, func() {
 			if err := idx.ReindexFile(filePath); err != nil {
 				logger.Error("failed to reindex file", "path", filePath, "error", err)
 			}
@@ -53,7 +53,7 @@ func (s *Server) HandleDidSave(ctx *glsp.Context, params *protocol.DidSaveTextDo
 			}
 
 			s.invalidateDependentCodeLensCache(idx, filePath)
-		}()
+		})
 	}
 
 	return nil

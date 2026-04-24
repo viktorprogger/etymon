@@ -19,12 +19,16 @@ var phpBuiltinTypes = map[string]bool{
 //  1. Fully-qualified names like \A\Foo or A\Foo\Bar — indexed directly.
 //  2. Short names imported via "use" statements that are only referenced in PHPDoc,
 //     not in code — these are resolved via the file's alias map.
-func ExtractPhpDocUsageSymbols(content []byte) []Symbol {
-	if len(content) == 0 {
+//
+// The doc must already be parsed; this function reuses its AST to extract namespace info
+// without a second parse pass.
+func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
+	if doc == nil || len(doc.Content) == 0 {
 		return nil
 	}
 
-	info := ExtractNamespaceAndAliases(content)
+	content := doc.Content
+	info := buildNamespaceInfoFromDoc(doc)
 	aliases := map[string]string{}
 	if info != nil {
 		for k, v := range info.Aliases {
