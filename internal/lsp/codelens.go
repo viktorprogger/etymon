@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
@@ -15,164 +13,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const codeLensCacheTTL = 10 * time.Minute
-
-type codeLensCacheEntry struct {
-	lenses []protocol.CodeLens
-	timer  *time.Timer
-}
-
-type CodeLensCache struct {
-	mu    sync.Mutex
-	cache map[string]*codeLensCacheEntry
-}
-
-func NewCodeLensCache() *CodeLensCache {
-	return &CodeLensCache{
-		cache: make(map[string]*codeLensCacheEntry),
-	}
-}
-
-func (c *CodeLensCache) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for k, entry := range c.cache {
-		if entry != nil && entry.timer != nil {
-			entry.timer.Stop()
-		}
-		delete(c.cache, k)
-	}
-}
-
-func (c *CodeLensCache) Invalidate(docPath string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if entry, ok := c.cache[docPath]; ok {
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		delete(c.cache, docPath)
-	}
-}
-
-func InvalidateDependentCodeLensCache(cache *CodeLensCache, idx *indexer.Indexer, docPath string) {
-	cache.Invalidate(docPath)
-
-	if idx == nil {
-		return
-	}
-
-	symbols, err := idx.FindSymbolsByFile(docPath)
-	if err != nil {
-		logger.Error("failed to find symbols for cache invalidation", "path", docPath, "error", err)
-		return
-	}
-
-	seen := make(map[string]struct{})
-	for _, sym := range symbols {
-		var dependents []store.SymbolInfo
-
-		// For interfaces - find all implementations
-		if sym.Kind == "interface" {
-			impls, err := idx.FindImplementations(sym.Name)
-			if err == nil {
-				dependents = append(dependents, impls...)
-			}
-		}
-
-		// For classes/traits/interfaces - find direct children
-		children, err := idx.FindChildren(sym.Name)
-		if err == nil {
-			dependents = append(dependents, children...)
-		}
-
-		// For classes/traits - find all classes that extend this symbol
-		if sym.Kind == "class" || sym.Kind == "trait" || sym.Kind == "interface" {
-			// Find all references to this symbol as a parent
-			refs, err := idx.FindReferences(sym.Name)
-			if err == nil {
-				for _, ref := range refs {
-					// Check if the reference is from a class that extends/implements this symbol
-					refSymbols, err := idx.FindSymbolsByFile(ref.FilePath)
-					if err == nil {
-						for _, refSym := range refSymbols {
-							// If this symbol's parent matches our symbol, invalidate its file
-							if refSym.ParentName == sym.Name {
-								dependents = append(dependents, store.SymbolInfo{
-									Name:     refSym.Name,
-									FilePath: ref.FilePath,
-									Line:     ref.Line,
-									Col:      ref.Col,
-									EndLine:  ref.EndLine,
-									EndCol:   ref.EndCol,
-								})
-							}
-						}
-					}
-				}
-			}
-		}
-
-		for _, dep := range dependents {
-			if dep.FilePath == docPath {
-				continue
-			}
-			if _, ok := seen[dep.FilePath]; ok {
-				continue
-			}
-			seen[dep.FilePath] = struct{}{}
-			cache.Invalidate(dep.FilePath)
-		}
-	}
-
-	// Invalidate code lens for definition files of all symbols used in the changed file.
-	// This ensures that when a consumer file changes, the definition file's code lens
-	// (e.g., "implements" lens) is updated.
-	usages, err := idx.FindUsagesByFile(docPath)
-	if err != nil {
-		logger.Error("failed to find usages for cache invalidation", "path", docPath, "error", err)
-		return
-	}
-	for _, usage := range usages {
-		def, err := idx.FindDefinition(usage.SymbolName)
-		if err != nil {
-			continue
-		}
-		if def == nil {
-			continue
-		}
-		if def.FilePath == docPath {
-			continue
-		}
-		if _, ok := seen[def.FilePath]; ok {
-			continue
-		}
-		seen[def.FilePath] = struct{}{}
-		cache.Invalidate(def.FilePath)
-	}
-}
-
-func BuildCodeLens(cache *CodeLensCache, idx *indexer.Indexer, docPath string, content []byte) ([]protocol.CodeLens, error) {
-	cache.mu.Lock()
-	if entry, ok := cache.cache[docPath]; ok {
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		entry.timer = time.AfterFunc(codeLensCacheTTL, func() {
-			cache.mu.Lock()
-			defer cache.mu.Unlock()
-			if cur, ok := cache.cache[docPath]; ok && cur == entry {
-				delete(cache.cache, docPath)
-			}
-		})
-		lenses := entry.lenses
-		cache.mu.Unlock()
-		return lenses, nil
-	}
-	cache.mu.Unlock()
-
+func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]protocol.CodeLens, error) {
 	if idx == nil {
 		return nil, fmt.Errorf("indexer is nil")
 	}
@@ -217,8 +58,16 @@ func BuildCodeLens(cache *CodeLensCache, idx *indexer.Indexer, docPath string, c
 
 		// Add implements lens for methods, properties in classes (not interfaces)
 		if (sym.Kind == analysis.SymbolKindMethod || sym.Kind == analysis.SymbolKindProperty) && sym.ParentName != "" {
-			// Skip if the parent is an interface (interfaces don't implement anything)
-			if !strings.Contains(sym.ParentName, "Interface") {
+			// Resolve the actual parent type to skip interface members correctly.
+			cleanParentName := sym.ParentName
+			if strings.Contains(sym.ParentName, "::") {
+				parts := strings.Split(sym.ParentName, "::")
+				if len(parts) > 0 {
+					cleanParentName = parts[0]
+				}
+			}
+			parentSym, err := idx.FindSymbolByName(cleanParentName)
+			if err == nil && parentSym != nil && parentSym.Kind != "interface" {
 				if implementsLens := buildImplementsLens(idx, sym, lensRange); implementsLens != nil {
 					lenses = append(lenses, *implementsLens)
 				}
@@ -277,24 +126,6 @@ func BuildCodeLens(cache *CodeLensCache, idx *indexer.Indexer, docPath string, c
 			Command: &cmd,
 		})
 	}
-
-	cache.mu.Lock()
-	if old, ok := cache.cache[docPath]; ok {
-		if old.timer != nil {
-			old.timer.Stop()
-		}
-		delete(cache.cache, docPath)
-	}
-	entry := &codeLensCacheEntry{lenses: lenses}
-	entry.timer = time.AfterFunc(codeLensCacheTTL, func() {
-		cache.mu.Lock()
-		defer cache.mu.Unlock()
-		if cur, ok := cache.cache[docPath]; ok && cur == entry {
-			delete(cache.cache, docPath)
-		}
-	})
-	cache.cache[docPath] = entry
-	cache.mu.Unlock()
 
 	return lenses, nil
 }
@@ -373,7 +204,6 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 				Range:   lensRange,
 				Command: &cmd,
 			}
-		} else {
 		}
 	}
 

@@ -10,17 +10,13 @@ import (
 )
 
 func TestBuildCodeLens_NilIndexer(t *testing.T) {
-	cache := NewCodeLensCache()
-	_, err := BuildCodeLens(cache, nil, "/tmp/test.php", []byte("<?php ?>"))
+	_, err := BuildCodeLens(nil, "/tmp/test.php", []byte("<?php ?>"))
 	if err == nil {
 		t.Fatalf("expected error when indexer is nil")
 	}
 }
 
-func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
-	cache := NewCodeLensCache()
-	defer cache.Clear()
-
+func TestBuildCodeLens_WithRealIndexer_IncludesLenses(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "test.db")
 
@@ -64,16 +60,16 @@ func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
 		t.Fatalf("flush: %v", err)
 	}
 
-	lenses1, err := BuildCodeLens(cache, idx, childPath, child)
+	lenses, err := BuildCodeLens(idx, childPath, child)
 	if err != nil {
 		t.Fatalf("BuildCodeLens error: %v", err)
 	}
-	if len(lenses1) == 0 {
+	if len(lenses) == 0 {
 		t.Fatalf("expected at least one code lens")
 	}
 
 	seen := map[string]bool{"extends": false, "implements": false}
-	for _, l := range lenses1 {
+	for _, l := range lenses {
 		if l.Command == nil {
 			continue
 		}
@@ -90,28 +86,104 @@ func TestBuildCodeLens_WithRealIndexer_IncludesLensesAndCaches(t *testing.T) {
 	if !seen["implements"] {
 		t.Fatalf("expected an implements code lens")
 	}
+}
 
-	// Ensure we cache by calling again; result should be identical in length.
-	lenses2, err := BuildCodeLens(cache, idx, childPath, child)
+// TestBuildCodeLens_ClassNamedInterface_GetsImplementsLens is a regression test for a false
+// negative: a class whose name contains "Interface" (e.g. InterfaceMapper) must still receive
+// an "implements" code lens when it implements an interface.
+func TestBuildCodeLens_ClassNamedInterface_GetsImplementsLens(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "test.db")
+
+	idx, err := indexer.NewIndexer(indexer.IndexerConfig{RootPath: root, DBPath: dbPath})
 	if err != nil {
-		t.Fatalf("BuildCodeLens(2) error: %v", err)
+		t.Fatalf("failed to create indexer: %v", err)
 	}
-	if len(lenses2) != len(lenses1) {
-		t.Fatalf("expected cached lenses count %d, got %d", len(lenses1), len(lenses2))
+	defer idx.Stop()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
 	}
 
-	cache.Invalidate(childPath)
-	lenses3, err := BuildCodeLens(cache, idx, childPath, child)
-	if err != nil {
-		t.Fatalf("BuildCodeLens(3) error: %v", err)
+	ifacePath := filepath.Join(root, "Countable.php")
+	classPath := filepath.Join(root, "InterfaceMapper.php")
+
+	iface := []byte("<?php\nnamespace App;\ninterface Countable { public function count(): int; }\n")
+	// Class name deliberately contains "Interface" to trigger the old broken heuristic.
+	class := []byte("<?php\nnamespace App;\nclass InterfaceMapper implements Countable { public function count(): int { return 0; } }\n")
+
+	if err := os.WriteFile(ifacePath, iface, 0o644); err != nil {
+		t.Fatalf("write iface: %v", err)
 	}
-	if len(lenses3) == 0 {
-		t.Fatalf("expected lenses after invalidation")
+	if err := os.WriteFile(classPath, class, 0o644); err != nil {
+		t.Fatalf("write class: %v", err)
+	}
+	if err := idx.ReindexFile(ifacePath); err != nil {
+		t.Fatalf("reindex iface: %v", err)
+	}
+	if err := idx.ReindexFile(classPath); err != nil {
+		t.Fatalf("reindex class: %v", err)
+	}
+	if err := idx.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	lenses, err := BuildCodeLens(idx, classPath, class)
+	if err != nil {
+		t.Fatalf("BuildCodeLens error: %v", err)
+	}
+
+	for _, l := range lenses {
+		if l.Command != nil && l.Command.Title == "implements" {
+			return // found — test passes
+		}
+	}
+	t.Fatalf("expected an 'implements' code lens for InterfaceMapper.count(), got lenses: %v", lenses)
+}
+
+// TestBuildCodeLens_InterfaceMethod_NoImplementsLens is a regression test for a false
+// positive: a method defined inside an interface must NOT receive an "implements" code lens,
+// regardless of whether the interface name contains the word "Interface".
+func TestBuildCodeLens_InterfaceMethod_NoImplementsLens(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "test.db")
+
+	idx, err := indexer.NewIndexer(indexer.IndexerConfig{RootPath: root, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("failed to create indexer: %v", err)
+	}
+	defer idx.Stop()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+
+	// Interface name intentionally does NOT contain "Interface" so the old heuristic
+	// would have passed the check and attempted to build an implements lens.
+	ifacePath := filepath.Join(root, "Serializable.php")
+	iface := []byte("<?php\nnamespace App;\ninterface Serializable { public function serialize(): string; }\n")
+
+	if err := os.WriteFile(ifacePath, iface, 0o644); err != nil {
+		t.Fatalf("write iface: %v", err)
+	}
+	if err := idx.ReindexFile(ifacePath); err != nil {
+		t.Fatalf("reindex iface: %v", err)
+	}
+	if err := idx.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	lenses, err := BuildCodeLens(idx, ifacePath, iface)
+	if err != nil {
+		t.Fatalf("BuildCodeLens error: %v", err)
+	}
+
+	for _, l := range lenses {
+		if l.Command != nil && l.Command.Title == "implements" {
+			t.Fatalf("unexpected 'implements' code lens on interface method Serializable.serialize()")
+		}
 	}
 }
 
 func TestBuildCodeLens_IgnoresNonSymbolNodes(t *testing.T) {
-	cache := NewCodeLensCache()
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "test.db")
 
@@ -134,7 +206,7 @@ func TestBuildCodeLens_IgnoresNonSymbolNodes(t *testing.T) {
 		t.Fatalf("reindex: %v", err)
 	}
 
-	lenses, err := BuildCodeLens(cache, idx, path, src)
+	lenses, err := BuildCodeLens(idx, path, src)
 	if err != nil {
 		t.Fatalf("BuildCodeLens error: %v", err)
 	}
