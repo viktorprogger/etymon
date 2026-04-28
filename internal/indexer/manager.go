@@ -235,7 +235,94 @@ func (m *Manager) GetIndexerForFile(filePath string) *Indexer {
 		}
 	}
 
+	mappedPath := m.mapWorktreePath(filePath)
+	if mappedPath != "" {
+		for root, idx := range m.indexers {
+			rel, err := filepath.Rel(root, mappedPath)
+			if err == nil && !strings.HasPrefix(rel, "..") {
+				return idx
+			}
+		}
+	}
+
 	return nil
+}
+
+func (m *Manager) mapWorktreePath(filePath string) string {
+	dir := filepath.Dir(filePath)
+
+	for {
+		gitFile := filepath.Join(dir, ".git")
+		info, err := os.Stat(gitFile)
+		if err != nil {
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+			continue
+		}
+
+		if !info.IsDir() {
+			content, err := os.ReadFile(gitFile)
+			if err != nil {
+				return ""
+			}
+
+			gitDirLine := strings.TrimSpace(string(content))
+			if !strings.HasPrefix(gitDirLine, "gitdir: ") {
+				return ""
+			}
+
+			gitDirPath := strings.TrimPrefix(gitDirLine, "gitdir: ")
+			if !filepath.IsAbs(gitDirPath) {
+				gitDirPath = filepath.Join(dir, gitDirPath)
+			}
+
+			commonDirFile := filepath.Join(gitDirPath, "commondir")
+			commonDirContent, err := os.ReadFile(commonDirFile)
+			if err != nil {
+				return ""
+			}
+
+			commonDir := strings.TrimSpace(string(commonDirContent))
+			if !filepath.IsAbs(commonDir) {
+				commonDir = filepath.Join(filepath.Dir(gitDirPath), commonDir)
+			}
+
+			commonDir = filepath.Clean(commonDir)
+
+			for root := range m.indexers {
+				rootClean := filepath.Clean(root)
+				if rootClean == commonDir {
+					relPath, err := filepath.Rel(dir, filePath)
+					if err != nil {
+						return ""
+					}
+					return filepath.Join(commonDir, relPath)
+				}
+
+				rel, err := filepath.Rel(rootClean, commonDir)
+				if err == nil && !strings.HasPrefix(rel, "..") {
+					relPath, err := filepath.Rel(dir, filePath)
+					if err != nil {
+						return ""
+					}
+					return filepath.Join(rootClean, relPath)
+				}
+			}
+
+			return ""
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+
+	return ""
 }
 
 func (m *Manager) GetAllIndexers() []*Indexer {
