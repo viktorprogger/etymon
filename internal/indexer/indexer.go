@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"runtime/metrics"
 	"strconv"
 	"strings"
@@ -327,6 +328,15 @@ func (i *Indexer) Start() error {
 
 	i.scanWg.Add(1)
 	go i.scanProject()
+
+	go func() {
+		i.scanWg.Wait()
+		i.checkWg.Wait()
+		i.wg.Wait()
+		logger.Info("initial indexing complete, releasing memory to OS")
+		debug.FreeOSMemory()
+		store.ReleaseMemory()
+	}()
 
 	return nil
 }
@@ -912,6 +922,8 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 	if i.profile {
 		i.logProfileSummary(total, time.Since(reindexStart))
 	}
+	debug.FreeOSMemory()
+	store.ReleaseMemory()
 	return nil
 }
 
