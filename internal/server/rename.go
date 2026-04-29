@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/tliron/glsp"
@@ -196,7 +195,7 @@ func (s *Server) buildRenameWorkspaceEdit(
 		if b, ok := fileContents[path]; ok {
 			return b, nil
 		}
-		b, err := os.ReadFile(path)
+		b, err := s.getFileContent(path)
 		if err != nil {
 			return nil, err
 		}
