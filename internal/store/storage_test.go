@@ -731,3 +731,218 @@ func TestFindUsageAtPosition(t *testing.T) {
 		t.Errorf("FindUsageAtPosition (wrong file): expected nil, got %+v", u)
 	}
 }
+
+func TestFindUsageAtPosition_MultiLineSpan(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_usage_multiline.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	// Usage spanning lines 3-5 (1-based), cols 10-5 (0-based).
+	// In analysis terms: Row=2,Col=10 to Row=4,Col=5.
+	filePath := "/test/file.php"
+	symbols := []analysis.Symbol{
+		{
+			Name:     "MultiLineClass",
+			Kind:     analysis.SymbolKindUsage,
+			FilePath: filePath,
+			Range: analysis.Range{
+				StartPoint: analysis.Point{Row: 2, Column: 10},
+				EndPoint:   analysis.Point{Row: 4, Column: 5},
+			},
+		},
+	}
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("IndexSymbols: %v", err)
+	}
+
+	// Hit: on start line, at start column (boundary).
+	u, err := storage.FindUsageAtPosition(filePath, 3, 10)
+	if err != nil {
+		t.Fatalf("start line boundary: %v", err)
+	}
+	if u == nil {
+		t.Fatal("start line boundary: expected non-nil, got nil")
+	}
+
+	// Hit: on start line, after start column.
+	u, err = storage.FindUsageAtPosition(filePath, 3, 20)
+	if err != nil {
+		t.Fatalf("start line after start col: %v", err)
+	}
+	if u == nil {
+		t.Fatal("start line after start col: expected non-nil, got nil")
+	}
+
+	// Hit: middle line, any column.
+	u, err = storage.FindUsageAtPosition(filePath, 4, 0)
+	if err != nil {
+		t.Fatalf("middle line col 0: %v", err)
+	}
+	if u == nil {
+		t.Fatal("middle line col 0: expected non-nil, got nil")
+	}
+
+	// Hit: end line, at end column (boundary).
+	u, err = storage.FindUsageAtPosition(filePath, 5, 5)
+	if err != nil {
+		t.Fatalf("end line boundary: %v", err)
+	}
+	if u == nil {
+		t.Fatal("end line boundary: expected non-nil, got nil")
+	}
+
+	// Hit: end line, before end column.
+	u, err = storage.FindUsageAtPosition(filePath, 5, 3)
+	if err != nil {
+		t.Fatalf("end line before end col: %v", err)
+	}
+	if u == nil {
+		t.Fatal("end line before end col: expected non-nil, got nil")
+	}
+
+	// Miss: on start line, before start column.
+	u, err = storage.FindUsageAtPosition(filePath, 3, 9)
+	if err != nil {
+		t.Fatalf("start line before start col: %v", err)
+	}
+	if u != nil {
+		t.Errorf("start line before start col: expected nil, got %+v", u)
+	}
+
+	// Miss: on end line, after end column.
+	u, err = storage.FindUsageAtPosition(filePath, 5, 6)
+	if err != nil {
+		t.Fatalf("end line after end col: %v", err)
+	}
+	if u != nil {
+		t.Errorf("end line after end col: expected nil, got %+v", u)
+	}
+
+	// Miss: line before span.
+	u, err = storage.FindUsageAtPosition(filePath, 2, 15)
+	if err != nil {
+		t.Fatalf("line before span: %v", err)
+	}
+	if u != nil {
+		t.Errorf("line before span: expected nil, got %+v", u)
+	}
+
+	// Miss: line after span.
+	u, err = storage.FindUsageAtPosition(filePath, 6, 0)
+	if err != nil {
+		t.Fatalf("line after span: %v", err)
+	}
+	if u != nil {
+		t.Errorf("line after span: expected nil, got %+v", u)
+	}
+}
+
+func TestReindexFiles_ClearsStaleInheritance(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_reindex_inherit.db")
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	// Helper: query inheritance rows for a given child_name directly.
+	queryInheritance := func(childName string) []string {
+		t.Helper()
+		rows, err := storage.DB().Query("SELECT parent_name FROM inheritance WHERE child_name = ? ORDER BY parent_name", childName)
+		if err != nil {
+			t.Fatalf("query inheritance: %v", err)
+		}
+		defer rows.Close()
+		var parents []string
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				t.Fatalf("scan parent: %v", err)
+			}
+			parents = append(parents, p)
+		}
+		return parents
+	}
+
+	// Helper: query implementations rows for a given class_name directly.
+	queryImplementations := func(className string) []string {
+		t.Helper()
+		rows, err := storage.DB().Query("SELECT interface_name FROM implementations WHERE class_name = ? ORDER BY interface_name", className)
+		if err != nil {
+			t.Fatalf("query implementations: %v", err)
+		}
+		defer rows.Close()
+		var ifaces []string
+		for rows.Next() {
+			var i string
+			if err := rows.Scan(&i); err != nil {
+				t.Fatalf("scan interface: %v", err)
+			}
+			ifaces = append(ifaces, i)
+		}
+		return ifaces
+	}
+
+	filePath := "/test/Foo.php"
+	r := analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 10, Column: 0}}
+
+	// Initial index: Foo extends Bar, implements Iface1.
+	initial := []FileSymbols{{
+		FilePath: filePath,
+		MtimeNs:  1,
+		Size:     100,
+		Symbols: []analysis.Symbol{{
+			Name:       "Foo",
+			Kind:       analysis.SymbolKindClass,
+			FilePath:   filePath,
+			Range:      r,
+			ParentName: "Bar",
+			Interfaces: []string{"Iface1"},
+		}},
+	}}
+	if err := storage.ReindexFiles(initial); err != nil {
+		t.Fatalf("initial ReindexFiles: %v", err)
+	}
+
+	parents := queryInheritance("Foo")
+	if len(parents) != 1 || parents[0] != "Bar" {
+		t.Fatalf("expected [Bar] after initial index, got %v", parents)
+	}
+	ifaces := queryImplementations("Foo")
+	if len(ifaces) != 1 || ifaces[0] != "Iface1" {
+		t.Fatalf("expected [Iface1] after initial index, got %v", ifaces)
+	}
+
+	// Reindex: Foo now extends Baz, implements Iface2.
+	updated := []FileSymbols{{
+		FilePath: filePath,
+		MtimeNs:  2,
+		Size:     100,
+		Symbols: []analysis.Symbol{{
+			Name:       "Foo",
+			Kind:       analysis.SymbolKindClass,
+			FilePath:   filePath,
+			Range:      r,
+			ParentName: "Baz",
+			Interfaces: []string{"Iface2"},
+		}},
+	}}
+	if err := storage.ReindexFiles(updated); err != nil {
+		t.Fatalf("updated ReindexFiles: %v", err)
+	}
+
+	parents = queryInheritance("Foo")
+	if len(parents) != 1 || parents[0] != "Baz" {
+		t.Errorf("expected [Baz] after reindex, got %v (stale Bar not cleaned up)", parents)
+	}
+
+	ifaces = queryImplementations("Foo")
+	if len(ifaces) != 1 || ifaces[0] != "Iface2" {
+		t.Errorf("expected [Iface2] after reindex, got %v (stale Iface1 not cleaned up)", ifaces)
+	}
+}

@@ -13,7 +13,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 6
+const IndexFormatVersion = 7
 
 //go:embed schema.sql
 var schemaSQL string
@@ -262,7 +262,7 @@ func (s *Storage) DropIndexes() error {
 	indexes := []string{
 		"idx_symbols_name", "idx_symbols_kind", "idx_symbols_file",
 		"idx_parent", "idx_child", "idx_implementations_interface", "idx_implementations_class",
-		"idx_usages_symbol", "idx_usages_file",
+		"idx_usages_symbol", "idx_usages_file", "idx_usages_file_pos", "idx_file_state_path",
 	}
 	for _, idx := range indexes {
 		if _, err := s.db.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
@@ -298,6 +298,41 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 		args := make([]any, len(filePaths))
 		for i, path := range filePaths {
 			args[i] = path
+		}
+
+		// Query class/interface names before deleting symbols, so we can clean
+		// inheritance and implementations tables (which have no file_path column).
+		classRows, err := tx.Query(
+			"SELECT name FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?) AND kind IN ('class', 'interface')",
+			args...)
+		if err != nil {
+			return fmt.Errorf("failed to query class names for reindex: %w", err)
+		}
+		var classNames []any
+		for classRows.Next() {
+			var name string
+			if err := classRows.Scan(&name); err != nil {
+				classRows.Close()
+				return fmt.Errorf("failed to scan class name: %w", err)
+			}
+			classNames = append(classNames, name)
+		}
+		classRows.Close()
+		if err := classRows.Err(); err != nil {
+			return fmt.Errorf("error iterating class names: %w", err)
+		}
+
+		if len(classNames) > 0 {
+			if _, err := tx.Exec(
+				"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)",
+				classNames...); err != nil {
+				return fmt.Errorf("failed to delete from inheritance: %w", err)
+			}
+			if _, err := tx.Exec(
+				"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)",
+				classNames...); err != nil {
+				return fmt.Errorf("failed to delete from implementations: %w", err)
+			}
 		}
 
 		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil {
@@ -670,9 +705,20 @@ func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInf
 		if err := rows.Scan(&u.SymbolName, &u.FilePath, &u.Line, &u.Col, &u.EndLine, &u.EndCol); err != nil {
 			return nil, fmt.Errorf("failed to scan usage: %w", err)
 		}
-		if line >= u.Line && line <= u.EndLine &&
-			col >= u.Col && col <= u.EndCol {
-			return &u, nil
+		if line >= u.Line && line <= u.EndLine {
+			match := false
+			if u.Line == u.EndLine {
+				match = col >= u.Col && col <= u.EndCol
+			} else if line == u.Line {
+				match = col >= u.Col
+			} else if line == u.EndLine {
+				match = col <= u.EndCol
+			} else {
+				match = true
+			}
+			if match {
+				return &u, nil
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -702,6 +748,9 @@ func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
 			return nil, err
 		}
 		usages = append(usages, info)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating file usages: %w", err)
 	}
 
 	return usages, nil
