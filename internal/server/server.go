@@ -111,6 +111,20 @@ func (s *Server) GetIndexerForFile(filePath string) *indexer.Indexer {
 	return idx
 }
 
+// GetRootForFile returns the workspace root that contains filePath, falling back to config.RootPath.
+func (s *Server) GetRootForFile(filePath string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.indexerManager == nil {
+		return s.config.RootPath
+	}
+	root := s.indexerManager.GetRootForFile(filePath)
+	if root == "" {
+		return s.config.RootPath
+	}
+	return root
+}
+
 func (s *Server) getFileContent(filePath string) ([]byte, error) {
 	uri := util.PathToURI(filePath)
 

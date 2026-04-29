@@ -248,6 +248,44 @@ func (m *Manager) GetIndexerForFile(filePath string) *Indexer {
 	return nil
 }
 
+// GetRootForFile returns the workspace root that contains filePath, or empty string if none.
+func (m *Manager) GetRootForFile(filePath string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.sharedIndexer != nil {
+		for _, root := range m.sharedIndexer.workspaceRoots {
+			rel, err := filepath.Rel(root, filePath)
+			if err == nil && !strings.HasPrefix(rel, "..") {
+				return root
+			}
+		}
+		if len(m.sharedIndexer.workspaceRoots) > 0 {
+			return m.sharedIndexer.workspaceRoots[0]
+		}
+		return ""
+	}
+
+	for root := range m.indexers {
+		rel, err := filepath.Rel(root, filePath)
+		if err == nil && !strings.HasPrefix(rel, "..") {
+			return root
+		}
+	}
+
+	mappedPath := m.mapWorktreePath(filePath)
+	if mappedPath != "" {
+		for root := range m.indexers {
+			rel, err := filepath.Rel(root, mappedPath)
+			if err == nil && !strings.HasPrefix(rel, "..") {
+				return root
+			}
+		}
+	}
+
+	return ""
+}
+
 func (m *Manager) mapWorktreePath(filePath string) string {
 	dir := filepath.Dir(filePath)
 

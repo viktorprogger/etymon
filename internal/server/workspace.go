@@ -3,6 +3,8 @@ package server
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -73,7 +75,8 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 			continue
 		}
 
-		fileOps := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
+		root := s.GetRootForFile(oldPath)
+		fileOps := fileops.New(root, idx, s.getFileContent, s.psr4Cache)
 
 		var edit *protocol.WorkspaceEdit
 		if isDir {
@@ -134,7 +137,7 @@ func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.Rename
 			continue
 		}
 
-		if !isPathWithinWorkspace(newPath, s.config.RootPath) {
+		if s.GetIndexerForFile(newPath) == nil {
 			logger.Warn("new path is outside workspace", "path", newPath)
 			continue
 		}
@@ -192,7 +195,7 @@ func (s *Server) walkAndReindex(dirPath string) error {
 			if err := s.walkAndReindex(fullPath); err != nil {
 				logger.Error("failed to walk directory", "path", fullPath, "error", err)
 			}
-		} else if entry.Name()[len(entry.Name())-4:] == ".php" {
+		} else if strings.HasSuffix(entry.Name(), ".php") {
 			idx := s.GetIndexerForFile(fullPath)
 			if idx == nil {
 				logger.Warn("no indexer for file", "path", fullPath)
@@ -221,6 +224,6 @@ func isPathWithinWorkspace(path, workspaceRoot string) bool {
 	if workspaceRoot == "" {
 		return false
 	}
-	// Simple prefix check - could be improved with filepath.Rel
-	return len(path) >= len(workspaceRoot) && path[:len(workspaceRoot)] == workspaceRoot
+	rel, err := filepath.Rel(workspaceRoot, path)
+	return err == nil && !strings.HasPrefix(rel, "..")
 }

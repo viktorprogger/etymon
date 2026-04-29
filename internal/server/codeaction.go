@@ -69,7 +69,7 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 				symbol.Kind != string(analysis.SymbolKindEnum) {
 				return
 			}
-			fo := fileops.New(s.config.RootPath, idx, s.getFileContent, s.psr4Cache)
+			fo := fileops.New(s.GetRootForFile(filePath), idx, s.getFileContent, s.psr4Cache)
 			expected, ok := fo.ExpectedPathForClass(symbol.Name)
 			if !ok {
 				return
