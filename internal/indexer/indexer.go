@@ -447,7 +447,11 @@ func (i *Indexer) checkFilesUpToDate() {
 			}
 
 			atomic.AddInt64(&i.filesToIndex, 1)
-			i.filesToIndexChan <- f
+			select {
+			case i.filesToIndexChan <- f:
+			case <-i.ctx.Done():
+				return nil
+			}
 			i.reportStartupProgress(f.path)
 
 			if atomic.LoadInt64(&i.filesToIndex) == 500 {
