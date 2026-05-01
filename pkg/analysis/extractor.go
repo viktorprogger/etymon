@@ -871,10 +871,10 @@ type NamespaceInfo struct {
 }
 
 var (
-	cachedQuery          *treesitter.Query
-	cachedCaptureNames   []string
-	queryOnce            sync.Once
-	queryInitErr         error
+	cachedQuery        *treesitter.Query
+	cachedCaptureNames []string
+	queryOnce          sync.Once
+	queryInitErr       error
 
 	queryCursorPool = sync.Pool{New: func() any { return treesitter.NewQueryCursor() }}
 

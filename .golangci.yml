@@ -89,9 +89,6 @@ linters-settings:
   staticcheck:
     checks: ["all"]
 
-  unused:
-    check-exported: false
-
   goimports:
     local-prefixes: github.com/viktorprogger/php-etymon
 
@@ -135,8 +132,8 @@ issues:
   new: false
 
 output:
-  format: colored-line-number
+  formats:
+    - format: colored-line-number
   print-issued-lines: true
   print-linter-name: true
-  uniq-by-line: true
   sort-results: true

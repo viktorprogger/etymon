@@ -97,9 +97,14 @@ jobs:
         go-version: '1.26'
         cache: true
 
+    - name: Install arm64 cross-compiler
+      if: matrix.goos == 'linux' && matrix.goarch == 'arm64'
+      run: sudo apt-get install -y gcc-aarch64-linux-gnu
+
     - name: Build for ${{ matrix.goos }}/${{ matrix.goarch }}
       env:
         GOOS: ${{ matrix.goos }}
         GOARCH: ${{ matrix.goarch }}
+        CC: ${{ matrix.goos == 'linux' && matrix.goarch == 'arm64' && 'aarch64-linux-gnu-gcc' || '' }}
       run: |
         go build -v -o php-etymon-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/php-etymon
