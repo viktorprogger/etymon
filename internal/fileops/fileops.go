@@ -2383,34 +2383,6 @@ func (fo *FileOperations) psr4ExpectedPath(mappings psr4Mappings, fullName strin
 	return expected, true
 }
 
-// psr4ExpectedPaths returns all possible PSR-4 file paths for a fully-qualified class name.
-func (fo *FileOperations) psr4ExpectedPaths(mappings psr4Mappings, fullName string) []string {
-	fullName = strings.Trim(fullName, "\\")
-
-	var paths []string
-	for prefix, dirs := range mappings {
-		prefix = strings.Trim(prefix, "\\")
-		if prefix == "" {
-			continue
-		}
-		if fullName != prefix && !strings.HasPrefix(fullName, prefix+"\\") {
-			continue
-		}
-		rel := strings.TrimPrefix(fullName, prefix)
-		rel = strings.Trim(rel, "\\")
-		var parts []string
-		if rel != "" {
-			parts = strings.Split(rel, "\\")
-		}
-		for _, dir := range dirs {
-			p := append([]string{dir}, parts...)
-			expected := filepath.Clean(filepath.Join(p...) + ".php")
-			paths = append(paths, expected)
-		}
-	}
-	return paths
-}
-
 func (fo *FileOperations) namespaceFromPath(filePath string, mappings psr4Mappings) (string, bool) {
 	filePath = filepath.Clean(filePath)
 	base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))

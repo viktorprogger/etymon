@@ -329,11 +329,22 @@ func (m *Manager) mapWorktreePath(filePath string) string {
 			}
 
 			commonDir = filepath.Clean(commonDir)
+			if resolved, err := filepath.EvalSymlinks(commonDir); err == nil {
+				commonDir = resolved
+			}
+
+			dirResolved := dir
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				dirResolved = resolved
+			}
 
 			for root := range m.indexers {
 				rootClean := filepath.Clean(root)
+				if resolved, err := filepath.EvalSymlinks(rootClean); err == nil {
+					rootClean = resolved
+				}
 				if rootClean == commonDir {
-					relPath, err := filepath.Rel(dir, filePath)
+					relPath, err := filepath.Rel(dirResolved, filePath)
 					if err != nil {
 						return ""
 					}
@@ -342,7 +353,7 @@ func (m *Manager) mapWorktreePath(filePath string) string {
 
 				rel, err := filepath.Rel(rootClean, commonDir)
 				if err == nil && !strings.HasPrefix(rel, "..") {
-					relPath, err := filepath.Rel(dir, filePath)
+					relPath, err := filepath.Rel(dirResolved, filePath)
 					if err != nil {
 						return ""
 					}

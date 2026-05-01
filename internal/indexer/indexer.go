@@ -28,7 +28,6 @@ type Indexer struct {
 	wg                sync.WaitGroup
 	scanWg            sync.WaitGroup
 	checkWg           sync.WaitGroup
-	mu                sync.RWMutex
 	profile           bool
 	profileStats      profilingStats
 	batchMu           sync.Mutex

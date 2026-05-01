@@ -17,11 +17,24 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 )
 
-var Logger *slog.Logger
+var (
+	Logger   *slog.Logger
+	loggerMu sync.RWMutex
+)
 
 func ensureLogger() *slog.Logger {
+	loggerMu.RLock()
+	l := Logger
+	loggerMu.RUnlock()
+	if l != nil {
+		return l
+	}
+
+	loggerMu.Lock()
+	defer loggerMu.Unlock()
 	if Logger != nil {
 		return Logger
 	}
@@ -67,8 +80,13 @@ func Init() {
 		handler = slog.NewTextHandler(os.Stderr, opts)
 	}
 
-	Logger = slog.New(handler)
-	slog.SetDefault(Logger)
+	l := slog.New(handler)
+
+	loggerMu.Lock()
+	Logger = l
+	loggerMu.Unlock()
+
+	slog.SetDefault(l)
 }
 
 // parseLogLevel converts a string log level to slog.Level.

@@ -13,9 +13,8 @@ import (
 
 type TestServer struct {
 	*Server
-	t       *testing.T
-	tmpDir  string
-	cleanup func()
+	t      *testing.T
+	tmpDir string
 }
 
 func NewTestServer(t *testing.T) *TestServer {

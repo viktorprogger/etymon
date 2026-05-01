@@ -315,7 +315,7 @@ func IsOffsetInsidePhpDoc(content []byte, offset int) bool {
 	if bytes.Contains(between, []byte("*/")) {
 		return false
 	}
-	return bytes.Index(content[offset:], []byte("*/")) >= 0
+	return bytes.Contains(content[offset:], []byte("*/"))
 }
 
 func findPhpDocEdits(content []byte, replaceToken func(string) (string, bool)) []PhpDocEdit {

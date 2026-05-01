@@ -872,7 +872,6 @@ type NamespaceInfo struct {
 
 var (
 	cachedQuery          *treesitter.Query
-	cachedNamespaceQuery *treesitter.Query
 	cachedCaptureNames   []string
 	queryOnce            sync.Once
 	queryInitErr         error

@@ -14,11 +14,11 @@ import (
 )
 
 func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.RenameFilesParams) (*protocol.WorkspaceEdit, error) {
-	logger.Info("workspace/willRenameFiles called", "fileCount", len(params.Files))
-
 	if params == nil {
 		return nil, fmt.Errorf("params cannot be nil")
 	}
+
+	logger.Info("workspace/willRenameFiles called", "fileCount", len(params.Files))
 
 	if len(params.Files) == 0 {
 		return &protocol.WorkspaceEdit{}, nil
@@ -114,11 +114,11 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 }
 
 func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.RenameFilesParams) error {
-	logger.Info("workspace/didRenameFiles called", "fileCount", len(params.Files))
-
 	if params == nil {
 		return fmt.Errorf("params cannot be nil")
 	}
+
+	logger.Info("workspace/didRenameFiles called", "fileCount", len(params.Files))
 
 	var reindexErrors []error
 
