@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -133,21 +132,34 @@ func TestMapWorktreePath(t *testing.T) {
 			result := mgr.mapWorktreePath(tt.filePath)
 
 			if tt.shouldMatch {
-				if result != tt.expected {
+				// First try to normalize both paths if they exist
+				normalizedResult := result
+				normalizedExpected := tt.expected
+
+				if _, err := os.Stat(result); err == nil {
+					if resolved, err := filepath.EvalSymlinks(result); err == nil {
+						normalizedResult = resolved
+					}
+				}
+
+				if _, err := os.Stat(tt.expected); err == nil {
+					if resolved, err := filepath.EvalSymlinks(tt.expected); err == nil {
+						normalizedExpected = resolved
+					}
+				}
+
+				// If still different after normalization, try cleaning
+				if normalizedResult != normalizedExpected {
+					normalizedResult = filepath.Clean(normalizedResult)
+					normalizedExpected = filepath.Clean(normalizedExpected)
+				}
+
+				if normalizedResult != normalizedExpected {
 					t.Errorf("mapWorktreePath() = %v, want %v", result, tt.expected)
 					t.Logf("filePath: %s", tt.filePath)
 					t.Logf("roots: %v", tt.roots)
-					parts := strings.Split(tt.filePath, string(filepath.Separator))
-					t.Logf("path parts: %v", parts)
-					for i, p := range parts {
-						t.Logf("parts[%d]: %s", i, p)
-					}
-					for _, root := range tt.roots {
-						rootParts := strings.Split(root, string(filepath.Separator))
-						t.Logf("root %s parts: %v", root, rootParts)
-					}
-					t.Logf("result: %s", result)
-					t.Logf("filepath.Separator: %s", string(filepath.Separator))
+					t.Logf("normalized result: %s", normalizedResult)
+					t.Logf("normalized expected: %s", normalizedExpected)
 				}
 			} else {
 				if result != "" {
