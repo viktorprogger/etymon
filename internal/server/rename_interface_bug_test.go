@@ -96,13 +96,20 @@ interface OldInterfaceName
 	// Apply the workspace edit
 	applyWorkspaceEditOnDisk(t, wsEdit)
 
-	// Check if the file was renamed correctly
-	updatedContent, err := os.ReadFile(interfacePath)
+	// Verify the file was renamed and content updated
+	newInterfacePath := filepath.Join(tmp, "NewInterfaceName.php")
+	contentBytes, err := os.ReadFile(newInterfacePath)
 	if err != nil {
-		t.Fatalf("Failed to read updated file: %v", err)
+		t.Fatalf("Failed to read renamed file: %v", err)
+	}
+	content = string(contentBytes)
+
+	// Verify old file no longer exists
+	if _, err := os.Stat(interfacePath); !os.IsNotExist(err) {
+		t.Fatalf("Old interface file should have been renamed but still exists")
 	}
 
-	updatedStr := string(updatedContent)
+	updatedStr := content
 	if !contains(updatedStr, "interface NewInterfaceName") {
 		t.Errorf("Interface was not renamed. Expected 'interface NewInterfaceName', got:\n%s", updatedStr)
 	}
@@ -123,4 +130,79 @@ func findSubstring(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestWorkspaceEditOperationOrder(t *testing.T) {
+	tmp := t.TempDir()
+	ts := newTestServerForRoot(t, tmp)
+
+	// Create a test interface file
+	interfacePath := filepath.Join(tmp, "OldInterfaceName.php")
+	interfaceContent := `<?php
+
+interface OldInterfaceName
+{
+    public function test();
+}
+`
+	writeFile(t, interfacePath, interfaceContent)
+
+	// Index the file
+	idx := startServerIndexer(t, ts)
+	indexFiles(t, idx, interfacePath)
+
+	// Test rename operation
+	renameParams := &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + interfacePath)},
+			Position:     protocol.Position{Line: 2, Character: 10},
+		},
+		NewName: "NewInterfaceName",
+	}
+
+	edit, err := ts.HandleRename(nil, renameParams)
+	if err != nil {
+		t.Fatalf("HandleRename failed: %v", err)
+	}
+
+	if edit == nil {
+		t.Fatalf("expected workspace edit, got nil")
+	}
+
+	// Check that we have both TextDocumentEdit and RenameFile operations
+	var textEditCount, renameFileCount int
+	var textEditIndex, renameFileIndex int
+
+	for i, dc := range edit.DocumentChanges {
+		switch dc.(type) {
+		case protocol.TextDocumentEdit:
+			textEditCount++
+			if textEditCount == 1 {
+				textEditIndex = i
+			}
+		case protocol.RenameFile:
+			renameFileCount++
+			if renameFileCount == 1 {
+				renameFileIndex = i
+			}
+		}
+	}
+
+	// We should have at least one TextDocumentEdit and one RenameFile
+	if textEditCount == 0 {
+		t.Fatalf("expected at least one TextDocumentEdit operation, got %d", textEditCount)
+	}
+
+	if renameFileCount == 0 {
+		t.Fatalf("expected at least one RenameFile operation, got %d", renameFileCount)
+	}
+
+	// TextDocumentEdit operations should come before RenameFile operations
+	if textEditIndex > renameFileIndex {
+		t.Fatalf("TextDocumentEdit should come before RenameFile: textEditIndex=%d, renameFileIndex=%d",
+			textEditIndex, renameFileIndex)
+	}
+
+	t.Logf("✅ Operation order test passed: %d TextDocumentEdit operations, %d RenameFile operations",
+		textEditCount, renameFileCount)
 }
