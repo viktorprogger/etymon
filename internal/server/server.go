@@ -27,6 +27,7 @@ package server
 import (
 	"os"
 	"sync"
+	"time"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -54,24 +55,27 @@ const (
 )
 
 type Server struct {
-	config         *config.Config
-	indexerManager *indexer.Manager
-	docMgr         *DocumentManager
-	ctx            *glsp.Context
-	mu             sync.RWMutex
-	psr4Cache      *fileops.PSR4Cache
-	codeLensCache  *codeLensCache
-	reindexQueue   *reindexQueue
+	config          *config.Config
+	indexerManager  *indexer.Manager
+	docMgr          *DocumentManager
+	ctx             *glsp.Context
+	mu              sync.RWMutex
+	psr4Cache       *fileops.PSR4Cache
+	codeLensCache   *codeLensCache
+	reindexQueue    *reindexQueue
+	changeThrottle  *changeThrottle
 }
 
 func New(cfg *config.Config) *Server {
-	return &Server{
+	s := &Server{
 		config:        cfg,
 		docMgr:        NewDocumentManager(),
 		psr4Cache:     fileops.NewPSR4Cache(),
 		codeLensCache: newCodeLensCache(),
 		reindexQueue:  newReindexQueue(),
 	}
+	s.changeThrottle = newChangeThrottle(150*time.Millisecond, s.flushChangedFiles)
+	return s
 }
 
 func (s *Server) SetContext(ctx *glsp.Context) {
@@ -143,6 +147,23 @@ func (s *Server) GetDocumentManager() *DocumentManager {
 
 func (s *Server) GetConfig() *config.Config {
 	return s.config
+}
+
+func (s *Server) flushChangedFiles(paths []string) {
+	for _, filePath := range paths {
+		filePath := filePath
+		if idx := s.GetIndexerForFile(filePath); idx != nil {
+			s.reindexQueue.Submit(filePath, func() {
+				if err := idx.ReindexFile(filePath); err != nil {
+					logger.Error("failed to reindex changed file", "path", filePath, "error", err)
+				}
+				if err := idx.Flush(); err != nil {
+					logger.Error("failed to flush indexer after change", "path", filePath, "error", err)
+				}
+				s.invalidateDependentCodeLensCache(idx, filePath)
+			})
+		}
+	}
 }
 
 func (s *Server) Shutdown() error {

@@ -31,6 +31,12 @@ func (s *Server) HandleDidOpen(ctx *glsp.Context, params *protocol.DidOpenTextDo
 func (s *Server) HandleDidChange(ctx *glsp.Context, params *protocol.DidChangeTextDocumentParams) error {
 	logger.Debug("document changed", "uri", params.TextDocument.URI)
 	s.docMgr.ApplyChanges(params.TextDocument.URI, params.ContentChanges)
+
+	filePath, err := util.URIToPath(params.TextDocument.URI)
+	if err == nil {
+		s.changeThrottle.Add(filePath)
+	}
+
 	return nil
 }
 
