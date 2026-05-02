@@ -971,9 +971,12 @@ func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error)
 }
 
 func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
+	logger.Debug("GetSymbolAtPosition called", "filePath", filePath, "line", line, "column", column)
+
 	// First check if we're on a usage - if so, find the definition
 	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)
 	if err == nil && usageSymbol != nil {
+		logger.Debug("found usage symbol", "symbolName", usageSymbol.SymbolName)
 		// Found a usage, now get the definition
 		def, err := i.storage.FindDefinition(usageSymbol.SymbolName)
 		if err == nil && def != nil {
@@ -988,12 +991,15 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 		return nil, fmt.Errorf("failed to get symbols for file: %w", err)
 	}
 
+	logger.Debug("found symbols in file", "count", len(symbols))
+
 	// Find symbol closest to the requested line
 	var closestSymbol *store.SymbolInfo
 	minDistance := 1000000
 
 	for idx := range symbols {
-		distance := abs(symbols[idx].Line - line)
+		distance := abs(symbols[idx].Line - (line + 1)) // Convert 0-based LSP line to 1-based DB line
+		logger.Debug("checking symbol", "symbolName", symbols[idx].Name, "symbolLine", symbols[idx].Line, "targetLine", line+1, "distance", distance)
 		if distance < minDistance {
 			minDistance = distance
 			closestSymbol = &symbols[idx]
@@ -1004,6 +1010,7 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 		return nil, fmt.Errorf("no symbol found near position %d:%d", line, column)
 	}
 
+	logger.Debug("found closest symbol", "symbolName", closestSymbol.Name, "distance", minDistance)
 	return closestSymbol, nil
 }
 

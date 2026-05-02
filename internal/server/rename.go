@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/tliron/glsp"
@@ -153,6 +154,24 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return nil, err
 	}
 
+	logger.Debug("workspace edit generated", "documentChanges", len(edit.DocumentChanges))
+	for i, dc := range edit.DocumentChanges {
+		logger.Debug("document change", "index", i, "type", fmt.Sprintf("%T", dc))
+		if textDocEdit, ok := dc.(protocol.TextDocumentEdit); ok {
+			logger.Debug("text document edit", "index", i, "uri", string(textDocEdit.TextDocument.URI), "edits", len(textDocEdit.Edits))
+			for j, edit := range textDocEdit.Edits {
+				if textEdit, ok := edit.(protocol.TextEdit); ok {
+					logger.Debug("text edit", "docIndex", i, "editIndex", j,
+						"range", fmt.Sprintf("%v:%v-%v:%v",
+							textEdit.Range.Start.Line, textEdit.Range.Start.Character,
+							textEdit.Range.End.Line, textEdit.Range.End.Character),
+						"newText", fmt.Sprintf("%q", textEdit.NewText))
+				}
+			}
+		}
+	}
+
+	logger.Debug("returning workspace edit from HandleRename", "documentChanges", len(edit.DocumentChanges))
 	return edit, nil
 }
 
@@ -205,9 +224,29 @@ func (s *Server) buildRenameWorkspaceEdit(
 
 	byFile := map[string][]protocol.TextEdit{}
 
+	// Track edits to avoid duplicates at the file level
+	editTracker := make(map[string]map[string]bool) // path -> rangeKey -> exists
+
 	addEdit := func(path string, r protocol.Range, newText string) {
 		uri := util.PathToURI(path)
-		byFile[string(uri)] = append(byFile[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+		uriStr := string(uri)
+
+		// Create a unique key for this edit to avoid duplicates
+		rangeKey := fmt.Sprintf("%d:%d-%d:%d:%s", r.Start.Line, r.Start.Character, r.End.Line, r.End.Character, newText)
+
+		// Check if we already have this edit for this file
+		if fileEdits, exists := editTracker[uriStr]; exists {
+			if fileEdits[rangeKey] {
+				// Duplicate edit, skip
+				return
+			}
+		} else {
+			editTracker[uriStr] = make(map[string]bool)
+		}
+
+		// Mark this edit as seen and add it
+		editTracker[uriStr][rangeKey] = true
+		byFile[uriStr] = append(byFile[uriStr], protocol.TextEdit{Range: r, NewText: newText})
 	}
 
 	declRange := protocol.Range{
@@ -235,7 +274,17 @@ func (s *Server) buildRenameWorkspaceEdit(
 		return m
 	}
 
+	// Process all references in a single loop to avoid duplicates
+	processedRefs := make(map[string]struct{})
+
 	for _, ref := range references {
+		// Create a unique key for this reference to avoid processing the same reference multiple times
+		refKey := fmt.Sprintf("%s:%d:%d:%d:%d", ref.FilePath, ref.Line, ref.Col, ref.EndLine, ref.EndCol)
+		if _, exists := processedRefs[refKey]; exists {
+			continue
+		}
+		processedRefs[refKey] = struct{}{}
+
 		path := ref.FilePath
 		content, err := readContent(path)
 		if err != nil {
@@ -276,14 +325,8 @@ func (s *Server) buildRenameWorkspaceEdit(
 			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
 		}
 		addEdit(path, r, replacement)
-	}
 
-	for _, ref := range references {
-		path := ref.FilePath
-		content, err := readContent(path)
-		if err != nil {
-			continue
-		}
+		// Also process group use clauses for this file
 		groupLocs := analysis.FindGroupUseClauseNameRanges(content, definitionSymbol.Name)
 		for _, loc := range groupLocs {
 			startOff := loc[0]
@@ -296,16 +339,8 @@ func (s *Server) buildRenameWorkspaceEdit(
 			}
 			addEdit(path, r, newShortName)
 		}
-	}
 
-	// PHPDoc references handling
-	for _, ref := range references {
-		path := ref.FilePath
-		content, err := readContent(path)
-		if err != nil {
-			continue
-		}
-
+		// Also process PHPDoc references for this file
 		phpdocEdits := analysis.FindPhpDocEditsForSymbol(content, definitionSymbol.Name, newFullName)
 		for _, edit := range phpdocEdits {
 			sl, sc := util.OffsetToPoint(content, edit.Start)
@@ -319,8 +354,20 @@ func (s *Server) buildRenameWorkspaceEdit(
 		}
 	}
 
-	var docChanges []protocol.TextDocumentEdit
+	var docChanges []any
+
+	// Add TextDocumentEdit operations FIRST (important for file rename compatibility)
 	for uriStr, edits := range byFile {
+		logger.Debug("adding TextDocumentEdit", "uri", uriStr, "edits", len(edits))
+		if uriStr == util.PathToURI(definitionFile) {
+			logger.Debug("main file TextDocumentEdit", "edits", len(edits))
+			for i, edit := range edits {
+				logger.Debug("main file edit", "index", i, "range", fmt.Sprintf("%v:%v-%v:%v",
+					edit.Range.Start.Line, edit.Range.Start.Character,
+					edit.Range.End.Line, edit.Range.End.Character),
+					"newText", fmt.Sprintf("%q", edit.NewText))
+			}
+		}
 		docChanges = append(docChanges, protocol.TextDocumentEdit{
 			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
 				TextDocumentIdentifier: protocol.TextDocumentIdentifier{
@@ -331,9 +378,49 @@ func (s *Server) buildRenameWorkspaceEdit(
 		})
 	}
 
+	// Add RenameFile operation LAST (after text edits are applied)
+	if shouldRenameFile(definitionSymbol, newShortName) {
+		newFilePath := generateNewFilePath(definitionFile, definitionSymbol.Name, newShortName)
+		if newFilePath != "" && newFilePath != definitionFile {
+			docChanges = append(docChanges, protocol.RenameFile{
+				Kind:   "rename",
+				OldURI: protocol.DocumentUri(util.PathToURI(definitionFile)),
+				NewURI: protocol.DocumentUri(util.PathToURI(newFilePath)),
+			})
+		}
+	}
+
 	return &protocol.WorkspaceEdit{
 		DocumentChanges: toAnySlice(docChanges),
 	}, nil
+}
+
+// shouldRenameFile determines if the file should be renamed based on the symbol name change
+func shouldRenameFile(symbol *store.SymbolInfo, newShortName string) bool {
+	// Only rename files for classes, interfaces, traits, and enums
+	if symbol.Kind != string(analysis.SymbolKindClass) &&
+		symbol.Kind != string(analysis.SymbolKindInterface) &&
+		symbol.Kind != string(analysis.SymbolKindTrait) &&
+		symbol.Kind != string(analysis.SymbolKindEnum) {
+		return false
+	}
+
+	// Extract the short name from the full symbol name
+	oldShortName := shortSymbolName(symbol.Name)
+
+	// Only rename if the short name actually changes
+	return oldShortName != newShortName
+}
+
+// generateNewFilePath generates a new file path based on the new symbol name
+func generateNewFilePath(currentPath, oldFullName, newShortName string) string {
+	dir := filepath.Dir(currentPath)
+	ext := filepath.Ext(currentPath)
+
+	// For now, just use the new short name as the filename
+	// In a more sophisticated implementation, we could consider PSR-4 mappings
+	newFileName := newShortName + ext
+	return filepath.Join(dir, newFileName)
 }
 
 func (s *Server) getNamespaceAtPosition(uri protocol.DocumentUri, filePath string, line, character int) (string, error) {
