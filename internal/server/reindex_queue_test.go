@@ -82,7 +82,6 @@ func TestReindexQueue_DifferentFiles_RunConcurrently(t *testing.T) {
 	started := make(chan string, 10)
 
 	for _, file := range []string{"a.php", "b.php", "c.php"} {
-		file := file
 		wg.Add(1)
 		q.Submit(file, func() {
 			started <- file

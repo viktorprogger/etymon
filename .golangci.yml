@@ -22,7 +22,7 @@ linters:
     - unparam       # Check for unused function parameters
     - unconvert     # Remove unnecessary type conversions
     - prealloc      # Find slice declarations that could be preallocated
-    - exportloopref # Check for pointers to loop variables
+    - copyloopvar   # Check for pointers to loop variables (replaces exportloopref since Go 1.22)
     - gocritic      # Opinionated Go linter
 
   disable:
@@ -32,7 +32,6 @@ linters:
     - gocognit      # Cognitive complexity not critical
     - gocyclo       # Cyclomatic complexity not critical
     - godox         # Allow TODO comments
-    - gomnd         # Magic numbers are acceptable
     - lll           # Line length not enforced
     - nestif        # Nesting depth not critical
     - wsl           # Whitespace linter too opinionated

@@ -152,7 +152,6 @@ func (s *Server) GetConfig() *config.Config {
 
 func (s *Server) flushChangedFiles(paths []string) {
 	for _, filePath := range paths {
-		filePath := filePath
 		if idx := s.GetIndexerForFile(filePath); idx != nil {
 			s.reindexQueue.Submit(filePath, func() {
 				if err := idx.ReindexFile(filePath); err != nil {

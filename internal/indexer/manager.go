@@ -59,7 +59,6 @@ func wrapMultiRootCallback(n int, combined ProgressCallback) []ProgressCallback 
 	var mu sync.Mutex
 
 	for i := 0; i < n; i++ {
-		i := i
 		callbacks[i] = func(current, total int, message string) {
 			atomic.StoreInt32(&dones[i], int32(current)) //nolint:gosec // progress counter is bounded by total, sha1 used for path hashing not security
 			atomic.StoreInt32(&totals[i], int32(total))  //nolint:gosec // progress counter is bounded by total, sha1 used for path hashing not security
@@ -173,8 +172,6 @@ func (m *Manager) Start() error {
 	}
 
 	for root, idx := range m.indexers {
-		root := root
-		idx := idx
 		go func() {
 			if err := idx.Start(); err != nil {
 				logger.Error("indexer failed to start", "root", root, "error", err)
