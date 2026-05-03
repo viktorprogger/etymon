@@ -9,6 +9,9 @@ import (
 
 func TestMapWorktreePath(t *testing.T) {
 	tempDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(tempDir); err == nil {
+		tempDir = resolved
+	}
 
 	mainRepo := filepath.Join(tempDir, "main-repo")
 	worktreeDir := filepath.Join(tempDir, "worktree")
