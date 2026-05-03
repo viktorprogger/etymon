@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -852,12 +853,12 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 		if !ok {
 			continue
 		}
-		oldUriPath, err := util.URIToPath(rf.OldURI)
+		oldURIPath, err := util.URIToPath(rf.OldURI)
 		if err != nil {
 			t.Fatalf("old uriToPath: %v", err)
 		}
-		oldUriPath = filepath.Clean(oldUriPath)
-		oldPath := oldUriPath
+		oldURIPath = filepath.Clean(oldURIPath)
+		oldPath := oldURIPath
 		if _, err := os.Stat(oldPath); err != nil {
 			if os.IsNotExist(err) {
 				if alt, ok := renameNewToOld[oldPath]; ok {
@@ -1130,8 +1131,8 @@ class Controller {
 				EndCol:   11,
 			},
 			[]store.UsageInfo{
-				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User;", 1),
-				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User as UserModel;", 1),
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User;"),
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User as UserModel;"),
 				usageForTokenInLine(t, usePath, useContent, "public function getUser(): User", "User", 2),
 				usageForTokenInLine(t, usePath, useContent, "$user = new User();", "User", 1),
 				usageForTokenInLine(t, usePath, useContent, "$model = new UserModel();", "UserModel", 1),
@@ -1218,8 +1219,8 @@ class Controller {
 				EndCol:   11,
 			},
 			[]store.UsageInfo{
-				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User;", 1),
-				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User as UserModel;", 1),
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User;"),
+				usageForNthSubstring(t, usePath, useContent, "use App\\Models\\User as UserModel;"),
 				usageForTokenInLine(t, usePath, useContent, "public function getUser(): User", "User", 2),
 				usageForTokenInLine(t, usePath, useContent, "$user = new User();", "User", 1),
 				usageForTokenInLine(t, usePath, useContent, "$model = new UserModel();", "UserModel", 1),
@@ -1258,21 +1259,12 @@ class Controller {
 	})
 }
 
-// usageForNthSubstring creates a UsageInfo for the nth occurrence of substr in content.
-func usageForNthSubstring(t *testing.T, filePath string, content string, substr string, n int) store.UsageInfo {
+// usageForNthSubstring creates a UsageInfo for the first occurrence of substr in content.
+func usageForNthSubstring(t *testing.T, filePath string, content string, substr string) store.UsageInfo {
 	t.Helper()
-	if n <= 0 {
-		n = 1
-	}
-	idx := -1
-	searchFrom := 0
-	for i := 0; i < n; i++ {
-		at := strings.Index(content[searchFrom:], substr)
-		if at < 0 {
-			t.Fatalf("substring %q occurrence %d not found in %s", substr, n, filePath)
-		}
-		idx = searchFrom + at
-		searchFrom = idx + len(substr)
+	idx := strings.Index(content, substr)
+	if idx < 0 {
+		t.Fatalf("substring %q not found in %s", substr, filePath)
 	}
 
 	before := content[:idx]
@@ -1385,8 +1377,8 @@ class Consumer {
 	if !hasRename {
 		edit.DocumentChanges = append(edit.DocumentChanges, protocol.RenameFile{
 			Kind:   "rename",
-			OldURI: protocol.DocumentUri(util.PathToURI(oldPath)),
-			NewURI: protocol.DocumentUri(util.PathToURI(newPath)),
+			OldURI: util.PathToURI(oldPath),
+			NewURI: util.PathToURI(newPath),
 		})
 	}
 
@@ -2006,8 +1998,8 @@ class Controller {
 			edit.DocumentChanges = append([]any{
 				protocol.RenameFile{
 					Kind:   "rename",
-					OldURI: protocol.DocumentUri(util.PathToURI(oldPath)),
-					NewURI: protocol.DocumentUri(util.PathToURI(newPath)),
+					OldURI: util.PathToURI(oldPath),
+					NewURI: util.PathToURI(newPath),
 				},
 			}, edit.DocumentChanges...)
 		}
@@ -2106,8 +2098,8 @@ class UserValidator {
 			edit.DocumentChanges = append([]any{
 				protocol.RenameFile{
 					Kind:   "rename",
-					OldURI: protocol.DocumentUri(util.PathToURI(oldPath)),
-					NewURI: protocol.DocumentUri(util.PathToURI(newPath)),
+					OldURI: util.PathToURI(oldPath),
+					NewURI: util.PathToURI(newPath),
 				},
 			}, edit.DocumentChanges...)
 		}

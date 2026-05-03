@@ -22,7 +22,7 @@
 package config
 
 import (
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // sha1 used for path hashing not security
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -108,26 +108,22 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 	}
 
 	if dbPath == "" {
-		var err error
-		dbPath, err = getDefaultDBPath(rootPath)
-		if err != nil {
-			return nil, err
-		}
+		dbPath = getDefaultDBPath(rootPath)
 	}
 	cfg.DBPath = dbPath
 
 	return cfg, nil
 }
 
-func getDefaultDBPath(rootPath string) (string, error) {
+func getDefaultDBPath(rootPath string) string {
 	cacheDir, err := os.UserCacheDir()
 	if err != nil {
 		cacheDir = os.TempDir()
 	}
 
-	h := sha1.Sum([]byte(rootPath))
+	h := sha1.Sum([]byte(rootPath)) //nolint:gosec // sha1 used for path hashing not security
 	projectID := hex.EncodeToString(h[:])
-	return filepath.Join(cacheDir, "php-etymon", projectID, "php-etymon.db"), nil
+	return filepath.Join(cacheDir, "php-etymon", projectID, "php-etymon.db")
 }
 
 func parseWorkers() int {

@@ -39,7 +39,7 @@ func GetRootPath(params *protocol.InitializeParams) (string, error) {
 	return wd, nil
 }
 
-func PointToOffset(content []byte, line int, character int) int {
+func PointToOffset(content []byte, line, character int) int {
 	if line < 0 || character < 0 {
 		return -1
 	}

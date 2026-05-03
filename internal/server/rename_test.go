@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
@@ -109,10 +110,7 @@ func TestBuildRenameWorkspaceEdit_IncludesFileRenameAndQualifiedReplacement(t *t
 		},
 	}
 
-	edit, err := ts.buildRenameWorkspaceEdit(filePath, definition, references, "A\\Bar", "Bar")
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
+	edit := ts.buildRenameWorkspaceEdit(filePath, definition, references, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -197,10 +195,7 @@ func TestBuildRenameWorkspaceEdit_UseAsAliasNotRenamedInCode(t *testing.T) {
 		},
 	}
 
-	edit, err := ts.buildRenameWorkspaceEdit(filePath, definition, references, "A\\Bar", "Bar")
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
+	edit := ts.buildRenameWorkspaceEdit(filePath, definition, references, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -263,10 +258,7 @@ func TestBuildRenameWorkspaceEdit_RenameKinds_ProduceDeclarationEdit(t *testing.
 				EndCol:   strings.Index(content, "Foo") + len("Foo"),
 			}
 
-			edit, err := ts.buildRenameWorkspaceEdit(filePath, definition, nil, "A\\Bar", "Bar")
-			if err != nil {
-				t.Fatalf("unexpected err: %v", err)
-			}
+			edit := ts.buildRenameWorkspaceEdit(filePath, definition, nil, "A\\Bar", "Bar")
 			if edit == nil {
 				t.Fatalf("expected edit")
 			}
@@ -363,10 +355,7 @@ func TestBuildRenameWorkspaceEdit_UseAndShortNameUsage_Renamed(t *testing.T) {
 		},
 	}
 
-	edit, err := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
+	edit := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -469,10 +458,7 @@ func TestBuildRenameWorkspaceEdit_UseWithExplicitAlias_AliasNotRenamed(t *testin
 		},
 	}
 
-	edit, err := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
+	edit := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -486,7 +472,7 @@ func TestBuildRenameWorkspaceEdit_UseWithExplicitAlias_AliasNotRenamed(t *testin
 		if !ok {
 			continue
 		}
-		if string(v.TextDocument.URI) != string(util.PathToURI(usePath)) {
+		if v.TextDocument.URI != util.PathToURI(usePath) {
 			continue
 		}
 		for _, e := range v.Edits {
@@ -572,10 +558,7 @@ func TestBuildRenameWorkspaceEdit_FullyQualifiedNewName_Propagates(t *testing.T)
 		},
 	}
 
-	edit, err := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "Other\\Baz", "Baz")
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
+	edit := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "Other\\Baz", "Baz")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -625,7 +608,7 @@ func TestRenameClass_Positive_RenamesPhpdocReferences(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + defPath)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",
@@ -671,7 +654,7 @@ func TestRenameClass_Positive_PhpdocTypeShapes_AreUpdated(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + defPath)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",
@@ -721,7 +704,7 @@ func TestRenameClass_Negative_PhpdocPlainText_NotRenamed(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + defPath)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",
@@ -775,7 +758,7 @@ func TestRenameClass_Positive_PhpdocTagVariants_AreUpdated(t *testing.T) {
 
 	writeFile(t, defPath, "<?php\nnamespace A;\nclass Foo {}\n")
 
-	var docLines []string
+	docLines := make([]string, 0, len(tags))
 	for _, tag := range tags {
 		docLines = append(docLines, "/** "+tag+" \\A\\Foo */")
 	}
@@ -786,7 +769,7 @@ func TestRenameClass_Positive_PhpdocTagVariants_AreUpdated(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + defPath)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",

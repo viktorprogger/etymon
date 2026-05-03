@@ -10,6 +10,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/server"
 	"github.com/viktorprogger/php-etymon/internal/util"
 )

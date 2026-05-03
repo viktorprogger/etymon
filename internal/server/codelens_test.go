@@ -8,6 +8,7 @@ import (
 	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 )
 
@@ -283,7 +284,7 @@ func TestHandleCodeLens_CachesResult(t *testing.T) {
 	writeFile(t, filePath, src)
 	indexFiles(t, idx, filePath)
 
-	uri := protocol.DocumentUri("file://" + filePath)
+	uri := "file://" + filePath
 	ts.OpenDocument(uri, src)
 
 	params := &protocol.CodeLensParams{
@@ -315,7 +316,7 @@ func TestHandleCodeLens_AfterInvalidation_RebuildsFresh(t *testing.T) {
 	writeFile(t, filePath, src)
 	indexFiles(t, idx, filePath)
 
-	uri := protocol.DocumentUri("file://" + filePath)
+	uri := "file://" + filePath
 	ts.OpenDocument(uri, src)
 
 	params := &protocol.CodeLensParams{
@@ -356,7 +357,7 @@ func TestHandleCodeLens_WithExtendsAndImplements(t *testing.T) {
 	writeFile(t, childPath, childSrc)
 	indexFiles(t, idx, parentPath, ifacePath, childPath)
 
-	childURI := protocol.DocumentUri("file://" + childPath)
+	childURI := "file://" + childPath
 	ts.OpenDocument(childURI, childSrc)
 
 	params := &protocol.CodeLensParams{

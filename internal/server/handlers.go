@@ -5,6 +5,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/logger"
 )
 
@@ -64,7 +65,7 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 	s.config.RootPath = rootPath
 	s.SetContext(ctx)
 
-	progressToken := "php-etymon-index"
+	progressToken := "php-etymon-index" //nolint:gosec // progress token is a constant, not a credential
 	progressCallback := CreateProgressCallback(ctx, progressToken)
 
 	if err := s.InitializeIndexer(ctx, progressCallback); err != nil {
@@ -148,7 +149,7 @@ func getRootPath(params *protocol.InitializeParams) (string, error) {
 	}
 
 	if params.RootURI != nil {
-		uriStr := string(*params.RootURI)
+		uriStr := *params.RootURI
 		if uriStr != "" {
 			path := uriStr
 			if len(path) > 7 && path[:7] == "file://" {

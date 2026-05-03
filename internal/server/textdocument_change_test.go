@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
@@ -24,7 +25,7 @@ func TestHandleDidChange_TriggersReindexAfterThrottle(t *testing.T) {
 	require.NoError(t, err, "OldClass should be in index before change")
 
 	// Simulate an unsaved edit: update in-memory content and notify change
-	uri := protocol.DocumentUri(util.PathToURI(path))
+	uri := util.PathToURI(path)
 	newContent := "<?php\nnamespace App;\nclass NewClass {}\n"
 	ts.docMgr.Set(uri, []byte(newContent))
 
@@ -57,7 +58,7 @@ func TestHandleDidChange_ThrottleCoalescesRapidChanges(t *testing.T) {
 	writeFile(t, path, "<?php\nnamespace App;\nclass OldClass {}\n")
 	indexFiles(t, idx, path)
 
-	uri := protocol.DocumentUri(util.PathToURI(path))
+	uri := util.PathToURI(path)
 
 	// Simulate rapid typing: multiple changes within the throttle window
 	for i := 0; i < 5; i++ {
@@ -103,7 +104,7 @@ func TestHandleDidChange_NoReindexBeforeThrottle(t *testing.T) {
 	writeFile(t, path, "<?php\nnamespace App;\nclass OldClass {}\n")
 	indexFiles(t, idx, path)
 
-	uri := protocol.DocumentUri(util.PathToURI(path))
+	uri := util.PathToURI(path)
 	newContent := "<?php\nnamespace App;\nclass NewClass {}\n"
 	ts.docMgr.Set(uri, []byte(newContent))
 

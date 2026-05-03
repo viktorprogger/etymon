@@ -39,7 +39,7 @@ class PropertyController {
 	indexFiles(t, idx, newPath)
 
 	params := &protocol.CodeActionParams{
-		TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + newPath)},
+		TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + newPath},
 		Range: protocol.Range{
 			Start: protocol.Position{Line: 0, Character: 0},
 			End:   protocol.Position{Line: 0, Character: 0},

@@ -6,6 +6,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/lsp"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -135,12 +136,12 @@ func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.Definition
 		URI: util.PathToURI(symbol.FilePath),
 		Range: protocol.Range{
 			Start: protocol.Position{
-				Line:      uint32(symbol.Line - 1),
-				Character: uint32(symbol.Col),
+				Line:      uint32(symbol.Line - 1), //nolint:gosec // LSP positions are non-negative
+				Character: uint32(symbol.Col),      //nolint:gosec // LSP positions are non-negative
 			},
 			End: protocol.Position{
-				Line:      uint32(symbol.EndLine - 1),
-				Character: uint32(symbol.EndCol),
+				Line:      uint32(symbol.EndLine - 1), //nolint:gosec // LSP positions are non-negative
+				Character: uint32(symbol.EndCol),      //nolint:gosec // LSP positions are non-negative
 			},
 		},
 	}
@@ -175,18 +176,18 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 		return nil, nil
 	}
 
-	var locations []protocol.Location
+	locations := make([]protocol.Location, 0, len(references))
 	for _, ref := range references {
 		location := protocol.Location{
 			URI: util.PathToURI(ref.FilePath),
 			Range: protocol.Range{
 				Start: protocol.Position{
-					Line:      uint32(ref.Line - 1),
-					Character: uint32(ref.Col),
+					Line:      uint32(ref.Line - 1), //nolint:gosec // LSP positions are non-negative
+					Character: uint32(ref.Col),      //nolint:gosec // LSP positions are non-negative
 				},
 				End: protocol.Position{
-					Line:      uint32(ref.EndLine - 1),
-					Character: uint32(ref.EndCol),
+					Line:      uint32(ref.EndLine - 1), //nolint:gosec // LSP positions are non-negative
+					Character: uint32(ref.EndCol),      //nolint:gosec // LSP positions are non-negative
 				},
 			},
 		}
@@ -223,18 +224,18 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 		return nil, nil
 	}
 
-	var locations []protocol.Location
+	locations := make([]protocol.Location, 0, len(implementations))
 	for _, impl := range implementations {
 		location := protocol.Location{
 			URI: util.PathToURI(impl.FilePath),
 			Range: protocol.Range{
 				Start: protocol.Position{
-					Line:      uint32(impl.Line - 1),
-					Character: uint32(impl.Col),
+					Line:      uint32(impl.Line - 1), //nolint:gosec // LSP positions are non-negative
+					Character: uint32(impl.Col),      //nolint:gosec // LSP positions are non-negative
 				},
 				End: protocol.Position{
-					Line:      uint32(impl.EndLine - 1),
-					Character: uint32(impl.EndCol),
+					Line:      uint32(impl.EndLine - 1), //nolint:gosec // LSP positions are non-negative
+					Character: uint32(impl.EndCol),      //nolint:gosec // LSP positions are non-negative
 				},
 			},
 		}

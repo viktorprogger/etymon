@@ -7,6 +7,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -37,8 +38,8 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 
 			return map[string]any{
 				"range": protocol.Range{
-					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
+					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
 				},
 				"placeholder": namespace,
 			}, nil
@@ -73,8 +74,8 @@ func buildPrepareRenameResponseForSymbol(symbol *store.SymbolInfo) any {
 	placeholder := shortSymbolName(symbol.Name)
 	return map[string]any{
 		"range": protocol.Range{
-			Start: protocol.Position{Line: uint32(symbol.Line - 1), Character: uint32(symbol.Col)},
-			End:   protocol.Position{Line: uint32(symbol.EndLine - 1), Character: uint32(symbol.EndCol)},
+			Start: protocol.Position{Line: uint32(symbol.Line - 1), Character: uint32(symbol.Col)},       //nolint:gosec // symbol positions from tree-sitter are non-negative
+			End:   protocol.Position{Line: uint32(symbol.EndLine - 1), Character: uint32(symbol.EndCol)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
 		},
 		"placeholder": placeholder,
 	}
@@ -96,7 +97,7 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		cmdParams := &protocol.ExecuteCommandParams{
 			Command: RenameNamespaceCommand,
 			Arguments: []any{
-				string(params.TextDocument.URI),
+				params.TextDocument.URI,
 				float64(params.Position.Line),
 				float64(params.Position.Character),
 				params.NewName,
@@ -109,11 +110,14 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		if resAny == nil {
 			return nil, nil
 		}
-		res, _ := resAny.(map[string]any)
-		if res == nil {
+		res, ok := resAny.(map[string]any)
+		if !ok || res == nil {
 			return nil, nil
 		}
-		wsEdit, _ := res["workspaceEdit"].(*protocol.WorkspaceEdit)
+		wsEdit, wsOk := res["workspaceEdit"].(*protocol.WorkspaceEdit)
+		if !wsOk {
+			return nil, nil
+		}
 		return wsEdit, nil
 	}
 
@@ -149,16 +153,13 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return nil, nil
 	}
 
-	edit, err := s.buildRenameWorkspaceEdit(symbol.FilePath, symbol, refs, newFullName, newShortName)
-	if err != nil {
-		return nil, err
-	}
+	edit := s.buildRenameWorkspaceEdit(symbol.FilePath, symbol, refs, newFullName, newShortName)
 
 	logger.Debug("workspace edit generated", "documentChanges", len(edit.DocumentChanges))
 	for i, dc := range edit.DocumentChanges {
 		logger.Debug("document change", "index", i, "type", fmt.Sprintf("%T", dc))
 		if textDocEdit, ok := dc.(protocol.TextDocumentEdit); ok {
-			logger.Debug("text document edit", "index", i, "uri", string(textDocEdit.TextDocument.URI), "edits", len(textDocEdit.Edits))
+			logger.Debug("text document edit", "index", i, "uri", textDocEdit.TextDocument.URI, "edits", len(textDocEdit.Edits))
 			for j, edit := range textDocEdit.Edits {
 				if textEdit, ok := edit.(protocol.TextEdit); ok {
 					logger.Debug("text edit", "docIndex", i, "editIndex", j,
@@ -175,7 +176,7 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 	return edit, nil
 }
 
-func buildRenamedSymbolNames(oldFullName string, requestedNewName string) (string, string, error) {
+func buildRenamedSymbolNames(oldFullName, requestedNewName string) (string, string, error) {
 	newName := strings.TrimSpace(requestedNewName)
 	if newName == "" {
 		return "", "", fmt.Errorf("new name is empty")
@@ -208,7 +209,7 @@ func (s *Server) buildRenameWorkspaceEdit(
 	references []store.UsageInfo,
 	newFullName string,
 	newShortName string,
-) (*protocol.WorkspaceEdit, error) {
+) *protocol.WorkspaceEdit {
 	fileContents := map[string][]byte{}
 	readContent := func(path string) ([]byte, error) {
 		if b, ok := fileContents[path]; ok {
@@ -228,8 +229,7 @@ func (s *Server) buildRenameWorkspaceEdit(
 	editTracker := make(map[string]map[string]bool) // path -> rangeKey -> exists
 
 	addEdit := func(path string, r protocol.Range, newText string) {
-		uri := util.PathToURI(path)
-		uriStr := string(uri)
+		uriStr := util.PathToURI(path)
 
 		// Create a unique key for this edit to avoid duplicates
 		rangeKey := fmt.Sprintf("%d:%d-%d:%d:%s", r.Start.Line, r.Start.Character, r.End.Line, r.End.Character, newText)
@@ -250,8 +250,8 @@ func (s *Server) buildRenameWorkspaceEdit(
 	}
 
 	declRange := protocol.Range{
-		Start: protocol.Position{Line: uint32(definitionSymbol.Line - 1), Character: uint32(definitionSymbol.Col)},
-		End:   protocol.Position{Line: uint32(definitionSymbol.EndLine - 1), Character: uint32(definitionSymbol.EndCol)},
+		Start: protocol.Position{Line: uint32(definitionSymbol.Line - 1), Character: uint32(definitionSymbol.Col)},       //nolint:gosec // symbol positions from tree-sitter are non-negative
+		End:   protocol.Position{Line: uint32(definitionSymbol.EndLine - 1), Character: uint32(definitionSymbol.EndCol)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
 	}
 	addEdit(definitionFile, declRange, newShortName)
 
@@ -321,8 +321,8 @@ func (s *Server) buildRenameWorkspaceEdit(
 		}
 
 		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},
-			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
+			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},       //nolint:gosec // symbol positions from tree-sitter are non-negative
+			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
 		}
 		addEdit(path, r, replacement)
 
@@ -334,8 +334,8 @@ func (s *Server) buildRenameWorkspaceEdit(
 			sl, sc := util.OffsetToPoint(content, startOff)
 			el, ec := util.OffsetToPoint(content, endOff)
 			r := protocol.Range{
-				Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-				End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+				Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
+				End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
 			}
 			addEdit(path, r, newShortName)
 		}
@@ -347,14 +347,14 @@ func (s *Server) buildRenameWorkspaceEdit(
 			el, ec := util.OffsetToPoint(content, edit.End)
 
 			r := protocol.Range{
-				Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-				End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+				Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
+				End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
 			}
 			addEdit(path, r, edit.Text)
 		}
 	}
 
-	var docChanges []any
+	docChanges := make([]any, 0, len(byFile)+1)
 
 	// Add TextDocumentEdit operations FIRST (important for file rename compatibility)
 	for uriStr, edits := range byFile {
@@ -371,7 +371,7 @@ func (s *Server) buildRenameWorkspaceEdit(
 		docChanges = append(docChanges, protocol.TextDocumentEdit{
 			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
 				TextDocumentIdentifier: protocol.TextDocumentIdentifier{
-					URI: protocol.DocumentUri(uriStr),
+					URI: uriStr,
 				},
 			},
 			Edits: toAnySlice(edits),
@@ -384,15 +384,15 @@ func (s *Server) buildRenameWorkspaceEdit(
 		if newFilePath != "" && newFilePath != definitionFile {
 			docChanges = append(docChanges, protocol.RenameFile{
 				Kind:   "rename",
-				OldURI: protocol.DocumentUri(util.PathToURI(definitionFile)),
-				NewURI: protocol.DocumentUri(util.PathToURI(newFilePath)),
+				OldURI: util.PathToURI(definitionFile),
+				NewURI: util.PathToURI(newFilePath),
 			})
 		}
 	}
 
 	return &protocol.WorkspaceEdit{
 		DocumentChanges: toAnySlice(docChanges),
-	}, nil
+	}
 }
 
 // shouldRenameFile determines if the file should be renamed based on the symbol name change
@@ -413,7 +413,7 @@ func shouldRenameFile(symbol *store.SymbolInfo, newShortName string) bool {
 }
 
 // generateNewFilePath generates a new file path based on the new symbol name
-func generateNewFilePath(currentPath, oldFullName, newShortName string) string {
+func generateNewFilePath(currentPath, _ /*oldFullName*/, newShortName string) string {
 	dir := filepath.Dir(currentPath)
 	ext := filepath.Ext(currentPath)
 

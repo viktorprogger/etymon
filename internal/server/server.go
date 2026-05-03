@@ -31,6 +31,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/config"
 	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
@@ -55,15 +56,15 @@ const (
 )
 
 type Server struct {
-	config          *config.Config
-	indexerManager  *indexer.Manager
-	docMgr          *DocumentManager
-	ctx             *glsp.Context
-	mu              sync.RWMutex
-	psr4Cache       *fileops.PSR4Cache
-	codeLensCache   *codeLensCache
-	reindexQueue    *reindexQueue
-	changeThrottle  *changeThrottle
+	config         *config.Config
+	indexerManager *indexer.Manager
+	docMgr         *DocumentManager
+	ctx            *glsp.Context
+	mu             sync.RWMutex
+	psr4Cache      *fileops.PSR4Cache
+	codeLensCache  *codeLensCache
+	reindexQueue   *reindexQueue
+	changeThrottle *changeThrottle
 }
 
 func New(cfg *config.Config) *Server {
@@ -133,8 +134,8 @@ func (s *Server) getFileContent(filePath string) ([]byte, error) {
 	uri := util.PathToURI(filePath)
 
 	// Try to get from document manager first (open documents)
-	if content, ok := s.docMgr.Get(protocol.DocumentUri(uri)); ok {
-		return []byte(content), nil
+	if content, ok := s.docMgr.Get(uri); ok {
+		return content, nil
 	}
 
 	// Fall back to reading from disk
@@ -211,7 +212,7 @@ func CreateProgressCallback(ctx *glsp.Context, token string) func(current, total
 
 		percentage := uint32(0)
 		if total > 0 {
-			percentage = uint32((current * 100) / total)
+			percentage = uint32((current * 100) / total) //nolint:gosec // percentage calculation result fits uint32
 		}
 		ctx.Notify(protocol.MethodProgress, protocol.ProgressParams{
 			Token: protocol.ProgressToken{Value: token},
@@ -267,9 +268,5 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 
 	s.SetIndexerManager(mgr)
 
-	if err := mgr.Start(); err != nil {
-		return err
-	}
-
-	return nil
+	return mgr.Start()
 }

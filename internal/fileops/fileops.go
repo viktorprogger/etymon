@@ -20,6 +20,7 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 	treesitter "github.com/tree-sitter/go-tree-sitter"
+
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
@@ -244,7 +245,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 	byURI := map[string][]protocol.TextEdit{}
 	addEdit := func(path string, r protocol.Range, newText string) {
 		uri := util.PathToURI(path)
-		byURI[string(uri)] = append(byURI[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+		byURI[uri] = append(byURI[uri], protocol.TextEdit{Range: r, NewText: newText})
 	}
 
 	if oldNS != strings.Trim(newNS, "\\") {
@@ -252,7 +253,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 		if found {
 			sl, sc := util.OffsetToPoint(oldContent, start)
 			el, ec := util.OffsetToPoint(oldContent, end)
-			addEdit(oldPath, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newNS)
+			addEdit(oldPath, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newNS) //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 	}
 
@@ -261,7 +262,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 		if found {
 			sl, sc := util.OffsetToPoint(oldContent, start)
 			el, ec := util.OffsetToPoint(oldContent, end)
-			addEdit(oldPath, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newClassName)
+			addEdit(oldPath, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newClassName) //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 	}
 
@@ -326,7 +327,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 			}
 		}
 
-		r := protocol.Range{Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)}, End: protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}}
+		r := protocol.Range{Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)}, End: protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		addEdit(path, r, replacement)
 	}
 
@@ -342,7 +343,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 			endOff := loc[1]
 			sl, sc := util.OffsetToPoint(content, startOff)
 			el, ec := util.OffsetToPoint(content, endOff)
-			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(path, r, newClassName)
 		}
 	}
@@ -357,7 +358,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 		for _, edit := range phpdocEdits {
 			sl, sc := util.OffsetToPoint(content, edit.Start)
 			el, ec := util.OffsetToPoint(content, edit.End)
-			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(path, r, edit.Text)
 		}
 	}
@@ -395,8 +396,8 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 					sl, sc := util.OffsetToPoint(content, loc[0])
 					el, ec := util.OffsetToPoint(content, loc[1])
 					r := protocol.Range{
-						Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-						End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+						Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+						End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 					}
 					addEdit(path, r, "")
 				}
@@ -408,7 +409,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 		return &protocol.WorkspaceEdit{}, nil
 	}
 
-	var docChanges []protocol.TextDocumentEdit
+	docChanges := make([]protocol.TextDocumentEdit, 0, len(byURI))
 	for uriStr, edits := range byURI {
 		sort.SliceStable(edits, func(i, j int) bool {
 			if edits[i].Range.Start.Line != edits[j].Range.Start.Line {
@@ -417,7 +418,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 			return edits[i].Range.Start.Character < edits[j].Range.Start.Character
 		})
 		docChanges = append(docChanges, protocol.TextDocumentEdit{
-			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)}},
+			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: uriStr}},
 			Edits:        toAnySlice(edits),
 		})
 	}
@@ -454,7 +455,7 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 	byURI := map[string][]protocol.TextEdit{}
 	addEdit := func(path string, r protocol.Range, newText string) {
 		uri := util.PathToURI(path)
-		byURI[string(uri)] = append(byURI[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+		byURI[uri] = append(byURI[uri], protocol.TextEdit{Range: r, NewText: newText})
 	}
 
 	for _, oldFile := range phpFiles {
@@ -495,7 +496,7 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 			if found {
 				sl, sc := util.OffsetToPoint(oldContent, start)
 				el, ec := util.OffsetToPoint(oldContent, end)
-				addEdit(oldFile, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newNS)
+				addEdit(oldFile, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newNS) //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			}
 		}
 
@@ -527,7 +528,7 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 					replacement = "\\" + replacement
 				}
 			}
-			r := protocol.Range{Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)}, End: protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}}
+			r := protocol.Range{Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)}, End: protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(path, r, replacement)
 		}
 	}
@@ -536,7 +537,7 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 		return &protocol.WorkspaceEdit{}, nil
 	}
 
-	var docChanges []protocol.TextDocumentEdit
+	docChanges := make([]protocol.TextDocumentEdit, 0, len(byURI))
 	for uriStr, edits := range byURI {
 		sort.SliceStable(edits, func(i, j int) bool {
 			if edits[i].Range.Start.Line != edits[j].Range.Start.Line {
@@ -545,7 +546,7 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 			return edits[i].Range.Start.Character < edits[j].Range.Start.Character
 		})
 		docChanges = append(docChanges, protocol.TextDocumentEdit{
-			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)}},
+			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: uriStr}},
 			Edits:        toAnySlice(edits),
 		})
 	}
@@ -558,7 +559,7 @@ func (fo *FileOperations) GetMoveClassInfo(uri string, line, char int) (any, err
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	filePath, err := util.URIToPath(uri)
 	if err != nil {
 		return nil, err
 	}
@@ -605,7 +606,7 @@ func (fo *FileOperations) MoveClass(uri string, line, char int, newNS string) (a
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	filePath, err := util.URIToPath(uri)
 	if err != nil {
 		return nil, err
 	}
@@ -702,7 +703,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	filePath, err := util.URIToPath(uri)
 	if err != nil {
 		return nil, err
 	}
@@ -820,7 +821,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		return name == "vendor" || name == ".git" || name == ".idea" || name == ".vscode" || name == "node_modules"
 	}
 
-	_ = filepath.WalkDir(fo.workspaceRoot, func(path string, d os.DirEntry, werr error) error {
+	walkErr := filepath.WalkDir(fo.workspaceRoot, func(path string, d os.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
@@ -883,6 +884,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		}
 		return nil
 	})
+	if walkErr != nil {
+		logger.Debug("walkDir error in RenameNamespace", "error", walkErr)
+	}
 
 	addEdit := func(path string, r protocol.Range, newText string) {
 		byPath[filepath.Clean(path)] = append(byPath[filepath.Clean(path)], protocol.TextEdit{Range: r, NewText: newText})
@@ -904,8 +908,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		sl, sc := offsetToPoint(fileB, startOffset)
 		el, ec := offsetToPoint(fileB, endOffset)
 		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 		addEdit(path, r, "")
 	}
@@ -917,8 +921,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		}
 		sl, sc := offsetToPoint(fileB, off)
 		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-			End:   protocol.Position{Line: uint32(sl), Character: uint32(sc)},
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+			End:   protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 		addEdit(path, r, newText)
 	}
@@ -935,7 +939,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		for _, loc := range locs {
 			sl, sc := offsetToPoint(fileB, loc[0])
 			el, ec := offsetToPoint(fileB, loc[1])
-			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(p, r, newBase)
 		}
 
@@ -944,7 +948,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 			for _, loc := range relLocs {
 				sl, sc := offsetToPoint(fileB, loc[0])
 				el, ec := offsetToPoint(fileB, loc[1])
-				r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+				r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 				addEdit(p, r, newRel)
 			}
 		}
@@ -953,7 +957,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		for _, e := range phpDocEdits {
 			sl, sc := offsetToPoint(fileB, e.Start)
 			el, ec := offsetToPoint(fileB, e.End)
-			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}
+			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(p, r, e.Text)
 		}
 	}
@@ -1077,7 +1081,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		}
 	}
 
-	var documentChanges []any
+	documentChanges := make([]any, 0, len(plans))
 
 	oldDirs := make(map[string]bool)
 
@@ -1135,7 +1139,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 				return false
 			}
 			var bad bool
-			_ = filepath.WalkDir(oldDir, func(p string, d os.DirEntry, werr error) error {
+			walkErr := filepath.WalkDir(oldDir, func(p string, d os.DirEntry, werr error) error {
 				if werr != nil {
 					bad = true
 					return werr
@@ -1160,6 +1164,9 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 				}
 				return nil
 			})
+			if walkErr != nil && !bad {
+				_ = walkErr // WalkDir stopped early due to "extra file"
+			}
 			return !bad
 		}
 
@@ -1231,8 +1238,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 
 			dirRenames = append(dirRenames, protocol.RenameFile{
 				Kind:   "rename",
-				OldURI: protocol.DocumentUri(util.PathToURI(oldDir)),
-				NewURI: protocol.DocumentUri(util.PathToURI(newDir)),
+				OldURI: util.PathToURI(oldDir),
+				NewURI: util.PathToURI(newDir),
 			})
 			dirRenameMap[filepath.Clean(oldDir)] = filepath.Clean(newDir)
 			chosenOldDirs = append(chosenOldDirs, oldDir)
@@ -1260,8 +1267,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		}
 		fileRenames = append(fileRenames, protocol.RenameFile{
 			Kind:   "rename",
-			OldURI: protocol.DocumentUri(util.PathToURI(pl.OldExp)),
-			NewURI: protocol.DocumentUri(util.PathToURI(pl.NewExp)),
+			OldURI: util.PathToURI(pl.OldExp),
+			NewURI: util.PathToURI(pl.NewExp),
 		})
 		oldDir := filepath.Dir(pl.OldExp)
 		if oldDir != "" && oldDir != "." && oldDir != fo.workspaceRoot {
@@ -1298,7 +1305,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 
 	for p, edits := range byPath {
 		finalPath := mapPathAfterRenames(p)
-		uriStr := string(util.PathToURI(finalPath))
+		uriStr := util.PathToURI(finalPath)
 		sort.Slice(edits, func(i, j int) bool {
 			if edits[i].Range.Start.Line != edits[j].Range.Start.Line {
 				return edits[i].Range.Start.Line < edits[j].Range.Start.Line
@@ -1308,7 +1315,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		editsAny := toAnySlice(edits)
 		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
 			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
-				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)},
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: uriStr},
 				Version:                nil,
 			},
 			Edits: editsAny,
@@ -1389,7 +1396,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 			if dirBecomesEmpty(currentDir) {
 				documentChanges = append(documentChanges, protocol.DeleteFile{
 					Kind: "delete",
-					URI:  protocol.DocumentUri(util.PathToURI(currentDir)),
+					URI:  util.PathToURI(currentDir),
 					Options: &protocol.DeleteFileOptions{
 						Recursive:         boolPtr(false),
 						IgnoreIfNotExists: boolPtr(true),
@@ -1467,7 +1474,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 	byFile := map[string][]protocol.TextEdit{}
 	addEdit := func(path string, r protocol.Range, newText string) {
 		uri := util.PathToURI(path)
-		byFile[string(uri)] = append(byFile[string(uri)], protocol.TextEdit{Range: r, NewText: newText})
+		byFile[uri] = append(byFile[uri], protocol.TextEdit{Range: r, NewText: newText})
 	}
 
 	addReplaceOffsetEdit := func(path string, startOffset int, endOffset int, newText string) {
@@ -1481,8 +1488,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		sl, sc := util.OffsetToPoint(content, startOffset)
 		el, ec := util.OffsetToPoint(content, endOffset)
 		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 		addEdit(path, r, newText)
 	}
@@ -1505,8 +1512,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 				sl, sc := util.OffsetToPoint(defContent, start)
 				el, ec := util.OffsetToPoint(defContent, end)
 				r := protocol.Range{
-					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 				}
 				addEdit(oldDefinitionFile, r, newNamespace)
 			}
@@ -1558,8 +1565,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 				sl, sc := util.OffsetToPoint(dc, start)
 				el, ec := util.OffsetToPoint(dc, end)
 				r := protocol.Range{
-					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)},
-					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)},
+					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 				}
 				addEdit(oldDefinitionFile, r, newShortName)
 			}
@@ -1880,7 +1887,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 	phpDocInsertedUseByFile := map[string]bool{}
 
 	// Expand affected files via phpdoc scanning
-	_ = filepath.WalkDir(fo.workspaceRoot, func(path string, d os.DirEntry, werr error) error {
+	walkErr2 := filepath.WalkDir(fo.workspaceRoot, func(path string, d os.DirEntry, werr error) error {
 		if werr != nil || d == nil {
 			return nil
 		}
@@ -1903,6 +1910,9 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		}
 		return nil
 	})
+	if walkErr2 != nil {
+		logger.Debug("walkDir error in buildMoveClassWorkspaceEdit", "error", walkErr2)
+	}
 
 	ensureUseForPhpDocShort := func(path string) {
 		if noOpMove || strings.TrimSpace(newNamespace) == "" {
@@ -2107,8 +2117,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		}
 
 		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},
-			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)},
+			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},       //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 		addEdit(path, r, replacement)
 	}
@@ -2134,7 +2144,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		}
 	}
 
-	var documentChanges []any
+	documentChanges := make([]any, 0, len(byFile)+1)
 	for uriStr, edits := range byFile {
 		sort.Slice(edits, func(i, j int) bool {
 			if edits[i].Range.Start.Line != edits[j].Range.Start.Line {
@@ -2144,7 +2154,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		})
 		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
 			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
-				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uriStr)},
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: uriStr},
 			},
 			Edits: toAnySlice(edits),
 		})
@@ -2153,8 +2163,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 	if filepath.Clean(oldDefinitionFile) != filepath.Clean(newDefinitionFile) {
 		documentChanges = append(documentChanges, protocol.RenameFile{
 			Kind:   "rename",
-			OldURI: protocol.DocumentUri(util.PathToURI(oldDefinitionFile)),
-			NewURI: protocol.DocumentUri(util.PathToURI(newDefinitionFile)),
+			OldURI: util.PathToURI(oldDefinitionFile),
+			NewURI: util.PathToURI(newDefinitionFile),
 		})
 
 		mappings, merr := fo.parsePSR4Mappings()
@@ -2189,7 +2199,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 				}
 				documentChanges = append(documentChanges, protocol.DeleteFile{
 					Kind: "delete",
-					URI:  protocol.DocumentUri(util.PathToURI(curDir)),
+					URI:  util.PathToURI(curDir),
 					Options: &protocol.DeleteFileOptions{
 						Recursive:         boolPtr(false),
 						IgnoreIfNotExists: boolPtr(true),
@@ -2222,14 +2232,14 @@ func (fo *FileOperations) parsePSR4Mappings() (psr4Mappings, error) {
 			return mappings, nil
 		}
 	}
-	mappings, err := fo.loadPSR4Mappings()
-	if err == nil && fo.psr4Cache != nil {
+	mappings := fo.loadPSR4Mappings()
+	if fo.psr4Cache != nil {
 		fo.psr4Cache.set(composerPath, mappings)
 	}
-	return mappings, err
+	return mappings, nil
 }
 
-func (fo *FileOperations) loadPSR4Mappings() (psr4Mappings, error) {
+func (fo *FileOperations) loadPSR4Mappings() psr4Mappings {
 	composerPath := filepath.Join(fo.workspaceRoot, "composer.json")
 	b, err := fo.getContent(composerPath)
 	if err != nil {
@@ -2237,21 +2247,27 @@ func (fo *FileOperations) loadPSR4Mappings() (psr4Mappings, error) {
 		b, err = os.ReadFile(composerPath)
 		if err != nil {
 			logger.Debug("parsePSR4Mappings: composer.json not found", "path", composerPath, "err", err)
-			return nil, nil
+			return nil
 		}
 	}
 
 	var doc map[string]any
 	if err := json.Unmarshal(b, &doc); err != nil {
 		logger.Debug("parsePSR4Mappings: failed to parse composer.json", "path", composerPath, "err", err)
-		return nil, nil
+		return nil
 	}
 
 	out := psr4Mappings{}
 
 	// Read autoload.psr-4 first (takes priority)
-	autoload, _ := doc["autoload"].(map[string]any)
-	psr4, _ := autoload["psr-4"].(map[string]any)
+	var autoload map[string]any
+	if a, ok := doc["autoload"].(map[string]any); ok {
+		autoload = a
+	}
+	var psr4 map[string]any
+	if p, ok := autoload["psr-4"].(map[string]any); ok {
+		psr4 = p
+	}
 	for k, v := range psr4 {
 		prefix := strings.Trim(k, "\\")
 		if prefix == "" {
@@ -2278,8 +2294,14 @@ func (fo *FileOperations) loadPSR4Mappings() (psr4Mappings, error) {
 	}
 
 	// Read autoload-dev.psr-4 (only add if prefix not already defined)
-	autoloadDev, _ := doc["autoload-dev"].(map[string]any)
-	psr4Dev, _ := autoloadDev["psr-4"].(map[string]any)
+	var autoloadDev map[string]any
+	if a, ok := doc["autoload-dev"].(map[string]any); ok {
+		autoloadDev = a
+	}
+	var psr4Dev map[string]any
+	if p, ok := autoloadDev["psr-4"].(map[string]any); ok {
+		psr4Dev = p
+	}
 	for k, v := range psr4Dev {
 		prefix := strings.Trim(k, "\\")
 		if prefix == "" {
@@ -2311,12 +2333,12 @@ func (fo *FileOperations) loadPSR4Mappings() (psr4Mappings, error) {
 
 	if len(out) == 0 {
 		logger.Debug("parsePSR4Mappings: no PSR-4 mappings found in composer.json", "path", composerPath)
-		return nil, nil
+		return nil
 	}
-	return out, nil
+	return out
 }
 
-func (fo *FileOperations) isPSR4Compliant(filePath string, fullName string, mappings psr4Mappings) bool {
+func (fo *FileOperations) isPSR4Compliant(filePath, fullName string, mappings psr4Mappings) bool {
 	fullName = strings.Trim(fullName, "\\")
 	filePath = filepath.Clean(filePath)
 	for prefix, dirs := range mappings {
@@ -2433,7 +2455,7 @@ func namespaceOf(fullName string) string {
 	return ""
 }
 
-func joinName(a string, b string) string {
+func joinName(a, b string) string {
 	a = strings.Trim(a, "\\")
 	b = strings.Trim(b, "\\")
 	if a == "" {

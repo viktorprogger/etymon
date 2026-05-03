@@ -8,7 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "github.com/mattn/go-sqlite3" // register sqlite3 driver
+
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
@@ -187,7 +188,7 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 
 		chunk := files[start:end]
 		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
-		query := "SELECT file_path, mtime_ns, size FROM file_state WHERE file_path IN (" + placeholders + ")"
+		query := "SELECT file_path, mtime_ns, size FROM file_state WHERE file_path IN (" + placeholders + ")" //nolint:gosec // SQL uses internal constants, not user input
 
 		args := make([]any, 0, len(chunk))
 		for _, f := range chunk {
@@ -285,7 +286,7 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
 	allSymbols := make([]analysis.Symbol, 0, 1024)
 	if len(files) > 0 {
@@ -303,7 +304,7 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 		// Query class/interface names before deleting symbols, so we can clean
 		// inheritance and implementations tables (which have no file_path column).
 		classRows, err := tx.Query(
-			"SELECT name FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?) AND kind IN ('class', 'interface')",
+			"SELECT name FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?) AND kind IN ('class', 'interface')", //nolint:gosec // SQL uses internal constants, not user input
 			args...)
 		if err != nil {
 			return fmt.Errorf("failed to query class names for reindex: %w", err)
@@ -324,21 +325,21 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 
 		if len(classNames) > 0 {
 			if _, err := tx.Exec(
-				"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)",
+				"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
 				classNames...); err != nil {
 				return fmt.Errorf("failed to delete from inheritance: %w", err)
 			}
 			if _, err := tx.Exec(
-				"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)",
+				"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
 				classNames...); err != nil {
 				return fmt.Errorf("failed to delete from implementations: %w", err)
 			}
 		}
 
-		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil {
+		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
 			return err
 		}
-		if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil {
+		if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
 			return err
 		}
 	}
@@ -428,7 +429,7 @@ func (s *Storage) initSchema() error {
 
 const sqliteInsertBatchSize = 1000
 
-func valuesPlaceholders(rows int, cols int) string {
+func valuesPlaceholders(rows, cols int) string {
 	if rows <= 0 || cols <= 0 {
 		return ""
 	}
@@ -592,7 +593,7 @@ func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
 	if err := indexSymbolsTx(tx, symbols); err != nil {
 		return err
@@ -707,13 +708,14 @@ func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInf
 		}
 		if line >= u.Line && line <= u.EndLine {
 			match := false
-			if u.Line == u.EndLine {
+			switch {
+			case u.Line == u.EndLine:
 				match = col >= u.Col && col <= u.EndCol
-			} else if line == u.Line {
+			case line == u.Line:
 				match = col >= u.Col
-			} else if line == u.EndLine {
+			case line == u.EndLine:
 				match = col <= u.EndCol
-			} else {
+			default:
 				match = true
 			}
 			if match {
@@ -843,7 +845,7 @@ func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 	return parents, nil
 }
 
-func (s *Storage) FindMethodInterfaceImplementation(methodName string, className string) ([]SymbolInfo, error) {
+func (s *Storage) FindMethodInterfaceImplementation(methodName, className string) ([]SymbolInfo, error) {
 	query := `
 		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
 		FROM symbols s
@@ -901,7 +903,7 @@ func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolIn
 	return interfaces, nil
 }
 
-func (s *Storage) IsFileUpToDate(filePath string, mtimeNs int64, size int64) (bool, error) {
+func (s *Storage) IsFileUpToDate(filePath string, mtimeNs, size int64) (bool, error) {
 	const query = `SELECT mtime_ns, size FROM file_state WHERE file_path = ? LIMIT 1`
 
 	var storedMtimeNs int64
@@ -917,12 +919,12 @@ func (s *Storage) IsFileUpToDate(filePath string, mtimeNs int64, size int64) (bo
 	return storedMtimeNs == mtimeNs && storedSize == size, nil
 }
 
-func (s *Storage) ReindexFileSymbols(filePath string, mtimeNs int64, size int64, symbols []analysis.Symbol) error {
+func (s *Storage) ReindexFileSymbols(filePath string, mtimeNs, size int64, symbols []analysis.Symbol) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
 	if _, err := tx.Exec("DELETE FROM symbols WHERE file_path = ?", filePath); err != nil {
 		return err
@@ -952,7 +954,7 @@ func (s *Storage) ClearFile(filePath string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
 	queries := []string{
 		"DELETE FROM symbols WHERE file_path = ?",
@@ -974,7 +976,7 @@ func (s *Storage) ClearAll() error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
 	queries := []string{
 		"DELETE FROM symbols",

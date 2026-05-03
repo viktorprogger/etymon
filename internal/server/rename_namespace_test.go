@@ -405,7 +405,7 @@ func TestTextDocumentRename_Positive_OnNamespaceDeclaration_RenamesNamespace(t *
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + bazOld)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + bazOld},
 			Position:     protocol.Position{Line: 1, Character: 15},
 		},
 		NewName: "App\\Foo1\\Bar",
@@ -578,7 +578,7 @@ func TestRenameNamespace_Positive_PhpdocTagVariants_AreUpdated(t *testing.T) {
 	consumer := filepath.Join(root, "src", "Consumer.php")
 
 	writeFile(t, defOld, "<?php\nnamespace App\\Foo;\nclass Foo {}\n")
-	var docLines []string
+	docLines := make([]string, 0, len(tags))
 	for _, tag := range tags {
 		docLines = append(docLines, "/** "+tag+" \\App\\Foo\\Foo */")
 	}

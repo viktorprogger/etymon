@@ -32,13 +32,13 @@ class User extends Model
 	if err != nil {
 		log.Fatalf("Failed to parse PHP: %v", err)
 	}
-	if doc.Tree != nil {
-		defer doc.Tree.Close()
-	}
 	fmt.Println("✓ Parsing successful")
 
 	// Test symbol extraction
 	symbols, err := analysis.ExtractSymbols(doc)
+	if doc.Tree != nil {
+		doc.Tree.Close()
+	}
 	if err != nil {
 		log.Fatalf("Failed to extract symbols: %v", err)
 	}
@@ -57,26 +57,28 @@ class User extends Model
 		DBPath:   tempDB,
 	}
 
-	indexer, err := indexer.NewIndexer(config)
+	idx, err := indexer.NewIndexer(config)
 	if err != nil {
 		log.Fatalf("Failed to create indexer: %v", err)
 	}
-	defer indexer.Stop()
 
-	if err := indexer.ReindexFile("test_temp.php"); err != nil {
+	if err := idx.ReindexFile("test_temp.php"); err != nil {
+		idx.Stop()
 		log.Fatalf("Failed to index symbols: %v", err)
 	}
 	fmt.Println("✓ Symbol indexing successful")
 
 	// Test symbol lookup
-	userSymbol, err := indexer.FindDefinition("App\\Models\\User")
+	userSymbol, err := idx.FindDefinition("App\\Models\\User")
 	if err != nil {
+		idx.Stop()
 		log.Fatalf("Failed to find User definition: %v", err)
 	}
 	fmt.Printf("✓ Found definition: %s at %s:%d\n", userSymbol.Name, userSymbol.FilePath, userSymbol.Line)
 
 	// Test inheritance lookup
-	children, err := indexer.FindChildren("Illuminate\\Database\\Eloquent\\Model")
+	children, err := idx.FindChildren("Illuminate\\Database\\Eloquent\\Model")
+	idx.Stop()
 	if err != nil {
 		log.Printf("Warning: Failed to find children of Model: %v", err)
 	} else {

@@ -269,7 +269,7 @@ class PropertyController {
 
 	for _, change := range edit.DocumentChanges {
 		if textEdit, ok := change.(protocol.TextDocumentEdit); ok {
-			uri := string(textEdit.TextDocument.URI)
+			uri := textEdit.TextDocument.URI
 
 			if strings.Contains(uri, "PropertyController.php") {
 				for _, e := range textEdit.Edits {
@@ -291,7 +291,7 @@ class PropertyController {
 	// Verify the old namespace is not preserved
 	for _, change := range edit.DocumentChanges {
 		if textEdit, ok := change.(protocol.TextDocumentEdit); ok {
-			uri := string(textEdit.TextDocument.URI)
+			uri := textEdit.TextDocument.URI
 			if strings.Contains(uri, "PropertyController.php") {
 				for _, e := range textEdit.Edits {
 					if te, ok := e.(protocol.TextEdit); ok {

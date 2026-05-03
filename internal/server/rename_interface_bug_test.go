@@ -39,7 +39,7 @@ interface OldInterfaceName
 	// Test prepare rename
 	params := &protocol.PrepareRenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + interfacePath)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + interfacePath},
 			Position:     protocol.Position{Line: 6, Character: 10}, // On "OldInterfaceName"
 		},
 	}
@@ -78,7 +78,7 @@ interface OldInterfaceName
 	// Test actual rename
 	renameParams := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + interfacePath)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + interfacePath},
 			Position:     protocol.Position{Line: 6, Character: 10},
 		},
 		NewName: "NewInterfaceName",
@@ -154,7 +154,7 @@ interface OldInterfaceName
 	// Test rename operation
 	renameParams := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri("file://" + interfacePath)},
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + interfacePath},
 			Position:     protocol.Position{Line: 2, Character: 10},
 		},
 		NewName: "NewInterfaceName",

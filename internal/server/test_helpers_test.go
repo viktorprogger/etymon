@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/config"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
@@ -91,12 +92,12 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 		if !ok {
 			continue
 		}
-		oldUriPath, err := util.URIToPath(rf.OldURI)
+		oldURIPath, err := util.URIToPath(rf.OldURI)
 		if err != nil {
 			t.Fatalf("old uriToPath: %v", err)
 		}
-		oldUriPath = filepath.Clean(oldUriPath)
-		oldPath := oldUriPath
+		oldURIPath = filepath.Clean(oldURIPath)
+		oldPath := oldURIPath
 		if _, err := os.Stat(oldPath); err != nil {
 			if os.IsNotExist(err) {
 				if alt, ok := renameNewToOld[oldPath]; ok {

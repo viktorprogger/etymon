@@ -356,9 +356,7 @@ func (i *Indexer) Stop() {
 	i.scanWg.Wait()
 	i.checkWg.Wait()
 
-	if i.filesToIndexChan != nil {
-		// checkFilesUpToDate is responsible for closing this channel.
-	}
+	// filesToIndexChan: checkFilesUpToDate is responsible for closing this channel.
 
 	i.indexingReadyOnce.Do(func() {
 		if i.indexingReady != nil {
@@ -423,10 +421,8 @@ func (i *Indexer) checkFilesUpToDate() {
 		})
 	}()
 
-	var batch []store.FileCheckInfo
-	var batchPaths []fileToIndex
-	batch = make([]store.FileCheckInfo, 0, 500)
-	batchPaths = make([]fileToIndex, 0, 500)
+	batch := make([]store.FileCheckInfo, 0, 500)
+	batchPaths := make([]fileToIndex, 0, 500)
 
 	flush := func() error {
 		if len(batch) == 0 {
@@ -532,7 +528,7 @@ func (i *Indexer) scanProject() {
 	}()
 
 	var files []fileWithStat
-	var validRoots []string
+	validRoots := make([]string, 0, len(i.workspaceRoots))
 
 	// Filter out empty or invalid workspace roots
 	for _, root := range i.workspaceRoots {
@@ -583,7 +579,7 @@ func (i *Indexer) scanProject() {
 	logger.Info("project scanning completed", "files", len(files), "roots", len(validRoots))
 
 	total := len(files)
-	atomic.StoreInt32(&i.startupTotal, int32(total))
+	atomic.StoreInt32(&i.startupTotal, int32(total)) //nolint:gosec // file count fits int32
 	if i.startupProgressCb != nil {
 		atomic.StoreInt32(&i.startupDone, 0)
 		i.startupEndOnce = sync.Once{}
@@ -950,7 +946,7 @@ func (i *Indexer) FindParents(childName string) ([]store.SymbolInfo, error) {
 	return i.storage.FindParents(childName)
 }
 
-func (i *Indexer) FindMethodInterfaceImplementation(methodName string, className string) ([]store.SymbolInfo, error) {
+func (i *Indexer) FindMethodInterfaceImplementation(methodName, className string) ([]store.SymbolInfo, error) {
 	return i.storage.FindMethodInterfaceImplementation(methodName, className)
 }
 

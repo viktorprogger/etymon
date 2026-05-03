@@ -18,11 +18,12 @@ import (
 	"strings"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/errors"
 )
 
 func URIToPath(uri protocol.DocumentUri) (string, error) {
-	uriStr := string(uri)
+	uriStr := uri
 	if !strings.HasPrefix(uriStr, "file://") {
 		return "", errors.Wrap("URIToPath", fmt.Errorf("%w: %s", errors.ErrInvalidURI, uriStr))
 	}
@@ -45,7 +46,7 @@ func PathToURI(path string) protocol.DocumentUri {
 	if runtime.GOOS == "windows" {
 		path = "/" + filepath.ToSlash(path)
 	}
-	return protocol.DocumentUri("file://" + path)
+	return "file://" + path
 }
 
 func PointToOffset(content []byte, line, col int) int {

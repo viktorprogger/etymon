@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
@@ -27,8 +28,8 @@ func TestWorkspaceWillRenameFiles_DoesNotReturnRenameFileOrDeleteFile(t *testing
 	params := &protocol.RenameFilesParams{
 		Files: []protocol.FileRename{
 			{
-				OldURI: protocol.DocumentUri(util.PathToURI(oldPath)),
-				NewURI: protocol.DocumentUri(util.PathToURI(newPath)),
+				OldURI: util.PathToURI(oldPath),
+				NewURI: util.PathToURI(newPath),
 			},
 		},
 	}

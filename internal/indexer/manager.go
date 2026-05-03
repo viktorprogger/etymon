@@ -2,7 +2,7 @@ package indexer
 
 import (
 	"context"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // progress counter is bounded by total, sha1 used for path hashing not security
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -61,8 +61,8 @@ func wrapMultiRootCallback(n int, combined ProgressCallback) []ProgressCallback 
 	for i := 0; i < n; i++ {
 		i := i
 		callbacks[i] = func(current, total int, message string) {
-			atomic.StoreInt32(&dones[i], int32(current))
-			atomic.StoreInt32(&totals[i], int32(total))
+			atomic.StoreInt32(&dones[i], int32(current)) //nolint:gosec // progress counter is bounded by total, sha1 used for path hashing not security
+			atomic.StoreInt32(&totals[i], int32(total))  //nolint:gosec // progress counter is bounded by total, sha1 used for path hashing not security
 
 			minPct := 100
 			for j := 0; j < n; j++ {
@@ -104,12 +104,7 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 	if config.Mode == ModeShared {
 		dbPath := config.DBPath
 		if dbPath == "" {
-			var err error
-			dbPath, err = getDefaultDBPath(config.RootPath)
-			if err != nil {
-				cancel()
-				return nil, fmt.Errorf("failed to get default DB path: %w", err)
-			}
+			dbPath = getDefaultDBPath(config.RootPath)
 		}
 
 		idxConfig := IndexerConfig{
@@ -130,11 +125,7 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 	} else {
 		callbacks := wrapMultiRootCallback(len(config.WorkspaceRoots), config.ProgressCallback)
 		for i, root := range config.WorkspaceRoots {
-			dbPath, err := getDefaultDBPath(root)
-			if err != nil {
-				cancel()
-				return nil, fmt.Errorf("failed to get DB path for root %s: %w", root, err)
-			}
+			dbPath := getDefaultDBPath(root)
 
 			idxConfig := IndexerConfig{
 				RootPath:                root,
@@ -157,15 +148,15 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 	return m, nil
 }
 
-func getDefaultDBPath(rootPath string) (string, error) {
+func getDefaultDBPath(rootPath string) string {
 	cacheDir, err := os.UserCacheDir()
 	if err != nil {
 		cacheDir = os.TempDir()
 	}
 
-	h := sha1.Sum([]byte(rootPath))
+	h := sha1.Sum([]byte(rootPath)) //nolint:gosec // progress counter is bounded by total, sha1 used for path hashing not security
 	projectID := hex.EncodeToString(h[:])
-	return filepath.Join(cacheDir, "php-etymon", projectID, "php-etymon.db"), nil
+	return filepath.Join(cacheDir, "php-etymon", projectID, "php-etymon.db")
 }
 
 func (m *Manager) Start() error {

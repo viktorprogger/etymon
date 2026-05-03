@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
@@ -22,20 +23,20 @@ func NewDocumentManager() *DocumentManager {
 func (dm *DocumentManager) Set(uri protocol.DocumentUri, content []byte) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
-	dm.docs[string(uri)] = content
+	dm.docs[uri] = content
 }
 
 func (dm *DocumentManager) Get(uri protocol.DocumentUri) ([]byte, bool) {
 	dm.mu.RLock()
 	defer dm.mu.RUnlock()
-	content, ok := dm.docs[string(uri)]
+	content, ok := dm.docs[uri]
 	return content, ok
 }
 
 func (dm *DocumentManager) Delete(uri protocol.DocumentUri) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
-	delete(dm.docs, string(uri))
+	delete(dm.docs, uri)
 }
 
 func (dm *DocumentManager) GetContent(uri protocol.DocumentUri, filePath string) ([]byte, error) {
@@ -49,7 +50,7 @@ func (dm *DocumentManager) ApplyChanges(uri protocol.DocumentUri, changes []any)
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
-	uriStr := string(uri)
+	uriStr := uri
 	content, ok := dm.docs[uriStr]
 	if !ok {
 		return nil

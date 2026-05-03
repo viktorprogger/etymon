@@ -8,6 +8,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -28,8 +29,8 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 	processedFiles := make(map[string]bool)
 
 	for _, fileOp := range params.Files {
-		oldURI := string(fileOp.OldURI)
-		newURI := string(fileOp.NewURI)
+		oldURI := fileOp.OldURI
+		newURI := fileOp.NewURI
 
 		if oldURI == "" || newURI == "" {
 			logger.Warn("skipping file operation with empty URI", "old", oldURI, "new", newURI)
@@ -123,8 +124,8 @@ func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.Rename
 	var reindexErrors []error
 
 	for _, fileOp := range params.Files {
-		oldURI := string(fileOp.OldURI)
-		newURI := string(fileOp.NewURI)
+		oldURI := fileOp.OldURI
+		newURI := fileOp.NewURI
 
 		if oldURI == "" || newURI == "" {
 			logger.Warn("skipping file operation with empty URI", "old", oldURI, "new", newURI)
@@ -186,7 +187,7 @@ func (s *Server) walkAndReindex(dirPath string) error {
 	}
 
 	for _, entry := range entries {
-		fullPath := dirPath + string(os.PathSeparator) + entry.Name()
+		fullPath := filepath.Join(dirPath, entry.Name())
 
 		if entry.IsDir() {
 			if shouldSkipDirectory(entry.Name()) {

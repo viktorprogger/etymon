@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
@@ -33,7 +34,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 		return nil, nil
 	}
 
-	var lenses []protocol.CodeLens
+	lenses := make([]protocol.CodeLens, 0, len(symbols))
 	for _, sym := range symbols {
 		// Skip symbols that don't need code lens
 		if sym.Kind != analysis.SymbolKindClass &&
@@ -47,12 +48,12 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 
 		lensRange := protocol.Range{
 			Start: protocol.Position{
-				Line:      uint32(sym.Range.StartPoint.Row),
-				Character: uint32(sym.Range.StartPoint.Column),
+				Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+				Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 			},
 			End: protocol.Position{
-				Line:      uint32(sym.Range.EndPoint.Row),
-				Character: uint32(sym.Range.EndPoint.Column),
+				Line:      uint32(sym.Range.EndPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+				Character: uint32(sym.Range.EndPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 			},
 		}
 
@@ -97,12 +98,12 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 				URI: pathToURI(ref.FilePath),
 				Range: protocol.Range{
 					Start: protocol.Position{
-						Line:      uint32(ref.Line - 1),
-						Character: uint32(ref.Col),
+						Line:      uint32(ref.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+						Character: uint32(ref.Col),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 					End: protocol.Position{
-						Line:      uint32(ref.EndLine - 1),
-						Character: uint32(ref.EndCol),
+						Line:      uint32(ref.EndLine - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+						Character: uint32(ref.EndCol),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 				},
 			})
@@ -114,8 +115,8 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			Arguments: []any{
 				pathToURI(sym.FilePath),
 				protocol.Position{
-					Line:      uint32(sym.Range.StartPoint.Row),
-					Character: uint32(sym.Range.StartPoint.Column),
+					Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+					Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 				},
 				locations,
 			},
@@ -179,20 +180,20 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 				Arguments: []any{
 					pathToURI(sym.FilePath),
 					protocol.Position{
-						Line:      uint32(sym.Range.StartPoint.Row),
-						Character: uint32(sym.Range.StartPoint.Column),
+						Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+						Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 					[]protocol.Location{
 						{
 							URI: pathToURI(interfaceMethod.FilePath),
 							Range: protocol.Range{
 								Start: protocol.Position{
-									Line:      uint32(interfaceMethod.Line - 1),
-									Character: uint32(interfaceMethod.Col),
+									Line:      uint32(interfaceMethod.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+									Character: uint32(interfaceMethod.Col),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 								},
 								End: protocol.Position{
-									Line:      uint32(interfaceMethod.EndLine - 1),
-									Character: uint32(interfaceMethod.EndCol),
+									Line:      uint32(interfaceMethod.EndLine - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+									Character: uint32(interfaceMethod.EndCol),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 								},
 							},
 						},
@@ -276,20 +277,20 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 				Arguments: []any{
 					pathToURI(sym.FilePath),
 					protocol.Position{
-						Line:      uint32(sym.Range.StartPoint.Row),
-						Character: uint32(sym.Range.StartPoint.Column),
+						Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+						Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 					[]protocol.Location{
 						{
 							URI: pathToURI(method.FilePath),
 							Range: protocol.Range{
 								Start: protocol.Position{
-									Line:      uint32(method.Line - 1),
-									Character: uint32(method.Col),
+									Line:      uint32(method.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+									Character: uint32(method.Col),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 								},
 								End: protocol.Position{
-									Line:      uint32(method.EndLine - 1),
-									Character: uint32(method.EndCol),
+									Line:      uint32(method.EndLine - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+									Character: uint32(method.EndCol),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 								},
 							},
 						},
@@ -304,12 +305,12 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 					URI: pathToURI(method.FilePath),
 					Range: protocol.Range{
 						Start: protocol.Position{
-							Line:      uint32(method.Line - 1),
-							Character: uint32(method.Col),
+							Line:      uint32(method.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+							Character: uint32(method.Col),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 						},
 						End: protocol.Position{
-							Line:      uint32(method.EndLine - 1),
-							Character: uint32(method.EndCol),
+							Line:      uint32(method.EndLine - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+							Character: uint32(method.EndCol),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 						},
 					},
 				})
@@ -321,8 +322,8 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 				Arguments: []any{
 					pathToURI(sym.FilePath),
 					protocol.Position{
-						Line:      uint32(sym.Range.StartPoint.Row),
-						Character: uint32(sym.Range.StartPoint.Column),
+						Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+						Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 					locations,
 				},
@@ -378,20 +379,20 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			Arguments: []any{
 				pathToURI(sym.FilePath),
 				protocol.Position{
-					Line:      uint32(sym.Range.StartPoint.Row),
-					Character: uint32(sym.Range.StartPoint.Column),
+					Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+					Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 				},
 				[]protocol.Location{
 					{
 						URI: pathToURI(parent.FilePath),
 						Range: protocol.Range{
 							Start: protocol.Position{
-								Line:      uint32(parent.Line - 1),
-								Character: uint32(parent.Col),
+								Line:      uint32(parent.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+								Character: uint32(parent.Col),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 							},
 							End: protocol.Position{
-								Line:      uint32(parent.EndLine - 1),
-								Character: uint32(parent.EndCol),
+								Line:      uint32(parent.EndLine - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+								Character: uint32(parent.EndCol),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 							},
 						},
 					},
@@ -406,12 +407,12 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 				URI: pathToURI(parent.FilePath),
 				Range: protocol.Range{
 					Start: protocol.Position{
-						Line:      uint32(parent.Line - 1),
-						Character: uint32(parent.Col),
+						Line:      uint32(parent.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+						Character: uint32(parent.Col),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 					End: protocol.Position{
-						Line:      uint32(parent.EndLine - 1),
-						Character: uint32(parent.EndCol),
+						Line:      uint32(parent.EndLine - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
+						Character: uint32(parent.EndCol),      //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 				},
 			})
@@ -423,8 +424,8 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			Arguments: []any{
 				pathToURI(sym.FilePath),
 				protocol.Position{
-					Line:      uint32(sym.Range.StartPoint.Row),
-					Character: uint32(sym.Range.StartPoint.Column),
+					Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
+					Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 				},
 				locations,
 			},

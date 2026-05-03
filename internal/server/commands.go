@@ -5,6 +5,7 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
 	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -47,7 +48,7 @@ func (s *Server) executeReindexProject(ctx *glsp.Context, params *protocol.Execu
 		return nil, fmt.Errorf("indexer manager not initialized")
 	}
 
-	progressToken := "php-etymon-reindex"
+	progressToken := "php-etymon-reindex" //nolint:gosec // progress token is a constant, not a credential
 	progressCallback := CreateProgressCallback(ctx, progressToken)
 
 	var targetRoot string
@@ -76,21 +77,21 @@ func (s *Server) executeReindexProject(ctx *glsp.Context, params *protocol.Execu
 	return map[string]any{"status": "success"}, nil
 }
 
-func (s *Server) executeGetMoveClassInfo(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
+func (s *Server) executeGetMoveClassInfo(_ *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Debug("get move class info requested")
 
 	if len(params.Arguments) < 3 {
 		return nil, fmt.Errorf("not enough arguments")
 	}
 
-	uri, _ := params.Arguments[0].(string)
+	uri, uok := params.Arguments[0].(string)
 	line, lok := params.Arguments[1].(float64)
 	ch, cok := params.Arguments[2].(float64)
-	if !lok || !cok {
+	if !uok || !lok || !cok {
 		return nil, fmt.Errorf("invalid position arguments")
 	}
 
-	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	filePath, err := util.URIToPath(uri)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
@@ -103,22 +104,22 @@ func (s *Server) executeGetMoveClassInfo(ctx *glsp.Context, params *protocol.Exe
 	return fo.GetMoveClassInfo(uri, int(line), int(ch))
 }
 
-func (s *Server) executeMoveClass(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
+func (s *Server) executeMoveClass(_ *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Debug("move class requested")
 
 	if len(params.Arguments) < 4 {
 		return nil, fmt.Errorf("not enough arguments")
 	}
 
-	uri, _ := params.Arguments[0].(string)
+	uri, uok := params.Arguments[0].(string)
 	line, lok := params.Arguments[1].(float64)
 	ch, cok := params.Arguments[2].(float64)
-	newNS, _ := params.Arguments[3].(string)
-	if !lok || !cok {
+	newNS, nsok := params.Arguments[3].(string)
+	if !uok || !lok || !cok || !nsok {
 		return nil, fmt.Errorf("invalid position arguments")
 	}
 
-	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	filePath, err := util.URIToPath(uri)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
@@ -131,22 +132,22 @@ func (s *Server) executeMoveClass(ctx *glsp.Context, params *protocol.ExecuteCom
 	return fo.MoveClass(uri, int(line), int(ch), newNS)
 }
 
-func (s *Server) executeRenameNamespace(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
+func (s *Server) executeRenameNamespace(_ *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Debug("rename namespace requested")
 
 	if len(params.Arguments) < 4 {
 		return nil, fmt.Errorf("not enough arguments")
 	}
 
-	uri, _ := params.Arguments[0].(string)
+	uri, uok := params.Arguments[0].(string)
 	line, lok := params.Arguments[1].(float64)
 	ch, cok := params.Arguments[2].(float64)
-	newNS, _ := params.Arguments[3].(string)
-	if !lok || !cok {
+	newNS, nsok := params.Arguments[3].(string)
+	if !uok || !lok || !cok || !nsok {
 		return nil, fmt.Errorf("invalid position arguments")
 	}
 
-	filePath, err := util.URIToPath(protocol.DocumentUri(uri))
+	filePath, err := util.URIToPath(uri)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"log"
 
 	"github.com/tliron/glsp/server"
+
 	"github.com/viktorprogger/php-etymon/internal/config"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	internalserver "github.com/viktorprogger/php-etymon/internal/server"

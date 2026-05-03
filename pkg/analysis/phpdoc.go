@@ -68,7 +68,7 @@ func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
 		return line, col
 	}
 
-	var symbols []Symbol
+	symbols := make([]Symbol, 0, len(edits))
 	for _, e := range edits {
 		tok := string(content[e.Start:e.End])
 		name := strings.TrimPrefix(tok, "\\")
@@ -93,8 +93,8 @@ func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
 			Name: name,
 			Kind: SymbolKindUsage,
 			Range: Range{
-				StartByte:  uint32(e.Start),
-				EndByte:    uint32(e.End),
+				StartByte:  uint32(e.Start), //nolint:gosec // phpdoc edit positions are non-negative
+				EndByte:    uint32(e.End),   //nolint:gosec // phpdoc edit positions are non-negative
 				StartPoint: Point{Row: sl, Column: sc},
 				EndPoint:   Point{Row: el, Column: ec},
 			},
@@ -109,7 +109,7 @@ type PhpDocEdit struct {
 	Text  string
 }
 
-func FindPhpDocEditsForSymbol(content []byte, oldFullName string, newFullName string) []PhpDocEdit {
+func FindPhpDocEditsForSymbol(content []byte, oldFullName, newFullName string) []PhpDocEdit {
 	oldFullName = strings.TrimPrefix(strings.TrimSpace(oldFullName), "\\")
 	newFullName = strings.TrimPrefix(strings.TrimSpace(newFullName), "\\")
 	if len(content) == 0 || oldFullName == "" || newFullName == "" {
@@ -182,7 +182,7 @@ func FindPhpDocEditsForSymbol(content []byte, oldFullName string, newFullName st
 	})
 }
 
-func FindPhpDocEditsForNamespaceBase(content []byte, oldBase string, newBase string) []PhpDocEdit {
+func FindPhpDocEditsForNamespaceBase(content []byte, oldBase, newBase string) []PhpDocEdit {
 	oldBase = strings.TrimPrefix(strings.TrimSpace(oldBase), "\\")
 	newBase = strings.TrimPrefix(strings.TrimSpace(newBase), "\\")
 	if len(content) == 0 || oldBase == "" || newBase == "" {
@@ -206,7 +206,7 @@ func FindPhpDocEditsForNamespaceBase(content []byte, oldBase string, newBase str
 	})
 }
 
-func FindPhpDocEditsForFullyQualifiedSymbolReplacement(content []byte, oldFullName string, replacement string) []PhpDocEdit {
+func FindPhpDocEditsForFullyQualifiedSymbolReplacement(content []byte, oldFullName, replacement string) []PhpDocEdit {
 	oldFullName = strings.TrimPrefix(strings.TrimSpace(oldFullName), "\\")
 	replacement = strings.TrimSpace(replacement)
 	if len(content) == 0 || oldFullName == "" || replacement == "" {

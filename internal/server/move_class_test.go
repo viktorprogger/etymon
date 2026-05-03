@@ -401,7 +401,7 @@ class PropertyController
 
 	params := &protocol.CodeActionParams{
 		TextDocument: protocol.TextDocumentIdentifier{
-			URI: protocol.DocumentUri("file://" + controllerPath),
+			URI: "file://" + controllerPath,
 		},
 		Range: protocol.Range{
 			Start: protocol.Position{Line: 4, Character: 33},
@@ -482,7 +482,7 @@ class TestClass
 
 	params := &protocol.CodeActionParams{
 		TextDocument: protocol.TextDocumentIdentifier{
-			URI: protocol.DocumentUri("file://" + fooPath),
+			URI: "file://" + fooPath,
 		},
 		Range: protocol.Range{
 			Start: protocol.Position{Line: 4, Character: 6},
@@ -992,7 +992,7 @@ func TestMoveClass_Positive_PhpdocTagVariants_AreUpdated(t *testing.T) {
 	consumerPath := filepath.Join(root, "src", "Consumer.php")
 
 	writeFile(t, fooPath, "<?php\nnamespace App;\nclass Foo {}\n")
-	var docLines []string
+	docLines := make([]string, 0, len(tags))
 	for _, tag := range tags {
 		docLines = append(docLines, "/** "+tag+" \\App\\Foo */")
 	}

@@ -349,11 +349,7 @@ func TestGenerateDBPath(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
-			path, err := getDefaultDBPath(root)
-			if err != nil {
-				t.Errorf("getDefaultDBPath() error = %v", err)
-				return
-			}
+			path := getDefaultDBPath(root)
 			if path == "" {
 				t.Error("getDefaultDBPath() returned empty path")
 			}
@@ -370,12 +366,8 @@ func TestGenerateDBPath(t *testing.T) {
 func TestGenerateDBPathConsistency(t *testing.T) {
 	root := t.TempDir()
 
-	path1, err1 := getDefaultDBPath(root)
-	path2, err2 := getDefaultDBPath(root)
-
-	if err1 != nil || err2 != nil {
-		t.Fatalf("getDefaultDBPath() errors: %v, %v", err1, err2)
-	}
+	path1 := getDefaultDBPath(root)
+	path2 := getDefaultDBPath(root)
 
 	if path1 != path2 {
 		t.Errorf("getDefaultDBPath() not consistent: %v != %v", path1, path2)
