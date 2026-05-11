@@ -340,6 +340,15 @@ func (i *Indexer) Start() error {
 	return nil
 }
 
+// WaitForReady blocks until the initial scan and all background indexing workers
+// have finished. Useful in tests to ensure the initial scan of an empty directory
+// completes before writing test files, preventing batch-accumulation races.
+func (i *Indexer) WaitForReady() {
+	i.scanWg.Wait()
+	i.checkWg.Wait()
+	i.wg.Wait()
+}
+
 func (i *Indexer) Stop() {
 	// Make Stop() idempotent - safe to call multiple times
 	i.stoppedMu.Lock()

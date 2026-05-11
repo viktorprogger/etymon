@@ -3,7 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
-	"syscall"
+	"strings"
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -43,6 +43,7 @@ func startServerIndexer(t *testing.T, ts *TestServer) *indexer.Indexer {
 	if err := idx.Start(); err != nil {
 		t.Fatalf("failed to start indexer: %v", err)
 	}
+	idx.WaitForReady()
 	t.Cleanup(func() { idx.Stop() })
 	return idx
 }
@@ -190,10 +191,9 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 			if ignore && os.IsNotExist(err) {
 				continue
 			}
-			if pe, ok := err.(*os.PathError); ok {
-				if pe.Err == syscall.ENOTEMPTY {
-					continue
-				}
+			// Handle "directory not empty" on both Unix (ENOTEMPTY) and Windows
+			if strings.Contains(err.Error(), "not empty") {
+				continue
 			}
 			t.Fatalf("delete remove: %v", err)
 		}
