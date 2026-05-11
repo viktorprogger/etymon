@@ -26,6 +26,17 @@ jobs:
         go-version: ${{ matrix.go-version }}
         cache: true
 
+    - name: Install SQLite dev headers (Windows)
+      if: matrix.os == 'windows-latest'
+      shell: pwsh
+      run: |
+        C:\msys64\usr\bin\bash -lc "pacman -S --noconfirm mingw-w64-x86_64-sqlite3"
+        echo "CGO_ENABLED=1" >> $env:GITHUB_ENV
+        echo "CC=C:\msys64\mingw64\bin\gcc.exe" >> $env:GITHUB_ENV
+        echo "CGO_CFLAGS=-IC:\msys64\mingw64\include" >> $env:GITHUB_ENV
+        echo "CGO_LDFLAGS=-LC:\msys64\mingw64\lib" >> $env:GITHUB_ENV
+        echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+
     - name: Download dependencies
       run: go mod download
 
