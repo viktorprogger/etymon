@@ -608,7 +608,7 @@ func TestRenameClass_Positive_RenamesPhpdocReferences(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(defPath)},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",
@@ -654,7 +654,7 @@ func TestRenameClass_Positive_PhpdocTypeShapes_AreUpdated(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(defPath)},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",
@@ -704,7 +704,7 @@ func TestRenameClass_Negative_PhpdocPlainText_NotRenamed(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(defPath)},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",
@@ -769,7 +769,7 @@ func TestRenameClass_Positive_PhpdocTagVariants_AreUpdated(t *testing.T) {
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + defPath},
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(defPath)},
 			Position:     protocol.Position{Line: 2, Character: 6},
 		},
 		NewName: "Bar",

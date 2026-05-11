@@ -246,7 +246,7 @@ func renameNamespaceAndApply(t *testing.T, ts *TestServer, filePath string, line
 	t.Helper()
 	params := &protocol.ExecuteCommandParams{
 		Command:   RenameNamespaceCommand,
-		Arguments: []any{"file://" + filePath, line, ch, newNS},
+		Arguments: []any{util.PathToURI(filePath), line, ch, newNS},
 	}
 	resAny, err := ts.executeRenameNamespace(nil, params)
 	if err != nil {
@@ -268,7 +268,7 @@ func moveClassAndApply(t *testing.T, ts *TestServer, filePath string, line, ch f
 	t.Helper()
 	params := &protocol.ExecuteCommandParams{
 		Command:   MoveClassCommand,
-		Arguments: []any{"file://" + filePath, line, ch, newNS},
+		Arguments: []any{util.PathToURI(filePath), line, ch, newNS},
 	}
 	resAny, err := ts.executeMoveClass(nil, params)
 	if err != nil {

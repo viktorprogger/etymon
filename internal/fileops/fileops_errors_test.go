@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 // parsePSR4MappingsForTest calls parsePSR4Mappings via the exported wrapper.
@@ -73,7 +75,7 @@ func TestMoveClass_NoComposerJSON(t *testing.T) {
 		getFileContent: os.ReadFile,
 		indexer:        nil,
 	}
-	_, err := fo.MoveClass("file://"+filepath.Join(root, "src", "Foo.php"), 1, 0, "App2")
+	_, err := fo.MoveClass(util.PathToURI(filepath.Join(root, "src", "Foo.php")), 1, 0, "App2")
 	if err == nil {
 		t.Fatalf("expected error for nil indexer, got nil")
 	}
@@ -88,7 +90,7 @@ func TestRenameNamespace_NoComposerJSON(t *testing.T) {
 		getFileContent: os.ReadFile,
 		indexer:        nil,
 	}
-	_, err := fo.RenameNamespace("file://"+filepath.Join(root, "src", "Foo.php"), 1, 0, "App2")
+	_, err := fo.RenameNamespace(util.PathToURI(filepath.Join(root, "src", "Foo.php")), 1, 0, "App2")
 	if err == nil {
 		t.Fatalf("expected error for nil indexer, got nil")
 	}
@@ -103,7 +105,7 @@ func TestMoveClass_EmptyTargetNamespace_ReturnsError(t *testing.T) {
 		indexer:        nil,
 	}
 	// nil indexer should return an error before even checking the namespace
-	_, err := fo.MoveClass("file://"+filepath.Join(root, "src", "Foo.php"), 1, 0, "")
+	_, err := fo.MoveClass(util.PathToURI(filepath.Join(root, "src", "Foo.php")), 1, 0, "")
 	if err == nil {
 		t.Fatalf("expected error, got nil")
 	}

@@ -3,7 +3,6 @@ package lsp
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -11,6 +10,7 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
+	"github.com/viktorprogger/php-etymon/internal/util"
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
@@ -488,11 +488,5 @@ func collectDescendantMethodRefs(idx *indexer.Indexer, className, methodName str
 }
 
 func pathToURI(path string) string {
-	if !filepath.IsAbs(path) {
-		abs, err := filepath.Abs(path)
-		if err == nil {
-			path = abs
-		}
-	}
-	return "file://" + path
+	return string(util.PathToURI(path))
 }

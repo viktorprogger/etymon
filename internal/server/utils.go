@@ -1,44 +1,5 @@
 package server
 
-import (
-	"fmt"
-	"os"
-	"path/filepath"
-
-	protocol "github.com/tliron/glsp/protocol_3_16"
-)
-
-func URIToPath(uri string) (string, error) {
-	if len(uri) >= 7 && uri[:7] == "file://" {
-		return uri[7:], nil
-	}
-	return uri, nil
-}
-
-func PathToURI(path string) string {
-	if !filepath.IsAbs(path) {
-		abs, err := filepath.Abs(path)
-		if err == nil {
-			path = abs
-		}
-	}
-	return "file://" + path
-}
-
-func GetRootPath(params *protocol.InitializeParams) (string, error) {
-	if params.RootURI != nil {
-		return URIToPath(*params.RootURI)
-	}
-	if params.RootPath != nil {
-		return *params.RootPath, nil
-	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("failed to get working directory: %w", err)
-	}
-	return wd, nil
-}
-
 func PointToOffset(content []byte, line, character int) int {
 	if line < 0 || character < 0 {
 		return -1

@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func TestMoveClassCodeAction_PSR4ValidationUsesOldPathAfterMove(t *testing.T) {
@@ -39,7 +41,7 @@ class PropertyController {
 	indexFiles(t, idx, newPath)
 
 	params := &protocol.CodeActionParams{
-		TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + newPath},
+		TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(newPath)},
 		Range: protocol.Range{
 			Start: protocol.Position{Line: 0, Character: 0},
 			End:   protocol.Position{Line: 0, Character: 0},

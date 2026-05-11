@@ -10,6 +10,7 @@ import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
 	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 // --- codeLensCache unit tests ---
@@ -284,7 +285,7 @@ func TestHandleCodeLens_CachesResult(t *testing.T) {
 	writeFile(t, filePath, src)
 	indexFiles(t, idx, filePath)
 
-	uri := "file://" + filePath
+	uri := util.PathToURI(filePath)
 	ts.OpenDocument(uri, src)
 
 	params := &protocol.CodeLensParams{
@@ -316,7 +317,7 @@ func TestHandleCodeLens_AfterInvalidation_RebuildsFresh(t *testing.T) {
 	writeFile(t, filePath, src)
 	indexFiles(t, idx, filePath)
 
-	uri := "file://" + filePath
+	uri := util.PathToURI(filePath)
 	ts.OpenDocument(uri, src)
 
 	params := &protocol.CodeLensParams{
@@ -357,7 +358,7 @@ func TestHandleCodeLens_WithExtendsAndImplements(t *testing.T) {
 	writeFile(t, childPath, childSrc)
 	indexFiles(t, idx, parentPath, ifacePath, childPath)
 
-	childURI := "file://" + childPath
+	childURI := util.PathToURI(childPath)
 	ts.OpenDocument(childURI, childSrc)
 
 	params := &protocol.CodeLensParams{

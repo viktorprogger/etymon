@@ -8,6 +8,8 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func TestMoveClass_Negative_MultipleNamespaceBlocks_NotSupported(t *testing.T) {
@@ -23,7 +25,7 @@ func TestMoveClass_Negative_MultipleNamespaceBlocks_NotSupported(t *testing.T) {
 
 	params := &protocol.ExecuteCommandParams{
 		Command:   MoveClassCommand,
-		Arguments: []any{"file://" + fooPath, float64(2), float64(6), "App2"},
+		Arguments: []any{util.PathToURI(fooPath), float64(2), float64(6), "App2"},
 	}
 	_, err := ts.executeMoveClass(nil, params)
 	if err == nil {
@@ -287,7 +289,7 @@ func TestGetMoveClassInfo_Negative_NotPSR4_NoResult(t *testing.T) {
 
 	params := &protocol.ExecuteCommandParams{
 		Command:   GetMoveClassInfoCommand,
-		Arguments: []any{"file://" + wrongPath, float64(2), float64(6)},
+		Arguments: []any{util.PathToURI(wrongPath), float64(2), float64(6)},
 	}
 
 	resAny, err := ts.executeGetMoveClassInfo(nil, params)
@@ -322,7 +324,7 @@ class PropertyController
 
 	params := &protocol.ExecuteCommandParams{
 		Command:   MoveClassCommand,
-		Arguments: []any{"file://" + controllerPath, float64(4), float64(33), ""},
+		Arguments: []any{util.PathToURI(controllerPath), float64(4), float64(33), ""},
 	}
 
 	result, err := ts.executeMoveClass(nil, params)
@@ -364,7 +366,7 @@ class PropertyController
 
 	params := &protocol.ExecuteCommandParams{
 		Command:   MoveClassCommand,
-		Arguments: []any{"file://" + controllerPath, float64(4), float64(33), ""},
+		Arguments: []any{util.PathToURI(controllerPath), float64(4), float64(33), ""},
 	}
 
 	result, err := ts.executeMoveClass(nil, params)
@@ -401,7 +403,7 @@ class PropertyController
 
 	params := &protocol.CodeActionParams{
 		TextDocument: protocol.TextDocumentIdentifier{
-			URI: "file://" + controllerPath,
+			URI: util.PathToURI(controllerPath),
 		},
 		Range: protocol.Range{
 			Start: protocol.Position{Line: 4, Character: 33},
@@ -482,7 +484,7 @@ class TestClass
 
 	params := &protocol.CodeActionParams{
 		TextDocument: protocol.TextDocumentIdentifier{
-			URI: "file://" + fooPath,
+			URI: util.PathToURI(fooPath),
 		},
 		Range: protocol.Range{
 			Start: protocol.Position{Line: 4, Character: 6},
@@ -1033,7 +1035,7 @@ func TestMoveClass_Negative_DestinationAlreadyExists_ReturnsError(t *testing.T) 
 
 	params := &protocol.ExecuteCommandParams{
 		Command:   MoveClassCommand,
-		Arguments: []any{"file://" + fooPath, float64(2), float64(6), "App2"},
+		Arguments: []any{util.PathToURI(fooPath), float64(2), float64(6), "App2"},
 	}
 	_, err := ts.executeMoveClass(nil, params)
 	if err == nil {

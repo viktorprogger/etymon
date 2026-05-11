@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func TestRenameNamespace_MixedHierarchy_MovesOnlyPSR4AndKeepsProblematicDirs(t *testing.T) {
@@ -381,7 +383,7 @@ func TestRenameNamespace_Negative_EmptyNewNamespace_NoResult(t *testing.T) {
 
 	params := &protocol.ExecuteCommandParams{
 		Command:   RenameNamespaceCommand,
-		Arguments: []any{"file://" + p, float64(2), float64(6), ""},
+		Arguments: []any{util.PathToURI(p), float64(2), float64(6), ""},
 	}
 	resAny, err := ts.executeRenameNamespace(nil, params)
 	if err != nil {
@@ -405,7 +407,7 @@ func TestTextDocumentRename_Positive_OnNamespaceDeclaration_RenamesNamespace(t *
 
 	params := &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + bazOld},
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(bazOld)},
 			Position:     protocol.Position{Line: 1, Character: 15},
 		},
 		NewName: "App\\Foo1\\Bar",

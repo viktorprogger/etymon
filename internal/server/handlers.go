@@ -7,6 +7,7 @@ import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
 	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.InitializeParams) (any, error) {
@@ -151,11 +152,7 @@ func getRootPath(params *protocol.InitializeParams) (string, error) {
 	if params.RootURI != nil {
 		uriStr := *params.RootURI
 		if uriStr != "" {
-			path := uriStr
-			if len(path) > 7 && path[:7] == "file://" {
-				path = path[7:]
-			}
-			return path, nil
+			return util.URIToPath(protocol.DocumentUri(uriStr))
 		}
 	}
 
