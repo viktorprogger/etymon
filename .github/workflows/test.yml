@@ -30,7 +30,7 @@ jobs:
       if: matrix.os == 'windows-latest'
       shell: pwsh
       run: |
-        C:\msys64\usr\bin\bash -lc "pacman -S --noconfirm mingw-w64-x86_64-sqlite3"
+        C:\msys64\usr\bin\bash -lc "pacman -S --noconfirm mingw-w64-x86_64-gcc mingw-w64-x86_64-sqlite3"
         echo "CGO_ENABLED=1" >> $env:GITHUB_ENV
         echo "CC=C:\msys64\mingw64\bin\gcc.exe" >> $env:GITHUB_ENV
         echo "CGO_CFLAGS=-IC:\msys64\mingw64\include" >> $env:GITHUB_ENV
@@ -124,5 +124,6 @@ jobs:
         GOARCH: ${{ matrix.goarch }}
         CGO_ENABLED: 1
         CC: ${{ matrix.goos == 'linux' && matrix.goarch == 'arm64' && 'aarch64-linux-gnu-gcc' || matrix.goos == 'windows' && 'x86_64-w64-mingw32-gcc' || '' }}
+        CGO_CFLAGS: ${{ matrix.goos == 'windows' && '-I/usr/include' || '' }}
       run: |
         go build -v -o php-etymon-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/php-etymon
