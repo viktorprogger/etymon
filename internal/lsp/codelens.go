@@ -86,6 +86,27 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			continue
 		}
 
+		// For methods, also collect usages from descendant classes.
+		// $this->method() in a child class is indexed as ChildClass::method, not ParentClass::method.
+		if sym.Kind == analysis.SymbolKindMethod && sym.ParentName != "" {
+			methodName := sym.Name
+			if i := strings.Index(sym.Name, "::"); i >= 0 {
+				methodName = sym.Name[i+2:]
+			}
+			extraRefs := collectDescendantMethodRefs(idx, sym.ParentName, methodName, nil)
+			seen := make(map[[3]any]struct{}, len(refs))
+			for _, r := range refs {
+				seen[[3]any{r.FilePath, r.Line, r.Col}] = struct{}{}
+			}
+			for _, r := range extraRefs {
+				key := [3]any{r.FilePath, r.Line, r.Col}
+				if _, ok := seen[key]; !ok {
+					seen[key] = struct{}{}
+					refs = append(refs, r)
+				}
+			}
+		}
+
 		count := len(refs)
 		label := fmt.Sprintf("%d usages", count)
 		if count == 1 {
@@ -436,6 +457,34 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		Range:   lensRange,
 		Command: &cmd,
 	}
+}
+
+// collectDescendantMethodRefs recursively finds usages of methodName stored under descendant
+// class names (e.g. ChildClass::methodName), to account for $this->method() calls that are
+// indexed under the enclosing class rather than the declaring class.
+func collectDescendantMethodRefs(idx *indexer.Indexer, className, methodName string, visited map[string]struct{}) []store.UsageInfo {
+	if visited == nil {
+		visited = make(map[string]struct{})
+	}
+	if _, ok := visited[className]; ok {
+		return nil
+	}
+	visited[className] = struct{}{}
+
+	children, err := idx.FindChildren(className)
+	if err != nil || len(children) == 0 {
+		return nil
+	}
+
+	var refs []store.UsageInfo
+	for _, child := range children {
+		childRefs, err := idx.FindReferences(child.Name + "::" + methodName)
+		if err == nil {
+			refs = append(refs, childRefs...)
+		}
+		refs = append(refs, collectDescendantMethodRefs(idx, child.Name, methodName, visited)...)
+	}
+	return refs
 }
 
 func pathToURI(path string) string {

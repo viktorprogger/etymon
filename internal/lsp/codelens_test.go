@@ -183,6 +183,69 @@ func TestBuildCodeLens_InterfaceMethod_NoImplementsLens(t *testing.T) {
 	}
 }
 
+// TestBuildCodeLens_ChildClassThisCallCountedForParentMethod is a regression test:
+// $this->method() inside a child class must count as a usage of the parent method
+// when the child class does not override it.
+func TestBuildCodeLens_ChildClassThisCallCountedForParentMethod(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "test.db")
+
+	idx, err := indexer.NewIndexer(indexer.IndexerConfig{RootPath: root, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("failed to create indexer: %v", err)
+	}
+	defer idx.Stop()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+
+	parentPath := filepath.Join(root, "ParentClass.php")
+	childPath := filepath.Join(root, "ChildClass.php")
+
+	// doWork is defined at line 3 (0-indexed) in this source.
+	parent := []byte("<?php\nnamespace App;\nclass ParentClass {\n    public function doWork(): void {}\n}\n")
+	// ChildClass does not override doWork; it calls $this->doWork() from another method.
+	child := []byte("<?php\nnamespace App;\nclass ChildClass extends ParentClass {\n    public function run(): void {\n        $this->doWork();\n    }\n}\n")
+
+	if err := os.WriteFile(parentPath, parent, 0o644); err != nil {
+		t.Fatalf("write parent: %v", err)
+	}
+	if err := os.WriteFile(childPath, child, 0o644); err != nil {
+		t.Fatalf("write child: %v", err)
+	}
+	if err := idx.ReindexFile(parentPath); err != nil {
+		t.Fatalf("reindex parent: %v", err)
+	}
+	if err := idx.ReindexFile(childPath); err != nil {
+		t.Fatalf("reindex child: %v", err)
+	}
+	if err := idx.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	lenses, err := BuildCodeLens(idx, parentPath, parent)
+	if err != nil {
+		t.Fatalf("BuildCodeLens error: %v", err)
+	}
+
+	// doWork is the name node on line 3 (0-indexed). Find its usage-count lens and assert > 0.
+	const doWorkLine = uint32(3)
+	for _, l := range lenses {
+		if l.Command == nil || l.Range.Start.Line != doWorkLine {
+			continue
+		}
+		// Usage-count lenses end with "usage" or "usages"; skip non-count lenses (extends, implements).
+		if l.Command.Title == "extends" || l.Command.Title == "implements" || strings.HasPrefix(l.Command.Title, "extends") {
+			continue
+		}
+		if l.Command.Title == "0 usages" {
+			t.Fatalf("doWork should have ≥1 usage (from $this->doWork() in ChildClass), got 0 usages")
+		}
+		return // non-zero usage count found — test passes
+	}
+	t.Fatalf("no usage-count lens found for doWork at line %d, lenses: %v", doWorkLine, lenses)
+}
+
 func TestBuildCodeLens_IgnoresNonSymbolNodes(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "test.db")
