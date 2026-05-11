@@ -34,6 +34,7 @@ func startIndexerForRoot(t *testing.T, root string) *indexer.Indexer {
 	if err := idx.Start(); err != nil {
 		t.Fatalf("start indexer: %v", err)
 	}
+	idx.WaitForReady()
 	t.Cleanup(func() { idx.Stop() })
 	return idx
 }

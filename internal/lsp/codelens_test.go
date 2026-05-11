@@ -28,6 +28,7 @@ func TestBuildCodeLens_WithRealIndexer_IncludesLenses(t *testing.T) {
 	if err := idx.Start(); err != nil {
 		t.Fatalf("failed to start indexer: %v", err)
 	}
+	idx.WaitForReady()
 
 	parentPath := filepath.Join(root, "Parent.php")
 	childPath := filepath.Join(root, "Child.php")
@@ -103,6 +104,7 @@ func TestBuildCodeLens_ClassNamedInterface_GetsImplementsLens(t *testing.T) {
 	if err := idx.Start(); err != nil {
 		t.Fatalf("failed to start indexer: %v", err)
 	}
+	idx.WaitForReady()
 
 	ifacePath := filepath.Join(root, "Countable.php")
 	classPath := filepath.Join(root, "InterfaceMapper.php")
@@ -155,6 +157,7 @@ func TestBuildCodeLens_InterfaceMethod_NoImplementsLens(t *testing.T) {
 	if err := idx.Start(); err != nil {
 		t.Fatalf("failed to start indexer: %v", err)
 	}
+	idx.WaitForReady()
 
 	// Interface name intentionally does NOT contain "Interface" so the old heuristic
 	// would have passed the check and attempted to build an implements lens.
@@ -198,6 +201,7 @@ func TestBuildCodeLens_ChildClassThisCallCountedForParentMethod(t *testing.T) {
 	if err := idx.Start(); err != nil {
 		t.Fatalf("failed to start indexer: %v", err)
 	}
+	idx.WaitForReady()
 
 	parentPath := filepath.Join(root, "ParentClass.php")
 	childPath := filepath.Join(root, "ChildClass.php")
@@ -258,6 +262,7 @@ func TestBuildCodeLens_IgnoresNonSymbolNodes(t *testing.T) {
 	if err := idx.Start(); err != nil {
 		t.Fatalf("failed to start indexer: %v", err)
 	}
+	idx.WaitForReady()
 
 	// Contains no class/interface/etc; should return nil error and 0 lenses.
 	src := []byte("<?php\nnamespace App;\n$x = 1;\n")
