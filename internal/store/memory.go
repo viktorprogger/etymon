@@ -1,7 +1,7 @@
 package store
 
 /*
-#include <sqlite3.h>
+extern int sqlite3_release_memory(int n);
 */
 import "C"
 
