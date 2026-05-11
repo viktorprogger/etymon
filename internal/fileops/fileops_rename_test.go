@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -940,10 +939,9 @@ func applyWorkspaceEditOnDisk(t *testing.T, wsEdit *protocol.WorkspaceEdit) {
 			if ignore && os.IsNotExist(err) {
 				continue
 			}
-			if pe, ok := err.(*os.PathError); ok {
-				if pe.Err == syscall.ENOTEMPTY {
-					continue
-				}
+			// Handle "directory not empty" on both Unix (ENOTEMPTY) and Windows
+			if strings.Contains(err.Error(), "not empty") {
+				continue
 			}
 			t.Fatalf("delete remove: %v", err)
 		}

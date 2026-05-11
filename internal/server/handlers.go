@@ -152,7 +152,7 @@ func getRootPath(params *protocol.InitializeParams) (string, error) {
 	if params.RootURI != nil {
 		uriStr := *params.RootURI
 		if uriStr != "" {
-			return util.URIToPath(protocol.DocumentUri(uriStr))
+			return util.URIToPath(uriStr)
 		}
 	}
 

@@ -488,5 +488,5 @@ func collectDescendantMethodRefs(idx *indexer.Indexer, className, methodName str
 }
 
 func pathToURI(path string) string {
-	return string(util.PathToURI(path))
+	return util.PathToURI(path)
 }

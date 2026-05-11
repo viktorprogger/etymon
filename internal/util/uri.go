@@ -34,7 +34,7 @@ func URIToPath(uri protocol.DocumentUri) (string, error) {
 	}
 
 	path := parsed.Path
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && isWindowsPath(path) {
 		path = strings.TrimPrefix(path, "/")
 		path = filepath.FromSlash(path)
 	}
@@ -42,8 +42,14 @@ func URIToPath(uri protocol.DocumentUri) (string, error) {
 	return path, nil
 }
 
+// isWindowsPath reports whether path (as extracted from a file URI) looks like
+// a Windows absolute path: /C:/... where C is a drive letter.
+func isWindowsPath(path string) bool {
+	return len(path) > 2 && path[0] == '/' && path[2] == ':'
+}
+
 func PathToURI(path string) protocol.DocumentUri {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && len(path) > 1 && path[1] == ':' {
 		path = "/" + filepath.ToSlash(path)
 	}
 	return "file://" + path
