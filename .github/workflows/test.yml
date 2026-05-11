@@ -123,10 +123,6 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu libsqlite3-dev
         elif [[ "${{ matrix.goos }}" == "windows" ]]; then
           sudo apt-get install -y gcc-mingw-w64-x86-64
-          SQLITE3_VERSION=$(go list -m -f '{{.Version}}' github.com/mattn/go-sqlite3)
-          curl -fsSL "https://raw.githubusercontent.com/mattn/go-sqlite3/${SQLITE3_VERSION}/sqlite3.h" \
-            -o /tmp/sqlite3.h
-          sudo cp /tmp/sqlite3.h /usr/x86_64-w64-mingw32/include/sqlite3.h
         fi
 
     - name: Build for ${{ matrix.goos }}/${{ matrix.goarch }}
