@@ -116,7 +116,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 		var locations []protocol.Location
 		for _, ref := range refs {
 			locations = append(locations, protocol.Location{
-				URI: pathToURI(ref.FilePath),
+				URI: util.PathToURI(ref.FilePath),
 				Range: protocol.Range{
 					Start: protocol.Position{
 						Line:      uint32(ref.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -134,7 +134,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			Title:   label,
 			Command: "php-etymon.showReferences",
 			Arguments: []any{
-				pathToURI(sym.FilePath),
+				util.PathToURI(sym.FilePath),
 				protocol.Position{
 					Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
 					Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -199,14 +199,14 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 				Title:   "implements",
 				Command: "php-etymon.showReferences",
 				Arguments: []any{
-					pathToURI(sym.FilePath),
+					util.PathToURI(sym.FilePath),
 					protocol.Position{
 						Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
 						Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 					[]protocol.Location{
 						{
-							URI: pathToURI(interfaceMethod.FilePath),
+							URI: util.PathToURI(interfaceMethod.FilePath),
 							Range: protocol.Range{
 								Start: protocol.Position{
 									Line:      uint32(interfaceMethod.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -296,14 +296,14 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 				Title:   label,
 				Command: "php-etymon.showReferences",
 				Arguments: []any{
-					pathToURI(sym.FilePath),
+					util.PathToURI(sym.FilePath),
 					protocol.Position{
 						Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
 						Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 					},
 					[]protocol.Location{
 						{
-							URI: pathToURI(method.FilePath),
+							URI: util.PathToURI(method.FilePath),
 							Range: protocol.Range{
 								Start: protocol.Position{
 									Line:      uint32(method.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -323,7 +323,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			var locations []protocol.Location
 			for _, method := range parentMethods {
 				locations = append(locations, protocol.Location{
-					URI: pathToURI(method.FilePath),
+					URI: util.PathToURI(method.FilePath),
 					Range: protocol.Range{
 						Start: protocol.Position{
 							Line:      uint32(method.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -341,7 +341,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 				Title:   label,
 				Command: "php-etymon.showReferences",
 				Arguments: []any{
-					pathToURI(sym.FilePath),
+					util.PathToURI(sym.FilePath),
 					protocol.Position{
 						Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
 						Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -398,14 +398,14 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			Title:   label,
 			Command: "php-etymon.showReferences",
 			Arguments: []any{
-				pathToURI(sym.FilePath),
+				util.PathToURI(sym.FilePath),
 				protocol.Position{
 					Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
 					Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
 				},
 				[]protocol.Location{
 					{
-						URI: pathToURI(parent.FilePath),
+						URI: util.PathToURI(parent.FilePath),
 						Range: protocol.Range{
 							Start: protocol.Position{
 								Line:      uint32(parent.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -425,7 +425,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		var locations []protocol.Location
 		for _, parent := range parents {
 			locations = append(locations, protocol.Location{
-				URI: pathToURI(parent.FilePath),
+				URI: util.PathToURI(parent.FilePath),
 				Range: protocol.Range{
 					Start: protocol.Position{
 						Line:      uint32(parent.Line - 1), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -443,7 +443,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			Title:   label,
 			Command: "php-etymon.showReferences",
 			Arguments: []any{
-				pathToURI(sym.FilePath),
+				util.PathToURI(sym.FilePath),
 				protocol.Position{
 					Line:      uint32(sym.Range.StartPoint.Row),    //nolint:gosec // symbol positions from tree-sitter are non-negative
 					Character: uint32(sym.Range.StartPoint.Column), //nolint:gosec // symbol positions from tree-sitter are non-negative
@@ -485,8 +485,4 @@ func collectDescendantMethodRefs(idx *indexer.Indexer, className, methodName str
 		refs = append(refs, collectDescendantMethodRefs(idx, child.Name, methodName, visited)...)
 	}
 	return refs
-}
-
-func pathToURI(path string) string {
-	return util.PathToURI(path)
 }
