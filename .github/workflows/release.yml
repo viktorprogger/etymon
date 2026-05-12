@@ -30,7 +30,14 @@ jobs:
         cache: true
 
     - name: Install cross-compilers
-      run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-aarch64-linux-gnu
+
+        LLVM_MINGW_VERSION=$(curl -fsSL https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest | jq -r '.tag_name')
+        curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64.tar.xz" \
+          | sudo tar -xJ -C /opt
+        echo "/opt/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64/bin" >> "$GITHUB_PATH"
 
     - name: Run GoReleaser
       uses: goreleaser/goreleaser-action@v5
@@ -41,6 +48,93 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
+  build-darwin:
+    name: Build Darwin binaries
+    runs-on: macos-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Fetch all tags
+      run: git fetch --force --tags
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.26'
+        cache: true
+
+    - name: Build darwin/amd64 and darwin/arm64
+      run: |
+        if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          VERSION="${GITHUB_REF_NAME#v}"
+        else
+          VERSION="dev"
+        fi
+        COMMIT=$(git rev-parse HEAD)
+        DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}"
+
+        for arch in amd64 arm64; do
+          GOOS=darwin GOARCH=${arch} CGO_ENABLED=1 \
+            go build -trimpath -ldflags="${LDFLAGS}" \
+            -o "dist/php-etymon_darwin_${arch}/php-etymon" \
+            ./cmd/php-etymon
+        done
+
+    - name: Create archives
+      run: |
+        if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          VERSION="${GITHUB_REF_NAME#v}"
+        else
+          VERSION="dev"
+        fi
+        mkdir -p release
+
+        for arch in amd64 arm64; do
+          if [ "$arch" = "amd64" ]; then
+            arch_name="x86_64"
+          else
+            arch_name="arm64"
+          fi
+          archive="php-etymon_${VERSION}_Darwin_${arch_name}.tar.gz"
+          dir="dist/php-etymon_darwin_${arch}"
+          cp README.md ARCHITECTURE.md CONTRIBUTING.md "${dir}/" 2>/dev/null || true
+          cp LICENSE* "${dir}/" 2>/dev/null || true
+          tar -czf "release/${archive}" -C "${dir}" .
+        done
+
+        cd release
+        shasum -a 256 *.tar.gz > checksums-darwin.txt
+
+    - name: Upload Darwin archives
+      uses: actions/upload-artifact@v4
+      with:
+        name: darwin-archives
+        path: release/
+        if-no-files-found: error
+
+  upload-darwin:
+    name: Upload Darwin binaries to release
+    needs: [goreleaser, build-darwin]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+
+    steps:
+    - name: Download Darwin archives
+      uses: actions/download-artifact@v4
+      with:
+        name: darwin-archives
+        path: darwin-release/
+
+    - name: Upload to GitHub release
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: gh release upload ${{ github.ref_name }} darwin-release/* --repo ${{ github.repository }}
 
   docker:
     name: Build Docker Image
