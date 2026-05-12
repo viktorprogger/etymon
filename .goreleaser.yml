@@ -18,6 +18,12 @@ builds:
           - CGO_ENABLED=1
           - CC=aarch64-linux-gnu-gcc
       - goos: windows
+        goarch: amd64
+        goamd64: v1
+        env:
+          - CGO_ENABLED=1
+          - CC=/usr/bin/x86_64-w64-mingw32-gcc
+      - goos: windows
         goarch: arm64
         env:
           - CGO_ENABLED=1
@@ -99,7 +105,7 @@ changelog:
 release:
   github:
     owner: viktorprogger
-    name: php-etymon
+    name: etymon
   draft: false
   prerelease: auto
   mode: replace
@@ -113,19 +119,7 @@ release:
     
     ### Changes
   footer: |
-    **Full Changelog**: https://github.com/viktorprogger/php-etymon/compare/{{.PreviousTag}}...{{.Tag}}
+    **Full Changelog**: https://github.com/viktorprogger/etymon/compare/{{.PreviousTag}}...{{.Tag}}
 
 announce:
   skip: false
-
-# Snapcraft (optional)
-snapcrafts:
-  - name: php-etymon
-    summary: Language Server Protocol implementation for PHP
-    description: |
-      A production-ready Language Server Protocol (LSP) implementation for PHP
-      written in Go, providing comprehensive code navigation and refactoring features.
-    grade: stable
-    confinement: classic
-    publish: false
-    license: MIT
