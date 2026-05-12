@@ -123,15 +123,3 @@ release:
 
 announce:
   skip: false
-
-# Snapcraft (optional)
-snapcrafts:
-  - name: php-etymon
-    summary: Language Server Protocol implementation for PHP
-    description: |
-      A production-ready Language Server Protocol (LSP) implementation for PHP
-      written in Go, providing comprehensive code navigation and refactoring features.
-    grade: stable
-    confinement: classic
-    publish: false
-    license: MIT
