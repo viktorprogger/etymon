@@ -1,0 +1,1110 @@
+package store
+
+import (
+	"database/sql"
+	_ "embed"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	_ "github.com/mattn/go-sqlite3" // register sqlite3 driver
+
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
+)
+
+const IndexFormatVersion = 7
+
+//go:embed schema.sql
+var schemaSQL string
+
+type Storage struct {
+	db *sql.DB
+}
+
+type FileSymbols struct {
+	FilePath string
+	MtimeNs  int64
+	Size     int64
+	Symbols  []analysis.Symbol
+}
+
+type FileCheckInfo struct {
+	FilePath string
+	MtimeNs  int64
+	Size     int64
+}
+
+// DB returns the underlying database connection
+func (s *Storage) DB() *sql.DB {
+	return s.db
+}
+
+type SymbolInfo struct {
+	ID         int
+	Name       string
+	Kind       string
+	FilePath   string
+	Line       int
+	Col        int
+	EndLine    int
+	EndCol     int
+	ParentName string
+}
+
+type InheritanceInfo struct {
+	ChildName  string
+	ParentName string
+}
+
+type ImplementationInfo struct {
+	ClassName     string
+	InterfaceName string
+}
+
+type UsageInfo struct {
+	SymbolName string
+	FilePath   string
+	Line       int
+	Col        int
+	EndLine    int
+	EndCol     int
+}
+
+func NewStorage(dbPath string) (*Storage, error) {
+	// Ensure parent directory exists
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, fmt.Errorf("failed to create database directory: %w", err)
+	}
+
+	_, statErr := os.Stat(dbPath)
+	fileExisted := statErr == nil
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("failed to stat database file: %w", statErr)
+	}
+
+	db, err := sql.Open("sqlite3", dbPath+"?cache=shared&mode=rwc")
+	if err != nil {
+		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	// Ensure PRAGMA settings apply consistently: mattn/go-sqlite3 uses per-connection PRAGMA,
+	// so multiple pooled connections can lead to missing busy_timeout / journal settings.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err := db.Ping(); err != nil {
+		return nil, fmt.Errorf("failed to ping database: %w", err)
+	}
+
+	storage := &Storage{db: db}
+	if err := storage.initSchema(); err != nil {
+		return nil, fmt.Errorf("failed to initialize schema: %w", err)
+	}
+	if err := storage.ensureIndexFormatVersion(dbPath, fileExisted); err != nil {
+		return nil, err
+	}
+
+	return storage, nil
+}
+
+func (s *Storage) ensureIndexFormatVersion(dbPath string, fileExisted bool) error {
+	version, err := s.getUserVersion()
+	if err != nil {
+		return fmt.Errorf("failed to read database user_version: %w", err)
+	}
+	if version == IndexFormatVersion {
+		return nil
+	}
+
+	if !fileExisted && version == 0 {
+		if err := s.setUserVersion(IndexFormatVersion); err != nil {
+			return fmt.Errorf("failed to set database user_version: %w", err)
+		}
+		return nil
+	}
+
+	if err := s.db.Close(); err != nil {
+		return fmt.Errorf("failed to close database: %w", err)
+	}
+	if err := removeSQLiteFiles(dbPath); err != nil {
+		return fmt.Errorf("failed to remove database: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return fmt.Errorf("failed to recreate db directory: %w", err)
+	}
+
+	db, err := sql.Open("sqlite3", dbPath+"?cache=shared&mode=rwc")
+	if err != nil {
+		return fmt.Errorf("failed to open database after recreation: %w", err)
+	}
+	// Keep single connection for consistent PRAGMA behavior
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.Ping(); err != nil {
+		return fmt.Errorf("failed to ping database after recreation: %w", err)
+	}
+
+	s.db = db
+	if err := s.initSchema(); err != nil {
+		return fmt.Errorf("failed to initialize schema after recreation: %w", err)
+	}
+	if err := s.setUserVersion(IndexFormatVersion); err != nil {
+		return fmt.Errorf("failed to set database user_version after recreation: %w", err)
+	}
+
+	return nil
+}
+
+func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]bool, error) {
+	result := make(map[string]bool, len(files))
+	if len(files) == 0 {
+		return result, nil
+	}
+
+	// Pre-fill all as not up-to-date; we'll flip to true where we can match DB state.
+	for _, f := range files {
+		result[f.FilePath] = false
+	}
+
+	const sqliteMaxVariables = 999
+	// Each file consumes 1 variable in the IN clause.
+	maxPathsPerQuery := sqliteMaxVariables
+	if maxPathsPerQuery < 1 {
+		maxPathsPerQuery = 1
+	}
+
+	type storedState struct {
+		mtimeNs int64
+		size    int64
+	}
+	stored := make(map[string]storedState, len(files))
+
+	for start := 0; start < len(files); start += maxPathsPerQuery {
+		end := start + maxPathsPerQuery
+		if end > len(files) {
+			end = len(files)
+		}
+
+		chunk := files[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		query := "SELECT file_path, mtime_ns, size FROM file_state WHERE file_path IN (" + placeholders + ")" //nolint:gosec // SQL uses internal constants, not user input
+
+		args := make([]any, 0, len(chunk))
+		for _, f := range chunk {
+			args = append(args, f.FilePath)
+		}
+
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var filePath string
+			var mtimeNs int64
+			var size int64
+			if err := rows.Scan(&filePath, &mtimeNs, &size); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			stored[filePath] = storedState{mtimeNs: mtimeNs, size: size}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, f := range files {
+		st, ok := stored[f.FilePath]
+		if !ok {
+			continue
+		}
+		if st.mtimeNs == f.MtimeNs && st.size == f.Size {
+			result[f.FilePath] = true
+		}
+	}
+
+	return result, nil
+}
+
+func (s *Storage) getUserVersion() (int, error) {
+	row := s.db.QueryRow("PRAGMA user_version")
+	var v int
+	if err := row.Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (s *Storage) setUserVersion(v int) error {
+	_, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", v))
+	return err
+}
+
+func removeSQLiteFiles(dbPath string) error {
+	if dbPath == ":memory:" {
+		return fmt.Errorf("cannot remove in-memory database")
+	}
+
+	paths := []string{dbPath, dbPath + "-wal", dbPath + "-shm"}
+	for _, p := range paths {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Storage) DropIndexes() error {
+	indexes := []string{
+		"idx_symbols_name", "idx_symbols_kind", "idx_symbols_file",
+		"idx_parent", "idx_child", "idx_implementations_interface", "idx_implementations_class",
+		"idx_usages_symbol", "idx_usages_file", "idx_usages_file_pos", "idx_file_state_path",
+	}
+	for _, idx := range indexes {
+		if _, err := s.db.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
+			return fmt.Errorf("failed to drop index %s: %w", idx, err)
+		}
+	}
+	// Force WAL checkpoint after dropping indexes to prevent WAL growth
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		logger.Warn("failed to checkpoint WAL after dropping indexes", "error", err)
+	}
+	return nil
+}
+
+func (s *Storage) ReindexFiles(files []FileSymbols) error {
+	if len(files) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
+
+	allSymbols := make([]analysis.Symbol, 0, 1024)
+	if len(files) > 0 {
+		filePaths := make([]string, len(files))
+		for i, f := range files {
+			filePaths[i] = f.FilePath
+			allSymbols = append(allSymbols, f.Symbols...)
+		}
+
+		args := make([]any, len(filePaths))
+		for i, path := range filePaths {
+			args[i] = path
+		}
+
+		// Query class/interface names before deleting symbols, so we can clean
+		// inheritance and implementations tables (which have no file_path column).
+		classRows, err := tx.Query(
+			"SELECT name FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?) AND kind IN ('class', 'interface')", //nolint:gosec // SQL uses internal constants, not user input
+			args...)
+		if err != nil {
+			return fmt.Errorf("failed to query class names for reindex: %w", err)
+		}
+		var classNames []any
+		for classRows.Next() {
+			var name string
+			if err := classRows.Scan(&name); err != nil {
+				classRows.Close()
+				return fmt.Errorf("failed to scan class name: %w", err)
+			}
+			classNames = append(classNames, name)
+		}
+		classRows.Close()
+		if err := classRows.Err(); err != nil {
+			return fmt.Errorf("error iterating class names: %w", err)
+		}
+
+		if len(classNames) > 0 {
+			if _, err := tx.Exec(
+				"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+				classNames...); err != nil {
+				return fmt.Errorf("failed to delete from inheritance: %w", err)
+			}
+			if _, err := tx.Exec(
+				"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+				classNames...); err != nil {
+				return fmt.Errorf("failed to delete from implementations: %w", err)
+			}
+		}
+
+		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+			return err
+		}
+	}
+
+	if err := indexSymbolsTx(tx, allSymbols); err != nil {
+		return err
+	}
+
+	if len(files) > 0 {
+		valueArgs := make([]any, 0, len(files)*3)
+		for _, f := range files {
+			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size)
+		}
+
+		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size) VALUES `, 3, valueArgs); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Storage) CreateIndexes() error {
+	indexes := []string{
+		"CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind)",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path)",
+		"CREATE INDEX IF NOT EXISTS idx_parent ON inheritance(parent_name)",
+		"CREATE INDEX IF NOT EXISTS idx_child ON inheritance(child_name)",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_interface ON implementations(interface_name)",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_class ON implementations(class_name)",
+		"CREATE INDEX IF NOT EXISTS idx_usages_symbol ON usages(symbol_name)",
+		"CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)",
+		"CREATE INDEX IF NOT EXISTS idx_usages_file_pos ON usages(file_path, line, col, end_line, end_col)",
+		"CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path)",
+	}
+	for _, stmt := range indexes {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("failed to create index: %w", err)
+		}
+	}
+	// Force WAL checkpoint after creating indexes to prevent WAL growth
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		logger.Warn("failed to checkpoint WAL after creating indexes", "error", err)
+	}
+	return nil
+}
+
+func (s *Storage) initSchema() error {
+	// Configure SQLite for better concurrency and performance
+	pragmas := []string{
+		"PRAGMA busy_timeout = 300000", // 5 minutes
+		"PRAGMA synchronous = NORMAL",
+	}
+	for _, pragma := range pragmas {
+		if _, err := s.db.Exec(pragma); err != nil {
+			return fmt.Errorf("failed to execute pragma %q: %w", pragma, err)
+		}
+	}
+
+	// Try to set WAL mode, with fallback if database is locked
+	if _, err := s.db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		logger.Warn("failed to set WAL mode, trying checkpoint", "error", err)
+		// Try to checkpoint and reset WAL
+		if _, err2 := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err2 != nil {
+			logger.Warn("failed to checkpoint WAL", "error", err2)
+		}
+		// Try WAL mode again
+		if _, err3 := s.db.Exec("PRAGMA journal_mode = WAL"); err3 != nil {
+			logger.Warn("failed to set WAL mode after checkpoint, continuing without WAL", "error", err3)
+		}
+	}
+
+	statements := strings.Split(schemaSQL, ";")
+	for _, stmt := range statements {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("failed to execute schema statement: %w", err)
+		}
+	}
+
+	return nil
+}
+
+const sqliteInsertBatchSize = 1000
+
+func valuesPlaceholders(rows, cols int) string {
+	if rows <= 0 || cols <= 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	for r := 0; r < rows; r++ {
+		if r > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("(")
+		for c := 0; c < cols; c++ {
+			if c > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString("?")
+		}
+		b.WriteString(")")
+	}
+	return b.String()
+}
+
+func execBatchedInsert(tx *sql.Tx, prefix string, cols int, args []any) error {
+	if len(args) == 0 {
+		return nil
+	}
+	if len(args)%cols != 0 {
+		return fmt.Errorf("invalid batched insert args length: %d (cols=%d)", len(args), cols)
+	}
+
+	const sqliteMaxVariables = 999
+	maxRows := sqliteMaxVariables / cols
+	if maxRows <= 0 {
+		return fmt.Errorf("invalid batched insert cols: %d", cols)
+	}
+
+	rows := len(args) / cols
+	for startRow := 0; startRow < rows; {
+		chunkRows := rows - startRow
+		if chunkRows > maxRows {
+			chunkRows = maxRows
+		}
+
+		start := startRow * cols
+		end := (startRow + chunkRows) * cols
+		query := prefix + valuesPlaceholders(chunkRows, cols)
+		if _, err := tx.Exec(query, args[start:end]...); err != nil {
+			return err
+		}
+		startRow += chunkRows
+	}
+
+	return nil
+}
+
+func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
+	const (
+		symbolCols      = 8
+		usageCols       = 6
+		inheritanceCols = 2
+		implCols        = 2
+	)
+
+	symbolInsertPrefix := "INSERT OR REPLACE INTO symbols (name, kind, file_path, line, col, end_line, end_col, parent_name) VALUES "
+	usageInsertPrefix := "INSERT OR REPLACE INTO usages (symbol_name, file_path, line, col, end_line, end_col) VALUES "
+	inheritanceInsertPrefix := "INSERT OR REPLACE INTO inheritance (child_name, parent_name) VALUES "
+	implementationInsertPrefix := "INSERT OR REPLACE INTO implementations (class_name, interface_name) VALUES "
+
+	var symbolArgs []any
+	var usageArgs []any
+	var inheritanceArgs []any
+	var implementationArgs []any
+
+	// Use a map for usage deduplication
+	usageKeySet := make(map[string]bool)
+
+	flush := func() error {
+		if err := execBatchedInsert(tx, symbolInsertPrefix, symbolCols, symbolArgs); err != nil {
+			return err
+		}
+		if err := execBatchedInsert(tx, usageInsertPrefix, usageCols, usageArgs); err != nil {
+			return err
+		}
+		if err := execBatchedInsert(tx, inheritanceInsertPrefix, inheritanceCols, inheritanceArgs); err != nil {
+			return err
+		}
+		if err := execBatchedInsert(tx, implementationInsertPrefix, implCols, implementationArgs); err != nil {
+			return err
+		}
+
+		symbolArgs = symbolArgs[:0]
+		usageArgs = usageArgs[:0]
+		inheritanceArgs = inheritanceArgs[:0]
+		implementationArgs = implementationArgs[:0]
+		// Clear the set for the next batch
+		for k := range usageKeySet {
+			delete(usageKeySet, k)
+		}
+		return nil
+	}
+
+	for _, symbol := range symbols {
+		switch symbol.Kind {
+		case analysis.SymbolKindClass, analysis.SymbolKindInterface, analysis.SymbolKindTrait, analysis.SymbolKindEnum, analysis.SymbolKindFunction, analysis.SymbolKindMethod, analysis.SymbolKindProperty:
+			symbolArgs = append(symbolArgs,
+				symbol.Name,
+				string(symbol.Kind),
+				symbol.FilePath,
+				symbol.Range.StartPoint.Row+1,
+				symbol.Range.StartPoint.Column,
+				symbol.Range.EndPoint.Row+1,
+				symbol.Range.EndPoint.Column,
+				symbol.ParentName,
+			)
+
+			if symbol.Kind == analysis.SymbolKindClass || symbol.Kind == analysis.SymbolKindInterface {
+				if symbol.ParentName != "" {
+					inheritanceArgs = append(inheritanceArgs, symbol.Name, symbol.ParentName)
+				}
+				for _, iface := range symbol.Interfaces {
+					implementationArgs = append(implementationArgs, symbol.Name, iface)
+				}
+			}
+
+		case analysis.SymbolKindUsage:
+			// Create unique key for deduplication
+			usageKey := fmt.Sprintf("%s:%d:%d:%d:%d",
+				symbol.FilePath,
+				symbol.Range.StartPoint.Row+1,
+				symbol.Range.StartPoint.Column,
+				symbol.Range.EndPoint.Row+1,
+				symbol.Range.EndPoint.Column)
+
+			if !usageKeySet[usageKey] {
+				usageKeySet[usageKey] = true
+				usageArgs = append(usageArgs,
+					symbol.Name,
+					symbol.FilePath,
+					symbol.Range.StartPoint.Row+1,
+					symbol.Range.StartPoint.Column,
+					symbol.Range.EndPoint.Row+1,
+					symbol.Range.EndPoint.Column,
+				)
+			}
+		}
+
+		if len(symbolArgs)/symbolCols >= sqliteInsertBatchSize ||
+			len(usageArgs)/usageCols >= sqliteInsertBatchSize ||
+			len(inheritanceArgs)/inheritanceCols >= sqliteInsertBatchSize ||
+			len(implementationArgs)/implCols >= sqliteInsertBatchSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+
+	return flush()
+}
+
+func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
+
+	if err := indexSymbolsTx(tx, symbols); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols 
+		WHERE name = ? AND kind IN ('class', 'interface', 'trait', 'enum')
+		LIMIT 1
+	`
+
+	var info SymbolInfo
+	err := s.db.QueryRow(query, symbolName).Scan(
+		&info.ID, &info.Name, &info.Kind, &info.FilePath,
+		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
+	)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("definition not found for %s", symbolName)
+		}
+		return nil, err
+	}
+
+	return &info, nil
+}
+
+func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols 
+		WHERE name = ?
+		LIMIT 1
+	`
+
+	var info SymbolInfo
+	err := s.db.QueryRow(query, symbolName).Scan(
+		&info.ID, &info.Name, &info.Kind, &info.FilePath,
+		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
+	)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("symbol not found: %s", symbolName)
+		}
+		return nil, err
+	}
+
+	return &info, nil
+}
+
+func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
+	normalized := strings.TrimPrefix(strings.TrimSpace(symbolName), "\\")
+	withLeading := "\\" + normalized
+
+	// Extract short name for search
+	shortName := normalized
+	if lastBackslash := strings.LastIndex(normalized, "\\"); lastBackslash >= 0 {
+		shortName = normalized[lastBackslash+1:]
+	}
+
+	query := `
+		SELECT symbol_name, file_path, line, col, end_line, end_col
+		FROM usages
+		WHERE symbol_name = ? OR symbol_name = ? OR symbol_name = ?
+		ORDER BY file_path, line
+	`
+
+	rows, err := s.db.Query(query, normalized, withLeading, shortName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var references []UsageInfo
+	for rows.Next() {
+		var info UsageInfo
+		err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol)
+		if err != nil {
+			return nil, err
+		}
+		references = append(references, info)
+	}
+
+	return references, nil
+}
+
+// FindUsageAtPosition finds the usage record at the given 1-based (line, col) position.
+// Returns nil, nil if no usage is found at the position.
+func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInfo, error) {
+	query := `
+		SELECT symbol_name, file_path, line, col, end_line, end_col
+		FROM usages
+		WHERE file_path = ?
+		ORDER BY line, col
+	`
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query usages: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var u UsageInfo
+		if err := rows.Scan(&u.SymbolName, &u.FilePath, &u.Line, &u.Col, &u.EndLine, &u.EndCol); err != nil {
+			return nil, fmt.Errorf("failed to scan usage: %w", err)
+		}
+		if line >= u.Line && line <= u.EndLine {
+			match := false
+			switch {
+			case u.Line == u.EndLine:
+				match = col >= u.Col && col <= u.EndCol
+			case line == u.Line:
+				match = col >= u.Col
+			case line == u.EndLine:
+				match = col <= u.EndCol
+			default:
+				match = true
+			}
+			if match {
+				return &u, nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating usages: %w", err)
+	}
+	return nil, nil
+}
+
+func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
+	query := `
+		SELECT symbol_name, file_path, line, col, end_line, end_col
+		FROM usages
+		WHERE file_path = ?
+	`
+
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var usages []UsageInfo
+	for rows.Next() {
+		var info UsageInfo
+		err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol)
+		if err != nil {
+			return nil, err
+		}
+		usages = append(usages, info)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating file usages: %w", err)
+	}
+
+	return usages, nil
+}
+
+func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN implementations i ON s.name = i.class_name
+		WHERE i.interface_name = ? AND s.kind = 'class'
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, interfaceName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var implementations []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		implementations = append(implementations, info)
+	}
+
+	return implementations, nil
+}
+
+func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN inheritance i ON s.name = i.child_name
+		WHERE i.parent_name = ? AND s.kind = 'class'
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, parentName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var children []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		children = append(children, info)
+	}
+
+	return children, nil
+}
+
+func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN inheritance i ON s.name = i.parent_name
+		WHERE i.child_name = ?
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, childName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var parents []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		parents = append(parents, info)
+	}
+
+	return parents, nil
+}
+
+func (s *Storage) FindMethodInterfaceImplementation(methodName, className string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN implementations i ON s.parent_name = i.interface_name
+		WHERE s.name = ? AND i.class_name = ? AND s.kind IN ('method', 'property')
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, methodName, className)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var implementations []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		implementations = append(implementations, info)
+	}
+
+	return implementations, nil
+}
+
+func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolInfo, error) {
+	query := `
+		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		FROM symbols s
+		JOIN implementations i ON s.name = i.interface_name
+		WHERE i.class_name = ? AND s.kind = 'interface'
+		ORDER BY s.name
+	`
+
+	rows, err := s.db.Query(query, className)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var interfaces []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		interfaces = append(interfaces, info)
+	}
+
+	return interfaces, nil
+}
+
+func (s *Storage) IsFileUpToDate(filePath string, mtimeNs, size int64) (bool, error) {
+	const query = `SELECT mtime_ns, size FROM file_state WHERE file_path = ? LIMIT 1`
+
+	var storedMtimeNs int64
+	var storedSize int64
+	err := s.db.QueryRow(query, filePath).Scan(&storedMtimeNs, &storedSize)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return storedMtimeNs == mtimeNs && storedSize == size, nil
+}
+
+func (s *Storage) ReindexFileSymbols(filePath string, mtimeNs, size int64, symbols []analysis.Symbol) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
+
+	if _, err := tx.Exec("DELETE FROM symbols WHERE file_path = ?", filePath); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM usages WHERE file_path = ?", filePath); err != nil {
+		return err
+	}
+
+	if err := indexSymbolsTx(tx, symbols); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(
+		`INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size) VALUES (?, ?, ?)`,
+		filePath,
+		mtimeNs,
+		size,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *Storage) ClearFile(filePath string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
+
+	queries := []string{
+		"DELETE FROM symbols WHERE file_path = ?",
+		"DELETE FROM usages WHERE file_path = ?",
+		"DELETE FROM file_state WHERE file_path = ?",
+	}
+
+	for _, query := range queries {
+		if _, err := tx.Exec(query, filePath); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Storage) ClearAll() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
+
+	queries := []string{
+		"DELETE FROM symbols",
+		"DELETE FROM usages",
+		"DELETE FROM inheritance",
+		"DELETE FROM implementations",
+		"DELETE FROM file_state",
+	}
+
+	for _, query := range queries {
+		if _, err := tx.Exec(query); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Storage) Close() error {
+	return s.db.Close()
+}
+
+func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols
+		WHERE file_path = ? AND kind IN ('class', 'interface', 'trait', 'enum')
+		ORDER BY line
+	`
+
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var symbols []SymbolInfo
+	for rows.Next() {
+		var info SymbolInfo
+		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
+			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		if err != nil {
+			return nil, err
+		}
+		symbols = append(symbols, info)
+	}
+
+	return symbols, nil
+}
+
+// GetSymbolsByFile returns all symbols (any kind) defined in the given file.
+func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols
+		WHERE file_path = ?
+		ORDER BY line
+	`
+
+	rows, err := s.db.Query(query, filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query symbols by file: %w", err)
+	}
+	defer rows.Close()
+
+	var symbols []SymbolInfo
+	for rows.Next() {
+		var symbol SymbolInfo
+		err := rows.Scan(
+			&symbol.ID,
+			&symbol.Name,
+			&symbol.Kind,
+			&symbol.FilePath,
+			&symbol.Line,
+			&symbol.Col,
+			&symbol.EndLine,
+			&symbol.EndCol,
+			&symbol.ParentName,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan symbol: %w", err)
+		}
+		symbols = append(symbols, symbol)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating symbols: %w", err)
+	}
+
+	return symbols, nil
+}
+
+func (s *Storage) GetAllSymbols() ([]SymbolInfo, error) {
+	query := `
+		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		FROM symbols
+		ORDER BY file_path, line
+	`
+
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query all symbols: %w", err)
+	}
+	defer rows.Close()
+
+	var symbols []SymbolInfo
+	for rows.Next() {
+		var symbol SymbolInfo
+		err := rows.Scan(
+			&symbol.ID,
+			&symbol.Name,
+			&symbol.Kind,
+			&symbol.FilePath,
+			&symbol.Line,
+			&symbol.Col,
+			&symbol.EndLine,
+			&symbol.EndCol,
+			&symbol.ParentName,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan symbol: %w", err)
+		}
+		symbols = append(symbols, symbol)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating symbols: %w", err)
+	}
+
+	return symbols, nil
+}

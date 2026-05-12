@@ -1,0 +1,1032 @@
+package indexer
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"runtime/metrics"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/store"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
+)
+
+type Indexer struct {
+	storage           *store.Storage
+	rootPath          string
+	workspaceRoots    []string
+	workers           int
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	scanWg            sync.WaitGroup
+	checkWg           sync.WaitGroup
+	profile           bool
+	profileStats      profilingStats
+	batchMu           sync.Mutex
+	batchFiles        []store.FileSymbols
+	batchSize         int
+	startupProgressCb ProgressCallback
+	startupTotal      int32
+	startupDone       int32
+	startupEndOnce    sync.Once
+	fileContentReader func(filePath string) ([]byte, error)
+	stopped           bool
+	stoppedMu         sync.Mutex
+
+	statChan          chan fileWithStat
+	filesToIndexChan  chan fileToIndex
+	indexingReady     chan struct{}
+	indexingReadyOnce sync.Once
+	indexesDropped    bool
+
+	filesScanned  int64
+	filesUpToDate int64
+	filesToIndex  int64
+	filesIndexed  int64
+
+	maxFileSize     int64
+	skipPaths       []string
+	perFileIndexLog bool
+}
+
+type fileWithStat struct {
+	path string
+	info os.FileInfo
+}
+
+type fileToIndex struct {
+	path    string
+	mtimeNs int64
+	size    int64
+}
+
+type profilingStats struct {
+	filesIndexed int64
+	filesSkipped int64
+	filesIgnored int64
+	statNs       int64
+	stateNs      int64
+	walkNs       int64
+	readNs       int64
+	parseNs      int64
+	extractNs    int64
+	dbNs         int64
+}
+
+func parseBatchSize() int {
+	v := strings.TrimSpace(os.Getenv("PHP_LSP_BATCH_SIZE"))
+	if v == "" {
+		return 100 // default: flush every 100 files
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return 100
+	}
+	return n
+}
+
+func parsePerFileIndexLogEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("PHP_LSP_INDEX_LOG")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func parseMaxFileSizeBytes() int64 {
+	v := strings.TrimSpace(os.Getenv("PHP_LSP_MAX_FILE_SIZE"))
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func parseSkipPathSubstrings() []string {
+	v := strings.TrimSpace(os.Getenv("PHP_LSP_SKIP_PATH_SUBSTRINGS"))
+	if v == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func shouldIgnoreFilePath(filePath string, skipPaths []string) bool {
+	if len(skipPaths) == 0 {
+		return false
+	}
+	low := strings.ToLower(filePath)
+	for _, s := range skipPaths {
+		if strings.Contains(low, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *Indexer) ignoreFilePath(filePath string) bool {
+	return shouldIgnoreFilePath(filePath, i.skipPaths)
+}
+
+func parseProfileEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("PHP_LSP_PROFILE")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func (i *Indexer) resetProfile() {
+	i.profileStats = profilingStats{}
+}
+
+func (i *Indexer) logProfileSummary(totalFiles int, totalDuration time.Duration) {
+	statNs := atomic.LoadInt64(&i.profileStats.statNs)
+	stateNs := atomic.LoadInt64(&i.profileStats.stateNs)
+	walkNs := atomic.LoadInt64(&i.profileStats.walkNs)
+	readNs := atomic.LoadInt64(&i.profileStats.readNs)
+	parseNs := atomic.LoadInt64(&i.profileStats.parseNs)
+	extractNs := atomic.LoadInt64(&i.profileStats.extractNs)
+	dbNs := atomic.LoadInt64(&i.profileStats.dbNs)
+	indexed := atomic.LoadInt64(&i.profileStats.filesIndexed)
+	skipped := atomic.LoadInt64(&i.profileStats.filesSkipped)
+	ignored := atomic.LoadInt64(&i.profileStats.filesIgnored)
+
+	totalNs := totalDuration.Nanoseconds()
+	if totalNs <= 0 {
+		totalNs = 1
+	}
+
+	percent := func(ns int64) float64 {
+		return (float64(ns) * 100) / float64(totalNs)
+	}
+
+	logger.Info(fmt.Sprintf(
+		"Index profile: files_total=%d indexed=%d skipped=%d ignored=%d total=%s walk=%.1f%% stat=%.1f%% state=%.1f%% read=%.1f%% parse=%.1f%% extract=%.1f%% db=%.1f%%",
+		totalFiles, indexed, skipped, ignored,
+		totalDuration.String(),
+		percent(walkNs), percent(statNs), percent(stateNs),
+		percent(readNs), percent(parseNs), percent(extractNs), percent(dbNs),
+	))
+}
+
+type IndexerConfig struct {
+	RootPath                string
+	WorkspaceRoots          []string
+	DBPath                  string
+	StartupProgressCallback ProgressCallback
+	FileContentReader       func(filePath string) ([]byte, error)
+	StorageFactory          func(dbPath string) (*store.Storage, error)
+}
+
+func maxProcsFromRuntime() int {
+	samples := []metrics.Sample{{Name: "/sched/gomaxprocs:threads"}}
+	metrics.Read(samples)
+	v := samples[0].Value.Uint64()
+	if v == 0 {
+		return 1
+	}
+	if v > uint64(^uint(0)>>1) {
+		return int(^uint(0) >> 1)
+	}
+	return int(v)
+}
+
+func workersFromMaxProcs(maxProcs int) int {
+	if maxProcs < 1 {
+		return 1
+	}
+	if maxProcs > 4 {
+		return maxProcs - 1
+	}
+	return maxProcs
+}
+
+func NewIndexer(config IndexerConfig) (*Indexer, error) {
+	storageFactory := config.StorageFactory
+	if storageFactory == nil {
+		storageFactory = store.NewStorage
+	}
+	storage, err := storageFactory(config.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create storage: %w", err)
+	}
+
+	maxProcs := maxProcsFromRuntime()
+	workers := workersFromMaxProcs(maxProcs)
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	workspaceRoots := make([]string, 0, len(config.WorkspaceRoots))
+	for _, r := range config.WorkspaceRoots {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		workspaceRoots = append(workspaceRoots, r)
+	}
+	if len(workspaceRoots) == 0 {
+		workspaceRoots = []string{config.RootPath}
+	}
+
+	return &Indexer{
+		storage:           storage,
+		rootPath:          config.RootPath,
+		workspaceRoots:    workspaceRoots,
+		workers:           workers,
+		ctx:               ctx,
+		cancel:            cancel,
+		profile:           parseProfileEnabled(),
+		batchSize:         parseBatchSize(),
+		startupProgressCb: config.StartupProgressCallback,
+		fileContentReader: config.FileContentReader,
+		maxFileSize:       parseMaxFileSizeBytes(),
+		skipPaths:         parseSkipPathSubstrings(),
+		perFileIndexLog:   parsePerFileIndexLogEnabled(),
+	}, nil
+}
+
+func (i *Indexer) flushBatch() error {
+	var batch []store.FileSymbols
+
+	i.batchMu.Lock()
+	if len(i.batchFiles) == 0 {
+		i.batchMu.Unlock()
+		return nil
+	}
+	batch = i.batchFiles
+	i.batchFiles = nil
+	i.batchMu.Unlock()
+
+	err := i.storage.ReindexFiles(batch)
+	for j := range batch {
+		batch[j].Symbols = nil
+	}
+	return err
+}
+
+func (i *Indexer) addToBatch(file store.FileSymbols) error {
+	var batch []store.FileSymbols
+
+	i.batchMu.Lock()
+	i.batchFiles = append(i.batchFiles, file)
+	if len(i.batchFiles) >= i.batchSize {
+		batch = i.batchFiles
+		i.batchFiles = nil
+	}
+	i.batchMu.Unlock()
+
+	if batch == nil {
+		return nil
+	}
+
+	err := i.storage.ReindexFiles(batch)
+	for j := range batch {
+		batch[j].Symbols = nil
+	}
+	return err
+}
+
+func (i *Indexer) Start() error {
+	logger.Info("starting indexer", "workers", i.workers, "path", i.rootPath)
+
+	i.statChan = make(chan fileWithStat, 1000)
+	i.filesToIndexChan = make(chan fileToIndex, 1000)
+	i.indexingReady = make(chan struct{})
+	i.indexingReadyOnce = sync.Once{}
+	i.indexesDropped = false
+
+	atomic.StoreInt64(&i.filesScanned, 0)
+	atomic.StoreInt64(&i.filesUpToDate, 0)
+	atomic.StoreInt64(&i.filesToIndex, 0)
+	atomic.StoreInt64(&i.filesIndexed, 0)
+
+	for w := 0; w < i.workers; w++ {
+		i.wg.Add(1)
+		go i.workerFileToIndex()
+	}
+
+	i.checkWg.Add(1)
+	go i.checkFilesUpToDate()
+
+	i.scanWg.Add(1)
+	go i.scanProject()
+
+	go func() {
+		i.scanWg.Wait()
+		i.checkWg.Wait()
+		i.wg.Wait()
+		logger.Info("initial indexing complete, releasing memory to OS")
+		debug.FreeOSMemory()
+		store.ReleaseMemory()
+	}()
+
+	return nil
+}
+
+// WaitForReady blocks until the initial scan and all background indexing workers
+// have finished. Useful in tests to ensure the initial scan of an empty directory
+// completes before writing test files, preventing batch-accumulation races.
+func (i *Indexer) WaitForReady() {
+	i.scanWg.Wait()
+	i.checkWg.Wait()
+	i.wg.Wait()
+}
+
+func (i *Indexer) Stop() {
+	// Make Stop() idempotent - safe to call multiple times
+	i.stoppedMu.Lock()
+	if i.stopped {
+		i.stoppedMu.Unlock()
+		logger.Warn("indexer already stopped, skipping")
+		return
+	}
+	i.stopped = true
+	i.stoppedMu.Unlock()
+
+	logger.Info("stopping indexer")
+	i.cancel()
+	i.scanWg.Wait()
+	i.checkWg.Wait()
+
+	// filesToIndexChan: checkFilesUpToDate is responsible for closing this channel.
+
+	i.indexingReadyOnce.Do(func() {
+		if i.indexingReady != nil {
+			close(i.indexingReady)
+		}
+	})
+
+	i.wg.Wait()
+	// Flush any remaining batch symbols
+	if err := i.flushBatch(); err != nil {
+		logger.Error("failed to flush final batch", "error", err)
+	}
+	// Release batch buffer memory
+	i.batchMu.Lock()
+	i.batchFiles = nil
+	i.batchMu.Unlock()
+	if i.indexesDropped {
+		if err := i.storage.CreateIndexes(); err != nil {
+			logger.Warn("failed to recreate indexes", "error", err)
+		}
+	}
+	// Force final WAL checkpoint to prevent WAL growth
+	if _, err := i.storage.DB().Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		logger.Warn("failed to checkpoint WAL in Stop()", "error", err)
+	}
+	i.storage.Close()
+}
+
+func (i *Indexer) workerFileToIndex() {
+	defer i.wg.Done()
+
+	for {
+		select {
+		case <-i.ctx.Done():
+			return
+		case <-i.indexingReady:
+			for f := range i.filesToIndexChan {
+				select {
+				case <-i.ctx.Done():
+					return
+				default:
+				}
+				if err := i.indexFileWithData(f); err != nil {
+					logger.Error("failed to index file", "path", f.path, "error", err)
+				}
+			}
+			return
+		}
+	}
+}
+
+func (i *Indexer) checkFilesUpToDate() {
+	defer i.checkWg.Done()
+	defer func() {
+		if i.filesToIndexChan != nil {
+			close(i.filesToIndexChan)
+		}
+		i.indexingReadyOnce.Do(func() {
+			if i.indexingReady != nil {
+				close(i.indexingReady)
+			}
+		})
+	}()
+
+	batch := make([]store.FileCheckInfo, 0, 500)
+	batchPaths := make([]fileToIndex, 0, 500)
+
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		upToDateMap, err := i.storage.BatchCheckFilesUpToDate(batch)
+		if err != nil {
+			return err
+		}
+
+		for idx := range batchPaths {
+			f := batchPaths[idx]
+			if upToDateMap[f.path] {
+				atomic.AddInt64(&i.filesUpToDate, 1)
+				i.reportStartupProgress(f.path)
+				continue
+			}
+
+			atomic.AddInt64(&i.filesToIndex, 1)
+			select {
+			case i.filesToIndexChan <- f:
+			case <-i.ctx.Done():
+				return nil
+			}
+			i.reportStartupProgress(f.path)
+
+			if atomic.LoadInt64(&i.filesToIndex) == 500 {
+				i.indexingReadyOnce.Do(func() {
+					if err := i.storage.DropIndexes(); err != nil {
+						logger.Warn("failed to drop indexes", "error", err)
+					}
+					i.indexesDropped = true
+					close(i.indexingReady)
+				})
+			}
+		}
+
+		batch = batch[:0]
+		batchPaths = batchPaths[:0]
+		return nil
+	}
+
+	for st := range i.statChan {
+		atomic.AddInt64(&i.filesScanned, 1)
+
+		mtimeNs := st.info.ModTime().UnixNano()
+		size := st.info.Size()
+
+		if (i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(st.path) {
+			if err := i.addToBatch(store.FileSymbols{FilePath: st.path, MtimeNs: mtimeNs, Size: size, Symbols: nil}); err != nil {
+				logger.Error("failed to batch clear ignored file symbols", "error", err)
+			}
+			i.reportStartupProgress(st.path)
+			continue
+		}
+
+		batch = append(batch, store.FileCheckInfo{FilePath: st.path, MtimeNs: mtimeNs, Size: size})
+		batchPaths = append(batchPaths, fileToIndex{path: st.path, mtimeNs: mtimeNs, size: size})
+		if len(batch) >= 500 {
+			if err := flush(); err != nil {
+				logger.Error("failed to batch check file state", "error", err)
+			}
+		}
+	}
+
+	if err := flush(); err != nil {
+		logger.Error("failed to batch check file state", "error", err)
+	}
+
+	// If we never hit the threshold, allow indexing to start (or finish) without dropping indexes.
+	i.indexingReadyOnce.Do(func() {
+		if i.indexingReady != nil {
+			close(i.indexingReady)
+		}
+	})
+}
+
+func (i *Indexer) reportStartupProgress(filePath string) {
+	cb := i.startupProgressCb
+	if cb == nil {
+		return
+	}
+	total := int(atomic.LoadInt32(&i.startupTotal))
+	if total <= 0 {
+		return
+	}
+
+	current := int(atomic.AddInt32(&i.startupDone, 1))
+	cb(current, total, filepath.Base(filePath))
+	if current >= total {
+		i.startupEndOnce.Do(func() {
+			cb(total, total, "done")
+		})
+	}
+}
+
+func (i *Indexer) scanProject() {
+	defer i.scanWg.Done()
+	defer func() {
+		if i.statChan != nil {
+			close(i.statChan)
+		}
+	}()
+
+	var files []fileWithStat
+	validRoots := make([]string, 0, len(i.workspaceRoots))
+
+	// Filter out empty or invalid workspace roots
+	for _, root := range i.workspaceRoots {
+		if root == "" {
+			logger.Info("Skipping empty workspace root")
+			continue
+		}
+
+		// Check if the path exists
+		if _, err := os.Stat(root); os.IsNotExist(err) {
+			logger.Info("Skipping non-existent workspace root", "path", root)
+			continue
+		}
+
+		validRoots = append(validRoots, root)
+	}
+
+	if len(validRoots) == 0 {
+		logger.Info("No valid workspace roots found for scanning")
+		return
+	}
+
+	for _, root := range validRoots {
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+
+			if info.IsDir() {
+				if i.shouldSkipDirectory(path) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+
+			if i.shouldIndexFile(path) {
+				files = append(files, fileWithStat{path: path, info: info})
+			}
+
+			return nil
+		})
+
+		if err != nil {
+			logger.Error("error scanning workspace root", "root", root, "error", err)
+		}
+	}
+
+	logger.Info("project scanning completed", "files", len(files), "roots", len(validRoots))
+
+	total := len(files)
+	atomic.StoreInt32(&i.startupTotal, int32(total)) //nolint:gosec // file count fits int32
+	if i.startupProgressCb != nil {
+		atomic.StoreInt32(&i.startupDone, 0)
+		i.startupEndOnce = sync.Once{}
+		i.startupProgressCb(0, total, "Starting indexing...")
+	}
+
+	for _, f := range files {
+		select {
+		case i.statChan <- f:
+		case <-i.ctx.Done():
+			return
+		}
+	}
+}
+
+func (i *Indexer) shouldSkipDirectory(path string) bool {
+	dirName := filepath.Base(path)
+	skipDirs := []string{
+		"node_modules", ".git", ".idea", ".vscode",
+		"storage", "bootstrap/cache", "var/cache", "tmp/cache",
+	}
+
+	for _, skip := range skipDirs {
+		if dirName == skip {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *Indexer) shouldIndexFile(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	return ext == ".php"
+}
+
+func (i *Indexer) indexFile(filePath string) error {
+	statStart := time.Now()
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.statNs, time.Since(statStart).Nanoseconds())
+	}
+
+	return i.indexFileWithData(fileToIndex{path: filePath, mtimeNs: stat.ModTime().UnixNano(), size: stat.Size()})
+}
+
+func (i *Indexer) indexFileWithData(f fileToIndex) error {
+	filePath := f.path
+	mtimeNs := f.mtimeNs
+	size := f.size
+	var err error
+
+	if (i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(filePath) {
+		if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: nil}); err != nil {
+			return fmt.Errorf("failed to batch clear ignored file symbols: %w", err)
+		}
+		if i.profile {
+			atomic.AddInt64(&i.profileStats.filesIgnored, 1)
+		}
+		return nil
+	}
+
+	readStart := time.Now()
+	var content []byte
+	if i.fileContentReader != nil {
+		content, err = i.fileContentReader(filePath)
+	} else {
+		content, err = os.ReadFile(filePath)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.readNs, time.Since(readStart).Nanoseconds())
+	}
+
+	parseStart := time.Now()
+	doc, err := analysis.Parse(i.ctx, content, filePath)
+	if err != nil {
+		return fmt.Errorf("failed to parse file: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.parseNs, time.Since(parseStart).Nanoseconds())
+	}
+	defer func() {
+		if doc.Tree != nil {
+			doc.Tree.Close()
+		}
+	}()
+
+	extractStart := time.Now()
+	symbols, err := analysis.ExtractSymbols(doc)
+	if err != nil {
+		return fmt.Errorf("failed to extract symbols: %w", err)
+	}
+	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
+		s.FilePath = filePath
+		symbols = append(symbols, s)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
+	}
+
+	dbStart := time.Now()
+	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: symbols}); err != nil {
+		return fmt.Errorf("failed to add symbols to batch: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
+		atomic.AddInt64(&i.profileStats.filesIndexed, 1)
+	}
+
+	atomic.AddInt64(&i.filesIndexed, 1)
+
+	if i.perFileIndexLog {
+		logger.Debug("indexed file", "path", filePath, "symbols", len(symbols))
+	}
+	return nil
+}
+
+func (i *Indexer) Flush() error {
+	return i.flushBatch()
+}
+
+func (i *Indexer) ReindexFile(filePath string) error {
+	if err := i.indexFile(filePath); err != nil {
+		return err
+	}
+	return i.flushBatch()
+}
+
+type ProgressCallback func(current, total int, message string)
+
+type reindexResult struct {
+	filePath string
+	mtimeNs  int64
+	size     int64
+	symbols  []analysis.Symbol
+	ignored  bool
+	err      error
+}
+
+func (i *Indexer) buildReindexResult(filePath string) reindexResult {
+	statStart := time.Now()
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to stat file: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.statNs, time.Since(statStart).Nanoseconds())
+	}
+
+	mtimeNs := stat.ModTime().UnixNano()
+	size := stat.Size()
+
+	if (i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(filePath) {
+		return reindexResult{filePath: filePath, mtimeNs: mtimeNs, size: size, ignored: true}
+	}
+
+	readStart := time.Now()
+	var content []byte
+	if i.fileContentReader != nil {
+		content, err = i.fileContentReader(filePath)
+	} else {
+		content, err = os.ReadFile(filePath)
+	}
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to read file: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.readNs, time.Since(readStart).Nanoseconds())
+	}
+
+	parseStart := time.Now()
+	doc, err := analysis.Parse(i.ctx, content, filePath)
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to parse file: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.parseNs, time.Since(parseStart).Nanoseconds())
+	}
+	defer func() {
+		if doc.Tree != nil {
+			doc.Tree.Close()
+		}
+	}()
+
+	extractStart := time.Now()
+	symbols, err := analysis.ExtractSymbols(doc)
+	if err != nil {
+		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to extract symbols: %w", err)}
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
+	}
+
+	return reindexResult{filePath: filePath, mtimeNs: mtimeNs, size: size, symbols: symbols}
+}
+
+func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
+	logger.Info("starting full reindex", "workers", i.workers)
+	if i.profile {
+		i.resetProfile()
+	}
+	reindexStart := time.Now()
+
+	if err := i.storage.ClearAll(); err != nil {
+		return fmt.Errorf("failed to clear storage: %w", err)
+	}
+	if err := i.storage.DropIndexes(); err != nil {
+		logger.Warn("failed to drop indexes", "error", err)
+	}
+
+	var files []string
+	walkStart := time.Now()
+	err := filepath.Walk(i.rootPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if i.shouldSkipDirectory(path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if i.shouldIndexFile(path) {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to scan project: %w", err)
+	}
+	if i.profile {
+		atomic.AddInt64(&i.profileStats.walkNs, time.Since(walkStart).Nanoseconds())
+	}
+
+	total := len(files)
+	if progressCallback != nil {
+		progressCallback(0, total, "Starting indexing...")
+	}
+
+	jobs := make(chan string, i.workers*2)
+	results := make(chan reindexResult, i.workers*2)
+
+	var workersWG sync.WaitGroup
+	for w := 0; w < i.workers; w++ {
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			for filePath := range jobs {
+				select {
+				case <-i.ctx.Done():
+					return
+				default:
+				}
+				results <- i.buildReindexResult(filePath)
+			}
+		}()
+	}
+
+	go func() {
+		for _, filePath := range files {
+			select {
+			case jobs <- filePath:
+			case <-i.ctx.Done():
+				close(jobs)
+				return
+			}
+		}
+		close(jobs)
+	}()
+
+	go func() {
+		workersWG.Wait()
+		close(results)
+	}()
+
+	processed := 0
+	batch := make([]store.FileSymbols, 0, i.batchSize)
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		dbStart := time.Now()
+		if err := i.storage.ReindexFiles(batch); err != nil {
+			logger.Error("failed to batch index files", "count", len(batch), "error", err)
+		} else if i.profile {
+			atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
+		}
+		for j := range batch {
+			batch[j].Symbols = nil
+		}
+		batch = batch[:0]
+	}
+	defer flushBatch()
+	for res := range results {
+		processed++
+
+		if res.err != nil {
+			logger.Error("failed to index file", "path", res.filePath, "error", res.err)
+			if progressCallback != nil {
+				progressCallback(processed, total, filepath.Base(res.filePath))
+			}
+			continue
+		}
+
+		batch = append(batch, store.FileSymbols{FilePath: res.filePath, MtimeNs: res.mtimeNs, Size: res.size, Symbols: res.symbols})
+		if len(batch) >= i.batchSize {
+			flushBatch()
+		}
+		if i.profile {
+			atomic.AddInt64(&i.profileStats.filesIndexed, 1)
+		}
+
+		if progressCallback != nil {
+			progressCallback(processed, total, filepath.Base(res.filePath))
+		}
+	}
+
+	flushBatch()
+	if err := i.storage.CreateIndexes(); err != nil {
+		logger.Warn("failed to recreate indexes", "error", err)
+	}
+
+	select {
+	case <-i.ctx.Done():
+		return fmt.Errorf("indexer stopped")
+	default:
+	}
+
+	if progressCallback != nil {
+		progressCallback(total, total, "Indexing completed")
+	}
+
+	logger.Info("full reindex completed", "files", total)
+	if i.profile {
+		i.logProfileSummary(total, time.Since(reindexStart))
+	}
+	debug.FreeOSMemory()
+	store.ReleaseMemory()
+	return nil
+}
+
+func (i *Indexer) FindDefinition(symbolName string) (*store.SymbolInfo, error) {
+	return i.storage.FindDefinition(symbolName)
+}
+
+func (i *Indexer) FindReferences(symbolName string) ([]store.UsageInfo, error) {
+	return i.storage.FindReferences(symbolName)
+}
+
+func (i *Indexer) FindImplementations(interfaceName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindImplementations(interfaceName)
+}
+
+func (i *Indexer) FindChildren(parentName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindChildren(parentName)
+}
+
+func (i *Indexer) FindParents(childName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindParents(childName)
+}
+
+func (i *Indexer) FindMethodInterfaceImplementation(methodName, className string) ([]store.SymbolInfo, error) {
+	return i.storage.FindMethodInterfaceImplementation(methodName, className)
+}
+
+func (i *Indexer) FindInterfacesImplementedByClass(className string) ([]store.SymbolInfo, error) {
+	return i.storage.FindInterfacesImplementedByClass(className)
+}
+
+func (i *Indexer) FindSymbolsByFile(filePath string) ([]store.SymbolInfo, error) {
+	return i.storage.FindSymbolsByFile(filePath)
+}
+
+func (i *Indexer) FindUsagesByFile(filePath string) ([]store.UsageInfo, error) {
+	return i.storage.FindUsagesByFile(filePath)
+}
+
+func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {
+	return i.storage.FindSymbolByName(symbolName)
+}
+
+func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
+	logger.Debug("GetSymbolAtPosition called", "filePath", filePath, "line", line, "column", column)
+
+	// First check if we're on a usage - if so, find the definition
+	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)
+	if err == nil && usageSymbol != nil {
+		logger.Debug("found usage symbol", "symbolName", usageSymbol.SymbolName)
+		// Found a usage, now get the definition
+		def, err := i.storage.FindDefinition(usageSymbol.SymbolName)
+		if err == nil && def != nil {
+			return def, nil
+		}
+		// If definition not found, fall through to original logic
+	}
+
+	// If not on a usage, look for declarations in this file only
+	symbols, err := i.storage.GetSymbolsByFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get symbols for file: %w", err)
+	}
+
+	logger.Debug("found symbols in file", "count", len(symbols))
+
+	// Find symbol closest to the requested line
+	var closestSymbol *store.SymbolInfo
+	minDistance := 1000000
+
+	for idx := range symbols {
+		distance := abs(symbols[idx].Line - (line + 1)) // Convert 0-based LSP line to 1-based DB line
+		logger.Debug("checking symbol", "symbolName", symbols[idx].Name, "symbolLine", symbols[idx].Line, "targetLine", line+1, "distance", distance)
+		if distance < minDistance {
+			minDistance = distance
+			closestSymbol = &symbols[idx]
+		}
+	}
+
+	if closestSymbol == nil {
+		return nil, fmt.Errorf("no symbol found near position %d:%d", line, column)
+	}
+
+	logger.Debug("found closest symbol", "symbolName", closestSymbol.Name, "distance", minDistance)
+	return closestSymbol, nil
+}
+
+func (i *Indexer) getUsageAtPosition(filePath string, line, column int) (*store.UsageInfo, error) {
+	// LSP coordinates are 0-based; DB stores 1-based
+	return i.storage.FindUsageAtPosition(filePath, line+1, column+1)
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}

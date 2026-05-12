@@ -24,3 +24,6 @@ php-lsp-server
 
 # Logs
 *.log
+
+# CTX generated context documents
+.context/

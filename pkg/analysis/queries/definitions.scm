@@ -77,6 +77,10 @@
 (member_call_expression
   (name) @usage)
 
+; Nullsafe dynamic method calls, e.g. $obj?->method() or $this?->method()
+(nullsafe_member_call_expression
+  (name) @usage)
+
 ; Dynamic property access, e.g. $obj->property or $this->property
 (member_access_expression
   (variable_name) @usage)

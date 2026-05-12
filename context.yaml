@@ -1,0 +1,152 @@
+$schema: https://raw.githubusercontent.com/context-hub/generator/refs/heads/main/json-schema.json
+
+# CTX configuration for php-lsp (PHP Etymon language server)
+documents:
+  - description: "LSP server: handlers, lifecycle, rename, workspace operations"
+    outputPath: server.md
+    overwrite: true
+    tags: [server, lsp, go]
+    sources:
+      - type: tree
+        description: "Entry point and CLI commands"
+        sourcePaths: ["cmd", "main.go"]
+        filePattern: "*.go"
+
+        maxDepth: 3
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "LSP server implementation (internal/server)"
+        sourcePaths: ["internal/server"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+
+  - description: "PHP code analysis: tree-sitter parsing, symbol extraction, PHPDoc"
+    outputPath: analysis.md
+    overwrite: true
+    tags: [analysis, php, tree-sitter, go]
+    sources:
+      - type: tree
+        description: "PHP analysis package"
+        sourcePaths: ["pkg/analysis"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "Tree-sitter queries"
+        sourcePaths: ["pkg/analysis/queries"]
+        filePattern: "*.scm"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+
+  - description: "Storage layer and indexer: SQLite schema, queries, background indexing"
+    outputPath: storage-indexer.md
+    overwrite: true
+    tags: [storage, indexer, sqlite, go]
+    sources:
+      - type: tree
+        description: "SQLite storage layer"
+        sourcePaths: ["internal/store"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "SQL schema"
+        sourcePaths: ["internal/store"]
+        filePattern: "*.sql"
+
+        maxDepth: 1
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "Background file indexer"
+        sourcePaths: ["internal/indexer"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+
+  - description: "File operations: PSR-4 namespace rename, file/directory move"
+    outputPath: fileops.md
+    overwrite: true
+    tags: [fileops, psr4, rename, go]
+    sources:
+      - type: tree
+        description: "File operations package"
+        sourcePaths: ["internal/fileops"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+
+  - description: "Support packages: config, errors, logger, lsp utilities, uri"
+    outputPath: support.md
+    overwrite: true
+    tags: [config, errors, logger, util, go]
+    sources:
+      - type: tree
+        description: "Configuration"
+        sourcePaths: ["internal/config"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "Error types"
+        sourcePaths: ["internal/errors"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "Structured logger"
+        sourcePaths: ["internal/logger"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "LSP codelens"
+        sourcePaths: ["internal/lsp"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+      - type: tree
+        description: "URI utilities"
+        sourcePaths: ["internal/util"]
+        filePattern: "*.go"
+
+        maxDepth: 2
+        showSize: true
+        showCharCount: true
+
+  - description: "Architecture, instruction manual, and project rules"
+    outputPath: docs.md
+    overwrite: true
+    tags: [docs, architecture]
+    sources:
+      - type: tree
+        description: "Project documentation files"
+        sourcePaths: ["."]
+        filePattern: "*.md"
+        path: ["ARCHITECTURE.md", "instruction.md", "CLAUDE.md", "CONTRIBUTING.md"]
+
+        maxDepth: 0
+        showSize: true
+        showCharCount: true

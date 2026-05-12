@@ -1,0 +1,55 @@
+CREATE TABLE IF NOT EXISTS symbols (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,       -- e.g. "User" or "App\Models\User"
+    kind TEXT NOT NULL,       -- "class", "method", "interface", "property"
+    file_path TEXT NOT NULL,
+    line INTEGER,
+    col INTEGER,
+    end_line INTEGER,
+    end_col INTEGER,
+    parent_name TEXT,         -- For methods and properties
+    UNIQUE(name, kind, file_path, line, col)
+);
+
+-- Inheritance table (required for Inheritance/Implementation lookups)
+CREATE TABLE IF NOT EXISTS inheritance (
+    child_name TEXT NOT NULL,  -- Who inherits (FQCN)
+    parent_name TEXT NOT NULL, -- Who is inherited (FQCN)
+    PRIMARY KEY(child_name, parent_name)
+);
+
+-- Interface implementation table
+CREATE TABLE IF NOT EXISTS implementations (
+    class_name TEXT NOT NULL,     -- Who implements (FQCN)
+    interface_name TEXT NOT NULL, -- Which interface (FQCN)
+    PRIMARY KEY(class_name, interface_name)
+);
+
+-- Symbol usages table (for references)
+CREATE TABLE IF NOT EXISTS usages (
+    symbol_name TEXT NOT NULL,   -- Which symbol is used
+    file_path TEXT NOT NULL,
+    line INTEGER,
+    col INTEGER,
+    end_line INTEGER,
+    end_col INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind);
+CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path);
+CREATE INDEX IF NOT EXISTS idx_parent ON inheritance(parent_name);
+CREATE INDEX IF NOT EXISTS idx_child ON inheritance(child_name);
+CREATE INDEX IF NOT EXISTS idx_implementations_interface ON implementations(interface_name);
+CREATE INDEX IF NOT EXISTS idx_implementations_class ON implementations(class_name);
+CREATE INDEX IF NOT EXISTS idx_usages_symbol ON usages(symbol_name);
+CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path);
+CREATE INDEX IF NOT EXISTS idx_usages_file_pos ON usages(file_path, line, col, end_line, end_col);
+
+CREATE TABLE IF NOT EXISTS file_state (
+    file_path TEXT PRIMARY KEY,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path);

@@ -1,59 +1,89 @@
-# PHP LSP Server
+# PHP Etymon LSP Server
 
-A Language Server Protocol (LSP) implementation for PHP written in Go, providing code navigation features for PHP development.
+A production-ready Language Server Protocol (LSP) implementation for PHP written in Go, providing comprehensive code navigation and refactoring features.
 
 ## Features
 
-- ✅ **Go to Definition** - Navigate to class, interface, and method definitions
+### Code Navigation
+- ✅ **Go to Definition** - Navigate to class, interface, trait, and method definitions
 - ✅ **Find References** - Locate all usages of symbols across the codebase
 - ✅ **Find Implementations** - Find classes that implement interfaces
-- ✅ **Background Indexing** - Concurrent indexing of PHP files
+- ✅ **Code Lens** - Usage and inheritance lenses (usages, extends, implements)
+
+### Refactoring
+- ✅ **Symbol Rename** - Rename classes, interfaces, traits, enums with automatic reference updates
+- ✅ **PHPDoc Updates** - Automatic PHPDoc reference updates during refactoring
+
+### Infrastructure
+- ✅ **Tree-sitter Parsing** - AST-based PHP parsing
+- ✅ **Background Indexing** - Concurrent indexing with progress reporting
 - ✅ **SQLite Storage** - Persistent symbol database for fast queries
-- ✅ **Namespace Resolution** - Proper handling of PHP namespaces and use statements
+- ✅ **Structured Logging** - Configurable logging with contextual fields
+- ✅ **PSR-4 Support** - Psr-4-related indexing and refactoring utilities
 
 ## Architecture
 
-The server is built with the following components:
+The server follows a clean, modular architecture with clear separation of concerns:
 
-- **Parser Layer** (`pkg/analysis/`) - Symbol extraction and parsing
-- **Storage Layer** (`pkg/store/`) - SQLite database for symbol persistence
-- **Indexer** (`pkg/indexer/`) - Background file processing and indexing
-- **LSP Server** (`main.go`) - Protocol handlers and server implementation
+```
+php-etymon/
+├── cmd/php-etymon/       # Main entry point
+├── internal/             # Private application code
+│   ├── config/           # Configuration management
+│   ├── errors/           # Typed error handling
+│   ├── logger/           # Structured logging
+│   ├── server/           # LSP server implementation
+│   └── util/             # Utility functions
+└── pkg/                  # Public packages
+    ├── analysis/         # PHP code analysis (tree-sitter)
+    ├── indexer/          # Background file indexing
+    ├── lsp/              # LSP-specific utilities
+    └── store/            # SQLite storage layer
+```
 
-## Current Implementation Status
+See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation.
 
-### Working Features
-- Full LSP server infrastructure using glsp library
-- Regex-based symbol extraction (classes, methods, properties)
-- SQLite storage with proper schema for symbols and relationships
-- Concurrent background indexing with configurable workers
-- LSP protocol handlers: definition, references, implementation
-- Basic namespace and use statement resolution
+## Implementation Status
 
-### Known Limitations
-- **Symbol Extraction**: Currently uses regex-based parsing instead of tree-sitter due to library compatibility issues. This works well for basic PHP syntax but may not handle complex edge cases.
-- **Position Accuracy**: Symbol positions are approximate (line-based) rather than precise character ranges.
-- **Advanced Features**: No support for completion, hover, or diagnostics yet.
+### Production Ready ✅
+- Tree-sitter based PHP parsing with AST analysis
+- LSP handlers for definition, references, implementations, rename, and code lens
+- Symbol renaming (classes/interfaces/traits/enums) with reference updates
+- Structured logging and error handling
 
-### Future Enhancements
-- Fix tree-sitter integration for accurate AST-based parsing
-- Add completion and hover support
-- Implement diagnostics and error checking
-- Support for PHP 8+ features and syntax
-- Performance optimizations for large codebases
+
+### In Progress 🚧
+- Code actions and quick fixes
+- Execute command handlers
+- Additional refactoring operations
+- File operations (move/rename) with namespace refactoring
+- Namespace rename
+
+### Planned 📋
+- Auto-completion for classes and methods
+- Hover information
+- Diagnostics and error detection
+- Workspace symbols search
+- Call hierarchy
+- Type hierarchy
 
 ## Building
 
 ```bash
 # Clone the repository
-git clone <repository-url>
-cd php-lsp
+git clone https://github.com/viktorprogger/php-etymon.git
+cd php-etymon
 
 # Install dependencies
-go mod tidy
+go mod download
 
 # Build the server
-go build -o php-lsp-server .
+make build
+# or
+go build -o bin/php-etymon ./cmd/php-etymon
+
+# Install to GOPATH/bin
+make install
 ```
 
 ## Testing
@@ -85,7 +115,7 @@ All tests passed! PHP LSP server is working correctly.
 2. Configure the server path in your settings:
 ```json
 {
-  "php-lsp.server.path": "/path/to/php-lsp-server"
+  "php-etymon.server.path": "/path/to/php-etymon"
 }
 ```
 
@@ -94,54 +124,105 @@ The server communicates via stdio and follows the LSP 3.16 specification, making
 
 ## Configuration
 
-The server creates a `.php-lsp.db` file in the workspace root for symbol storage. This database is automatically updated when files are saved.
+### Database
+
+The server automatically creates a SQLite database in your system's cache directory:
+- Linux: `~/.cache/php-etymon/PROJECT_ID/php-etymon.db`
+- macOS: `~/Library/Caches/php-etymon/PROJECT_ID/php-etymon.db`
+- Windows: `%LocalAppData%\php-etymon\PROJECT_ID\php-etymon.db`
+
+You can override this via LSP initialization options:
+```json
+{
+  "initializationOptions": {
+    "dbPath": "/custom/path/to/php-etymon.db"
+  }
+}
+```
+
+### Environment Variables
+
+**Logging:**
+- `PHP_LSP_LOG_LEVEL` - Set log level: `debug`, `info`, `warn`, `error` (default: `info`)
+- `PHP_LSP_LOG_FORMAT` - Set output format: `json`, `text` (default: `text`)
+
+**Indexer:**
+- `PHP_LSP_WORKERS` - Number of indexer workers (default: `4`)
+- `PHP_LSP_BATCH_SIZE` - Batch size for indexing (default: `100`)
+- `PHP_LSP_MAX_FILE_SIZE` - Max file size to index in bytes (default: unlimited)
+- `PHP_LSP_SKIP_PATH_SUBSTRINGS` - Comma-separated paths to skip (e.g., `vendor,node_modules`)
+- `PHP_LSP_PROFILE` - Enable profiling (default: `false`)
+- `PHP_LSP_INDEX_LOG` - Enable per-file index logging (default: `false`)
+
+Example:
+```bash
+export PHP_LSP_LOG_LEVEL=debug
+export PHP_LSP_WORKERS=8
+php-etymon
+```
 
 ## Development
 
+### Quick Start
+
+```bash
+# Run tests
+make test
+
+# Run linters
+make lint
+
+# Generate coverage report
+make coverage
+
+# Clean build artifacts
+make clean
+```
+
 ### Project Structure
-```
-php-lsp/
-├── main.go                    # LSP server entry point
-├── pkg/
-│   ├── analysis/             # Symbol extraction and parsing
-│   │   ├── parser.go         # Document parsing
-│   │   ├── extractor.go      # Symbol extraction logic
-│   │   └── simple_extractor.go # Regex-based fallback
-│   ├── store/                # SQLite storage layer
-│   │   ├── storage.go        # Database operations
-│   │   └── schema.sql        # Database schema
-│   └── indexer/              # Background indexing
-│       └── indexer.go        # File processing and indexing
-├── queries/                  # Tree-sitter queries (future use)
-└── test/                     # Test files and samples
-```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed architecture documentation.
 
 ### Adding New Features
 
-1. **New LSP Handlers**: Add handler functions to `main.go` and register them in the protocol handler
-2. **Symbol Types**: Extend the regex patterns in `simple_extractor.go` or implement tree-sitter queries
-3. **Storage Queries**: Add new methods to `pkg/store/storage.go` for database operations
+1. **New LSP Handlers**: Add handler methods to `Server` struct in `internal/server/`
+2. **Analysis Features**: Add tree-sitter queries to `pkg/analysis/queries/`
+3. **Storage Queries**: Add methods to `pkg/store/storage.go`
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed contribution guidelines.
 
 ## Dependencies
 
+### Core
 - `github.com/tliron/glsp` - LSP protocol implementation
+- `github.com/tree-sitter/go-tree-sitter` - PHP parsing with tree-sitter
 - `github.com/mattn/go-sqlite3` - SQLite database driver
-- `github.com/smacker/go-tree-sitter` - Tree-sitter bindings (future use)
-- `github.com/tree-sitter/tree-sitter-php` - PHP grammar (future use)
+
+### Standard Library
+- `log/slog` - Structured logging
+- `context` - Cancellation and timeouts
+- `sync` - Concurrency primitives
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+Main areas for contribution:
+1. Additional LSP features (completion, hover, diagnostics)
+2. Performance optimizations
+3. Enhanced refactoring operations
+4. Documentation improvements
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) - Detailed architecture documentation
+- [CONTRIBUTING.md](CONTRIBUTING.md) - Contribution guidelines
+- [REFACTORING_PROGRESS.md](REFACTORING_PROGRESS.md) - Refactoring progress tracking
 
 ## License
 
 [Add your license here]
 
-## Contributing
-
-Contributions are welcome! The main areas for improvement are:
-
-1. Fixing tree-sitter integration for accurate parsing
-2. Adding more LSP features (completion, hover, diagnostics)
-3. Performance optimizations
-4. Support for more PHP language features
-
 ## Acknowledgments
 
-This implementation follows the architecture outlined in the project instructions and demonstrates a working LSP server for PHP with modern Go practices.
+Built with modern Go practices following clean architecture principles. Special thanks to the tree-sitter and glsp communities.

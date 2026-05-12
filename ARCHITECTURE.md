@@ -1,0 +1,405 @@
+# PHP Etymon Architecture
+
+## Overview
+
+PHP Etymon is a Language Server Protocol (LSP) implementation for PHP written in Go. It provides code navigation features including go-to-definition, find references, symbol renaming, and automatic refactoring for file operations.
+
+## Design Principles
+
+1. **Separation of Concerns**: Clear boundaries between LSP protocol handling, business logic, and data storage
+2. **Dependency Injection**: Components receive dependencies explicitly rather than using globals
+3. **Thread Safety**: Concurrent operations handled safely with proper synchronization
+4. **Testability**: Components designed to be easily testable in isolation
+5. **Standard Go Layout**: Follows community conventions for Go project structure
+
+## Project Structure
+
+```
+php-etymon/
+├── cmd/
+│   └── php-etymon/       # Main entry point
+│       └── main.go       # Minimal bootstrap (30 lines)
+├── internal/             # Private application code
+│   ├── config/           # Configuration management
+│   ├── errors/           # Error types and handling
+│   ├── logger/           # Structured logging
+│   ├── server/           # LSP server implementation
+│   │   ├── server.go     # Server lifecycle and state
+│   │   ├── document.go   # Document state management
+│   │   ├── handlers.go   # Handler registration
+│   │   ├── textdocument.go  # Text document handlers
+│   │   ├── rename.go     # Rename operations
+│   │   └── workspace.go  # Workspace operations
+│   └── util/             # Utility functions
+├── pkg/                  # Public packages
+│   ├── analysis/         # PHP code analysis (tree-sitter)
+│   ├── indexer/          # Background file indexing
+│   ├── lsp/              # LSP-specific utilities
+│   └── store/            # SQLite storage layer
+└── test/                 # Integration tests
+```
+
+## Core Components
+
+### 1. Server (`internal/server/`)
+
+The server package implements the LSP protocol handlers and manages the server lifecycle.
+
+**Key Types**:
+- `Server`: Main server structure holding configuration, indexer, and document manager
+- `DocumentManager`: Thread-safe management of open document state
+
+**Responsibilities**:
+- LSP protocol request/response handling
+- Coordination between indexer and storage
+- Document synchronization (didOpen, didChange, didSave, didClose)
+- Code navigation (definition, references, implementation)
+- Refactoring operations (rename, file operations)
+
+**Design Decisions**:
+- Server struct encapsulates all state (no globals)
+- Handlers are methods on Server for easy testing
+- DocumentManager uses RWMutex for concurrent access
+- Graceful degradation when indexer not ready
+
+### 2. Indexer (`pkg/indexer/`)
+
+Background indexer that parses PHP files and stores symbols in SQLite.
+
+**Features**:
+- Concurrent file processing with worker pool
+- Incremental updates on file changes
+- Progress reporting during initial indexing
+- Configurable batch size and worker count
+
+**Design Decisions**:
+- Uses tree-sitter for accurate PHP parsing
+- SQLite for fast symbol lookups
+- Batched writes to reduce I/O
+- Skips vendor directories and large files
+
+### 3. Analysis (`pkg/analysis/`)
+
+PHP code analysis using tree-sitter for AST-based parsing.
+
+**Capabilities**:
+- Symbol extraction (classes, methods, properties, functions)
+- Namespace and use statement resolution
+- PSR-4 autoloading validation
+- PHPDoc reference tracking
+
+**Design Decisions**:
+- Tree-sitter provides accurate, incremental parsing
+- Embedded query files for symbol extraction
+- Handles nested namespaces and complex use statements
+
+### 4. Storage (`pkg/store/`)
+
+SQLite-based persistent storage for symbols and relationships.
+
+**Schema**:
+- `symbols`: Symbol definitions with positions
+- `usages`: Symbol references
+- `inheritance`: Class inheritance relationships
+- `implementations`: Interface implementations
+
+**Design Decisions**:
+- Single SQLite connection (no connection pool)
+- Indexed queries for fast lookups
+- Schema versioning for migrations
+- Transactional batch inserts
+
+### 5. Configuration (`internal/config/`)
+
+Centralized configuration management with environment variable support.
+
+**Configuration Sources**:
+1. LSP initialization options (dbPath)
+2. Environment variables (log level, indexer settings)
+3. Sensible defaults
+
+**Design Decisions**:
+- Single Config struct passed to components
+- Environment variables for runtime configuration
+- Automatic DB path generation based on workspace
+
+### 6. Logging (`internal/logger/`)
+
+Structured logging using Go's standard `log/slog` package.
+
+**Features**:
+- Log levels: DEBUG, INFO, WARN, ERROR
+- Contextual fields for better debugging
+- JSON or text output format
+- Source location tracking
+
+**Design Decisions**:
+- Uses standard library (no external dependencies)
+- Configured once at startup
+- Global logger for convenience
+- Environment variable configuration
+
+### 7. Error Handling (`internal/errors/`)
+
+Typed errors with operation context.
+
+**Error Types**:
+- `ErrNotFound`: Resource not found
+- `ErrInvalidInput`: Invalid parameters
+- `ErrInternal`: Internal errors
+- `ErrPSR4Violation`: PSR-4 violations
+- `ErrIndexerNotReady`: Indexer not initialized
+
+**Design Decisions**:
+- Sentinel errors for common cases
+- Error wrapping preserves stack trace
+- Compatible with errors.Is() and errors.As()
+
+## Data Flow
+
+### 1. Initialization
+
+```
+Client → Initialize Request
+  ↓
+Server.HandleInitialize
+  ↓
+Config.New (parse env vars)
+  ↓
+Indexer.New (create indexer)
+  ↓
+Indexer.Start (background indexing)
+  ↓
+Server → Initialize Response (capabilities)
+```
+
+### 2. Document Synchronization
+
+```
+Client → didOpen
+  ↓
+DocumentManager.Set (store content)
+  ↓
+Indexer.ReindexFile (background)
+```
+
+```
+Client → didChange
+  ↓
+DocumentManager.ApplyChanges (incremental update)
+```
+
+```
+Client → didSave
+  ↓
+Indexer.ReindexFile (update symbols)
+  ↓
+Indexer.Flush (persist to DB)
+```
+
+### 3. Go to Definition
+
+```
+Client → textDocument/definition
+  ↓
+Indexer.GetSymbolAtPosition (find symbol under cursor)
+  ↓
+Storage.FindSymbol (query DB)
+  ↓
+Server → Location (file + position)
+```
+
+### 4. Rename Symbol
+
+```
+Client → textDocument/rename
+  ↓
+Indexer.GetSymbolAtPosition (identify symbol)
+  ↓
+Indexer.FindReferences (find all usages)
+  ↓
+Analysis.FindPhpDocEditsForSymbol (PHPDoc refs)
+  ↓
+Server.buildRenameWorkspaceEdit (create edits)
+  ↓
+Server → WorkspaceEdit (text changes)
+```
+
+### 5. File Rename
+
+```
+Client → workspace/willRenameFiles
+  ↓
+Server.HandleWillRenameFiles
+  ↓
+FileOps.HandleFileRename (calculate namespace changes)
+  ↓
+Analysis.FindNamespaceBaseReplacements
+  ↓
+Server → WorkspaceEdit (namespace updates)
+  ↓
+Client applies edits
+  ↓
+Client → workspace/didRenameFiles
+  ↓
+Indexer.ReindexFile (update index)
+```
+
+## Concurrency Model
+
+### Thread Safety
+
+1. **DocumentManager**: Uses RWMutex for concurrent reads, exclusive writes
+2. **Server**: RWMutex protects indexer and context access
+3. **Indexer**: Worker pool with channel-based task distribution
+4. **Storage**: Single SQLite connection (SQLite handles locking)
+
+### Goroutines
+
+- **Indexer workers**: Configurable number of workers (default: 4)
+- **File reindexing**: Spawned on didOpen and didSave
+- **Initial indexing**: Background goroutine with progress reporting
+
+## Performance Considerations
+
+### Indexing
+
+- **Batch writes**: Groups file symbols to reduce DB transactions
+- **Skip patterns**: Avoids vendor, node_modules, .git
+- **File size limit**: Configurable max file size
+- **Incremental updates**: Only reindex changed files
+
+### Queries
+
+- **Indexed lookups**: DB indexes on symbol names and file paths
+- **Prepared statements**: Reused for common queries
+- **Lazy loading**: Documents loaded on demand
+
+### Memory
+
+- **Document cache**: Only open documents kept in memory
+- **Streaming**: Large files processed in chunks
+- **Connection pooling**: Single DB connection (SQLite limitation)
+
+## Testing Strategy
+
+### Unit Tests
+
+- Package-level tests in `*_test.go` files
+- Table-driven tests for multiple scenarios
+- Mock interfaces for dependencies
+
+### Integration Tests
+
+- End-to-end LSP protocol tests
+- Real PHP file parsing tests
+- Database integration tests
+
+### Test Organization
+
+```
+pkg/analysis/
+  ├── extractor_test.go      # Symbol extraction tests
+  ├── phpdoc_test.go         # PHPDoc parsing tests
+  └── testdata/              # Test fixtures
+
+pkg/store/
+  ├── storage_test.go        # Database tests
+  └── testdata/
+
+internal/server/
+  ├── rename_test.go         # Rename operation tests
+  └── testdata/
+```
+
+## Configuration
+
+### Environment Variables
+
+**Logging**:
+- `PHP_LSP_LOG_LEVEL`: debug, info, warn, error (default: info)
+- `PHP_LSP_LOG_FORMAT`: json, text (default: text)
+
+**Indexer**:
+- `PHP_LSP_WORKERS`: Number of workers (default: 4)
+- `PHP_LSP_BATCH_SIZE`: Batch size (default: 100)
+- `PHP_LSP_MAX_FILE_SIZE`: Max file size in bytes (default: unlimited)
+- `PHP_LSP_SKIP_PATH_SUBSTRINGS`: Comma-separated skip patterns
+- `PHP_LSP_PROFILE`: Enable profiling (default: false)
+- `PHP_LSP_INDEX_LOG`: Per-file logging (default: false)
+
+### LSP Initialization Options
+
+```json
+{
+  "initializationOptions": {
+    "dbPath": "/custom/path/to/php-etymon.db"
+  }
+}
+```
+
+## Extension Points
+
+### Adding New LSP Features
+
+1. Add handler method to Server struct
+2. Implement handler in appropriate file (textdocument.go, workspace.go, etc.)
+3. Register handler in CreateHandler()
+4. Add tests
+
+### Adding New Analysis Features
+
+1. Add tree-sitter query to `pkg/analysis/queries/`
+2. Implement extraction logic in `pkg/analysis/extractor.go`
+3. Update storage schema if needed
+4. Add tests with fixtures
+
+## Dependencies
+
+### Core
+
+- `github.com/tliron/glsp`: LSP protocol implementation
+- `github.com/tree-sitter/go-tree-sitter`: PHP parsing
+- `github.com/mattn/go-sqlite3`: Database storage
+
+### Standard Library
+
+- `log/slog`: Structured logging
+- `context`: Cancellation and timeouts
+- `sync`: Concurrency primitives
+
+## Future Improvements
+
+### Planned
+
+1. **File operations refactoring**: Move to `internal/fileops/` package
+2. **Code actions**: Implement quick fixes and refactorings
+3. **Commands**: Expose custom commands to clients
+4. **Test organization**: Move tests to package directories
+
+### Potential
+
+1. **Completion**: Auto-completion for classes, methods, properties
+2. **Hover**: Show symbol information on hover
+3. **Diagnostics**: Real-time error detection
+4. **Workspace symbols**: Global symbol search
+5. **Call hierarchy**: Show call relationships
+6. **Type hierarchy**: Show inheritance tree
+
+## Backward Compatibility
+
+### Maintained
+
+- LSP protocol interface (no breaking changes)
+- Database schema (versioned migrations)
+- Configuration (additive only)
+- VS Code extension compatibility
+
+### Internal Changes
+
+- Package structure (internal packages)
+- Error handling (typed errors)
+- Logging (structured logging)
+- Configuration (environment variables)
+
+These internal changes do not affect external APIs or client compatibility.

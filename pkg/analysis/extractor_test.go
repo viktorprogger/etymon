@@ -249,6 +249,173 @@ final class C extends Base implements I1 {
 	}
 }
 
+func TestExtractSymbols_MethodCallUsages(t *testing.T) {
+	src := []byte(`<?php
+namespace App\Services;
+
+class Worker {
+    public function run(): void {
+        $this->process();
+        $this?->nullsafeProcess();
+        self::helper();
+        static::helper();
+        parent::legacy();
+        $unknown->process();
+        $unknown?->nullsafeProcess();
+        $this->getHelper()->chained();
+        $var::dynMethod();
+    }
+}
+
+class Caller {
+    public function go(): void {
+        Worker::helper();
+    }
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract error: %v", err)
+	}
+
+	usages := map[string]int{}
+	for _, s := range symbols {
+		if s.Kind == SymbolKindUsage {
+			usages[s.Name]++
+		}
+	}
+	t.Logf("usages: %v", usages)
+
+	// $this->process() → App\Services\Worker::process
+	if usages["App\\Services\\Worker::process"] != 1 {
+		t.Errorf("$this->process(): want 1 usage of App\\Services\\Worker::process, got %d", usages["App\\Services\\Worker::process"])
+	}
+	// $this?->nullsafeProcess() → App\Services\Worker::nullsafeProcess
+	if usages["App\\Services\\Worker::nullsafeProcess"] != 1 {
+		t.Errorf("$this?->nullsafeProcess(): want 1 usage of App\\Services\\Worker::nullsafeProcess, got %d", usages["App\\Services\\Worker::nullsafeProcess"])
+	}
+	// self::helper() and static::helper() → 2 usages of App\Services\Worker::helper
+	// Worker::helper() from Caller adds a 3rd
+	if usages["App\\Services\\Worker::helper"] != 3 {
+		t.Errorf("self::, static::, Worker:: each add one: want 3 usages of App\\Services\\Worker::helper, got %d", usages["App\\Services\\Worker::helper"])
+	}
+	// parent::legacy() — parent class unknown at index time, stored as bare name
+	if usages["legacy"] != 1 {
+		t.Errorf("parent::legacy(): want bare usage 'legacy' (count 1), got %d", usages["legacy"])
+	}
+	// $unknown->process() — unknown object type, bare name
+	if usages["process"] != 1 {
+		t.Errorf("$unknown->process(): want bare usage 'process' (count 1), got %d; $this->process() must not contribute", usages["process"])
+	}
+	// $unknown?->nullsafeProcess() — unknown object type, bare name
+	if usages["nullsafeProcess"] != 1 {
+		t.Errorf("$unknown?->nullsafeProcess(): want bare usage 'nullsafeProcess' (count 1), got %d; $this?-> must not contribute", usages["nullsafeProcess"])
+	}
+	// $this->getHelper()->chained() — object of chained call is not $this, bare name
+	if usages["chained"] != 1 {
+		t.Errorf("chained call: want bare usage 'chained' (count 1), got %d", usages["chained"])
+	}
+	// $var::dynMethod() — variable scope, cannot resolve class, bare name
+	if usages["dynMethod"] != 1 {
+		t.Errorf("$var::dynMethod(): want bare usage 'dynMethod' (count 1), got %d", usages["dynMethod"])
+	}
+}
+
+func TestExtractSymbols_InterfaceUsageFalsePositives(t *testing.T) {
+	// Regression test: FindReferences for an interface must not return false positives
+	// for unrelated use statements, class constant accesses, or property declarations
+	// that happen to appear in the same file as real usages.
+	src := []byte(`<?php
+
+namespace RealForce\CRM\Modules\Property\Application;
+
+use RealForce\CRM\Modules\Property\Infrastructure\Persistence\PropertyRepository;
+use RealForce\CRM\Modules\Publication\Application\PublicationReadServiceInterface;
+
+class PropertyActorFactory {}
+class PropertyAccessSelectionPolicy {}
+
+class SomeService implements PropertyQueryServiceInterface {
+    public array $config = [
+        PropertyAccessSelectionPolicy::class => PropertyAccessSelectionPolicy::class,
+    ];
+
+    private readonly PropertyActorFactory $actorFactory;
+
+    public function __construct(
+        private readonly PropertyActorFactory $actorFactory,
+        PropertyRepository $repo,
+        PublicationReadServiceInterface $pubService,
+    ) {}
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract error: %v", err)
+	}
+
+	for _, s := range symbols {
+		t.Logf("symbol: kind=%-12s name=%s range=%d:%d-%d:%d",
+			s.Kind, s.Name,
+			s.Range.StartPoint.Row, s.Range.StartPoint.Column,
+			s.Range.EndPoint.Row, s.Range.EndPoint.Column,
+		)
+	}
+
+	// The interface usage from "implements PropertyQueryServiceInterface" should be present.
+	// It's a short name resolved to the enclosing namespace.
+	interfaceFQN := `RealForce\CRM\Modules\Property\Application\PropertyQueryServiceInterface`
+	var interfaceUsages []Symbol
+	for _, s := range symbols {
+		if s.Kind == SymbolKindUsage && s.Name == interfaceFQN {
+			interfaceUsages = append(interfaceUsages, s)
+		}
+	}
+	if len(interfaceUsages) == 0 {
+		t.Errorf("expected at least one usage of %s, got 0", interfaceFQN)
+	}
+
+	// False positives: usages of these symbols must NOT be stored as PropertyQueryServiceInterface
+	falsePositiveNames := []string{
+		`RealForce\CRM\Modules\Property\Infrastructure\Persistence\PropertyRepository`,
+		`RealForce\CRM\Modules\Publication\Application\PublicationReadServiceInterface`,
+		`RealForce\CRM\Modules\Property\Application\PropertyActorFactory`,
+		`RealForce\CRM\Modules\Property\Application\PropertyAccessSelectionPolicy`,
+	}
+	for _, fp := range falsePositiveNames {
+		for _, s := range symbols {
+			if s.Kind == SymbolKindUsage && s.Name == interfaceFQN {
+				// Check that no usage of the interface is at the same position as
+				// usages of other symbols
+				for _, other := range symbols {
+					if other.Kind == SymbolKindUsage && other.Name == fp {
+						if s.Range.StartPoint.Row == other.Range.StartPoint.Row &&
+							s.Range.StartPoint.Column == other.Range.StartPoint.Column {
+							t.Errorf("false positive: usage of %s stored at same position as usage of %s (line %d, col %d)",
+								interfaceFQN, fp,
+								s.Range.StartPoint.Row, s.Range.StartPoint.Column)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestExtractFirstClassLikeName(t *testing.T) {
 	src := []byte(`<?php
 namespace A;
@@ -276,28 +443,5 @@ func TestExtractNamespaceNameByteRange(t *testing.T) {
 	}
 	if got := string(src[start:end]); got != "App\\Models" {
 		t.Fatalf("unexpected namespace text: %q", got)
-	}
-}
-
-func TestFindNamespaceBaseReplacements(t *testing.T) {
-	src := []byte("<?php\n" +
-		"namespace App\\Foo\\Bar;\n" +
-		"use App\\Foo\\Baz;\n" +
-		"use App\\Foo\\Qux as QQ;\n" +
-		"use App\\Foo\\{A, B as C};\n" +
-		"$x = \\App\\Foo\\Bar\\Z::class;\n")
-
-	locs := FindNamespaceBaseReplacements(src, "App\\Foo")
-	if len(locs) == 0 {
-		t.Fatalf("expected replacements")
-	}
-
-	for _, loc := range locs {
-		if loc[0] < 0 || loc[1] <= loc[0] || loc[1] > len(src) {
-			t.Fatalf("invalid loc: %#v", loc)
-		}
-		if got := string(src[loc[0]:loc[1]]); got != "App\\Foo" {
-			t.Fatalf("unexpected match: %q", got)
-		}
 	}
 }

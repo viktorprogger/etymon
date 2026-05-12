@@ -61,8 +61,8 @@ func IsOffsetInsideUseDeclaration(content []byte, offset int) bool {
 		}
 		if n.Kind() == "namespace_use_declaration" {
 			r := n.Range()
-			start := int(r.StartByte)
-			end := int(r.EndByte)
+			start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+			end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 			if start <= offset && offset <= end {
 				found = true
 				return
@@ -121,8 +121,8 @@ func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
 				text := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
 				if text == fullName {
 					r := nameNode.Range()
-					start := int(r.StartByte)
-					end := int(r.EndByte)
+					start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+					end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 					if start >= 0 && end >= start && end <= len(content) {
 						if start < len(content) && content[start] == '\\' {
 							start++
@@ -145,7 +145,7 @@ func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
-func FindUseClauseRangeCovering(content []byte, startByte int, endByte int) (clauseRange [2]int, ok bool) {
+func FindUseClauseRangeCovering(content []byte, startByte, endByte int) (clauseRange [2]int, ok bool) {
 	if len(content) == 0 {
 		return [2]int{}, false
 	}
@@ -167,8 +167,8 @@ func FindUseClauseRangeCovering(content []byte, startByte int, endByte int) (cla
 		}
 		if n.Kind() == "namespace_use_clause" {
 			r := n.Range()
-			sb := int(r.StartByte)
-			eb := int(r.EndByte)
+			sb := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+			eb := int(r.EndByte)   //nolint:gosec // tree-sitter node positions are non-negative
 			if sb <= startByte && endByte <= eb {
 				out = [2]int{sb, eb}
 				found = true
@@ -187,7 +187,7 @@ func FindUseClauseRangeCovering(content []byte, startByte int, endByte int) (cla
 // when the group base is a prefix of oldBase.
 // Example: oldBase=App\Foo, newBase=App\Bar, and file contains: use App\{Foo\Foo, Foo\Foo as X};
 // It will return ranges corresponding to the leading "Foo" inside each clause name, to be replaced with "Bar".
-func FindGroupUseClauseRelativeBaseRanges(content []byte, oldBase string, newBase string) ([][2]int, string) {
+func FindGroupUseClauseRelativeBaseRanges(content []byte, oldBase, newBase string) ([][2]int, string) {
 	oldBase = strings.TrimPrefix(strings.TrimSpace(oldBase), "\\")
 	newBase = strings.TrimPrefix(strings.TrimSpace(newBase), "\\")
 	if len(content) == 0 || oldBase == "" || newBase == "" {
@@ -269,8 +269,8 @@ func FindGroupUseClauseRelativeBaseRanges(content []byte, oldBase string, newBas
 								continue
 							}
 							r := nameNode.Range()
-							start := int(r.StartByte)
-							end := int(r.EndByte)
+							start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+							end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 							if start < 0 || end <= start || end > len(content) {
 								continue
 							}
@@ -359,8 +359,8 @@ func FindSimpleUseDeclarationByteRanges(content []byte, fullName string) [][2]in
 				text := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
 				if text == fullName {
 					r := n.Range()
-					start := int(r.StartByte)
-					end := int(r.EndByte)
+					start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+					end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 					if start >= 0 && end >= start && end <= len(content) {
 						for end < len(content) {
 							if content[end] == '\n' {
@@ -440,7 +440,7 @@ func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
 				baseText := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
 
 				// Check if the full name matches the base namespace + short name
-				expectedFullName := baseText
+				var expectedFullName string
 				if baseText != "" {
 					expectedFullName = baseText + "\\" + shortName
 				} else {
@@ -473,8 +473,8 @@ func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
 							text := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
 							if text == shortName {
 								r := nameNode.Range()
-								start := int(r.StartByte)
-								end := int(r.EndByte)
+								start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+								end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 								if start >= 0 && end >= start && end <= len(content) {
 									if start < len(content) && content[start] == '\\' {
 										start++
@@ -500,7 +500,7 @@ func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
-func FindGroupUseBaseRanges(content []byte, oldNS string, fullName string) [][2]int {
+func FindGroupUseBaseRanges(content []byte, oldNS, fullName string) [][2]int {
 	oldNS = strings.TrimPrefix(strings.TrimSpace(oldNS), "\\")
 	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
 	if len(content) == 0 || oldNS == "" || fullName == "" {
@@ -578,8 +578,8 @@ func FindGroupUseBaseRanges(content []byte, oldNS string, fullName string) [][2]
 			}
 			if contains {
 				r := baseNode.Range()
-				start := int(r.StartByte)
-				end := int(r.EndByte)
+				start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+				end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 				if start >= 0 && end >= start && end <= len(content) {
 					if start < len(content) && content[start] == '\\' {
 						start++
@@ -634,8 +634,8 @@ func FindFullyQualifiedNameRanges(content []byte, fullName string) [][2]int {
 			return
 		}
 		r := n.Range()
-		nStart := int(r.StartByte)
-		nEnd := int(r.EndByte)
+		nStart := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+		nEnd := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
 			return
 		}
@@ -871,11 +871,10 @@ type NamespaceInfo struct {
 }
 
 var (
-	cachedQuery          *treesitter.Query
-	cachedNamespaceQuery *treesitter.Query
-	cachedCaptureNames   []string
-	queryOnce            sync.Once
-	queryInitErr         error
+	cachedQuery        *treesitter.Query
+	cachedCaptureNames []string
+	queryOnce          sync.Once
+	queryInitErr       error
 
 	queryCursorPool = sync.Pool{New: func() any { return treesitter.NewQueryCursor() }}
 
@@ -1013,8 +1012,8 @@ func ExtractNamespaceNameByteRange(content []byte) (int, int, bool) {
 			nameNode := n.ChildByFieldName("name")
 			if nameNode != nil {
 				r := nameNode.Range()
-				start = int(r.StartByte)
-				end = int(r.EndByte)
+				start = int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+				end = int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 				found = start >= 0 && end >= start && end <= len(content)
 			}
 			return
@@ -1058,8 +1057,8 @@ func ExtractFirstClassNameByteRange(content []byte) (int, int, bool) {
 			nameNode := n.ChildByFieldName("name")
 			if nameNode != nil {
 				r := nameNode.Range()
-				start = int(r.StartByte)
-				end = int(r.EndByte)
+				start = int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+				end = int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 				found = start >= 0 && end > start && end <= len(content)
 			}
 			return
@@ -1112,8 +1111,8 @@ func FindNamespaceBaseReplacements(content []byte, oldBase string) [][2]int {
 			return
 		}
 		r := n.Range()
-		nStart := int(r.StartByte)
-		nEnd := int(r.EndByte)
+		nStart := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+		nEnd := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
 			return
 		}
@@ -1197,8 +1196,8 @@ func nodeText(node *treesitter.Node, content []byte) string {
 	}
 
 	r := node.Range()
-	start := int(r.StartByte)
-	end := int(r.EndByte)
+	start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+	end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
 	if start < 0 {
 		start = 0
 	}
@@ -1221,7 +1220,10 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	}
 
 	nsInfo := buildNamespaceInfoFromDoc(doc)
-	qc := queryCursorPool.Get().(*treesitter.QueryCursor)
+	qc, qcOk := queryCursorPool.Get().(*treesitter.QueryCursor)
+	if !qcOk || qc == nil {
+		return nil, fmt.Errorf("failed to get query cursor from pool")
+	}
 	defer queryCursorPool.Put(qc)
 
 	var symbols []Symbol
@@ -1357,10 +1359,49 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
 		if p := c.Node.Parent(); p != nil {
 			switch p.Kind() {
-			case "member_call_expression":
-				name = content
+			case "member_call_expression", "nullsafe_member_call_expression":
+				// For $this->method() and $this?->method(), the class is known — store with full context.
+				// For $obj->method() where $obj type is unknown, store bare method name.
+				objNode := p.ChildByFieldName("object")
+				if objNode != nil && objNode.Kind() == "variable_name" && nodeText(objNode, doc.Content) == "$this" {
+					if className := findEnclosingClassName(&c.Node, doc, nsInfo); className != "" {
+						name = className + "::" + content
+					} else {
+						name = content
+					}
+				} else {
+					name = content
+				}
 			case "member_access_expression":
 				name = strings.TrimPrefix(content, "$")
+			case "scoped_call_expression":
+				// The query captures both the class (scope field) and the method (name field).
+				// Only the method name node needs special treatment.
+				methodNode := p.ChildByFieldName("name")
+				if methodNode != nil && methodNode.Id() == c.Node.Id() {
+					// This is the method name — resolve the class from the scope.
+					className := ""
+					scopeNode := p.ChildByFieldName("scope")
+					if scopeNode != nil {
+						switch scopeNode.Kind() {
+						case "relative_scope":
+							// self:: and static:: resolve to the enclosing class.
+							// parent:: would require an inheritance lookup — fall back to bare name.
+							scopeText := nodeText(scopeNode, doc.Content)
+							if scopeText == "self" || scopeText == "static" {
+								className = findEnclosingClassName(&c.Node, doc, nsInfo)
+							}
+						case "name", "qualified_name":
+							className = resolveQualifiedNameWithNamespace(nodeText(scopeNode, doc.Content), nsInfo, localNS)
+						}
+					}
+					if className != "" {
+						name = className + "::" + content
+					} else {
+						name = content
+					}
+				}
+				// else: the scope (class) node — keep the default resolved class name.
 			}
 		}
 		return &Symbol{
@@ -1489,15 +1530,15 @@ func makeRangeFromNode(node treesitter.Node) Range {
 	r := node.Range()
 
 	return Range{
-		StartByte: uint32(r.StartByte),
-		EndByte:   uint32(r.EndByte),
+		StartByte: uint32(r.StartByte), //nolint:gosec // tree-sitter node positions are non-negative
+		EndByte:   uint32(r.EndByte),   //nolint:gosec // tree-sitter node positions are non-negative
 		StartPoint: Point{
-			Row:    int(r.StartPoint.Row),
-			Column: int(r.StartPoint.Column),
+			Row:    int(r.StartPoint.Row),    //nolint:gosec // tree-sitter node positions are non-negative
+			Column: int(r.StartPoint.Column), //nolint:gosec // tree-sitter node positions are non-negative
 		},
 		EndPoint: Point{
-			Row:    int(r.EndPoint.Row),
-			Column: int(r.EndPoint.Column),
+			Row:    int(r.EndPoint.Row),    //nolint:gosec // tree-sitter node positions are non-negative
+			Column: int(r.EndPoint.Column), //nolint:gosec // tree-sitter node positions are non-negative
 		},
 	}
 }
@@ -1526,19 +1567,19 @@ func FindUseStatementsByNamespace(content []byte, namespace string) [][2]int {
 			return
 		}
 		if n.Kind() == "namespace_use_declaration" {
-			// Получаем полный текст use declaration
+			// Get full text of use declaration
 			r := n.Range()
 			useText := string(content[r.StartByte:r.EndByte])
 
-			// Проверяем, начинается ли use statement с указанного неймспейса
-			// Поддерживаем форматы:
+			// Check if use statement starts with specified namespace
+			// Supported formats:
 			// use App\OldNamespace\ClassName;
 			// use App\OldNamespace\{Class1, Class2};
 			// use App\OldNamespace\ClassName as Alias;
 
 			if strings.HasPrefix(useText, "use "+namespace+"\\") ||
 				strings.HasPrefix(useText, "use "+namespace+"\\{") {
-				out = append(out, [2]int{int(r.StartByte), int(r.EndByte)})
+				out = append(out, [2]int{int(r.StartByte), int(r.EndByte)}) //nolint:gosec // tree-sitter node positions are non-negative
 			}
 		}
 		for i := uint(0); i < n.ChildCount(); i++ {
