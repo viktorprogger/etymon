@@ -18,6 +18,11 @@ builds:
           - CGO_ENABLED=1
           - CC=aarch64-linux-gnu-gcc
       - goos: windows
+        goarch: amd64
+        env:
+          - CGO_ENABLED=1
+          - CC=/usr/bin/x86_64-w64-mingw32-gcc
+      - goos: windows
         goarch: arm64
         env:
           - CGO_ENABLED=1
