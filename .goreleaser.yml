@@ -105,7 +105,7 @@ changelog:
 release:
   github:
     owner: viktorprogger
-    name: php-etymon
+    name: etymon
   draft: false
   prerelease: auto
   mode: replace
@@ -119,7 +119,7 @@ release:
     
     ### Changes
   footer: |
-    **Full Changelog**: https://github.com/viktorprogger/php-etymon/compare/{{.PreviousTag}}...{{.Tag}}
+    **Full Changelog**: https://github.com/viktorprogger/etymon/compare/{{.PreviousTag}}...{{.Tag}}
 
 announce:
   skip: false
