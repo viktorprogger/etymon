@@ -406,6 +406,62 @@ func (m *Manager) ReindexRoot(root string, progressCallback ProgressCallback) er
 	return idx.ReindexAll(progressCallback)
 }
 
+// AddRoot adds a new workspace root to the manager, creating and starting a new indexer for it.
+// In shared mode this is a no-op (the shared indexer already covers all roots).
+func (m *Manager) AddRoot(root string, fileContentReader func(string) ([]byte, error)) error {
+	if m.sharedIndexer != nil {
+		return nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.indexers[root]; exists {
+		return nil
+	}
+
+	idxConfig := IndexerConfig{
+		RootPath:          root,
+		WorkspaceRoots:    []string{root},
+		DBPath:            getDefaultDBPath(root),
+		FileContentReader: fileContentReader,
+	}
+
+	idx, err := NewIndexer(idxConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create indexer for root %s: %w", root, err)
+	}
+
+	m.indexers[root] = idx
+
+	go func() {
+		if err := idx.Start(); err != nil {
+			logger.Error("indexer failed to start", "root", root, "error", err)
+		}
+	}()
+
+	return nil
+}
+
+// RemoveRoot stops and removes the indexer for the given workspace root.
+// In shared mode this is a no-op.
+func (m *Manager) RemoveRoot(root string) {
+	if m.sharedIndexer != nil {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	idx, exists := m.indexers[root]
+	if !exists {
+		return
+	}
+
+	idx.Stop()
+	delete(m.indexers, root)
+}
+
 func (m *Manager) ReindexAll(progressCallback ProgressCallback) error {
 	indexers := m.GetAllIndexers()
 
