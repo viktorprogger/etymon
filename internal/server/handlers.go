@@ -15,55 +15,49 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 
 	disableExecuteCommandProvider := false
 
-	// Debug logging for initialization options
 	if params.InitializationOptions != nil {
-		logger.Info("Initialization options received", "options", params.InitializationOptions)
-
-		// Update config with initialization options
 		if initOpts, ok := params.InitializationOptions.(map[string]interface{}); ok {
 			if v, ok := initOpts["disableExecuteCommandProvider"].(bool); ok {
 				disableExecuteCommandProvider = v
-				logger.Info("Updated disableExecuteCommandProvider from initialization options", "value", v)
 			}
-
-			// Update workspace roots if provided
-			if wsRoots, ok := initOpts["workspaceRoots"].([]interface{}); ok {
-				roots := make([]string, 0, len(wsRoots))
-				for _, root := range wsRoots {
-					if rootStr, ok := root.(string); ok && rootStr != "" {
-						roots = append(roots, rootStr)
-					}
-				}
-				if len(roots) > 0 {
-					s.config.WorkspaceRoots = roots
-					logger.Info("Updated workspace roots from initialization options", "roots", roots)
-				}
-			}
-
-			// Update DB path if provided
 			if dbPath, ok := initOpts["dbPath"].(string); ok && dbPath != "" {
 				s.config.DBPath = dbPath
-				logger.Info("Updated DB path from initialization options", "path", dbPath)
 			}
-
-			// Update multi-root mode if provided
 			if mode, ok := initOpts["multiRootMode"].(string); ok && mode != "" {
 				s.config.MultiRootMode = mode
-				logger.Info("Updated multi-root mode from initialization options", "mode", mode)
 			}
 		}
-	} else {
-		logger.Info("No initialization options received")
 	}
 
-	rootPath, err := getRootPath(params)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get root path: %w", err)
+	if len(params.WorkspaceFolders) > 0 {
+		roots := make([]string, 0, len(params.WorkspaceFolders))
+		for _, folder := range params.WorkspaceFolders {
+			path, err := util.URIToPath(folder.URI)
+			if err != nil {
+				logger.Warn("failed to convert workspace folder URI to path", "uri", folder.URI, "error", err)
+				continue
+			}
+			roots = append(roots, path)
+		}
+		if len(roots) > 0 {
+			s.config.WorkspaceRoots = roots
+			s.config.RootPath = roots[0]
+			logger.Info("workspace roots set from workspaceFolders", "roots", roots)
+		}
 	}
 
-	logger.Info("Root path resolved", "path", rootPath)
+	if s.config.RootPath == "" {
+		rootPath, err := getRootPath(params)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get root path: %w", err)
+		}
+		s.config.RootPath = rootPath
+		if len(s.config.WorkspaceRoots) == 0 {
+			s.config.WorkspaceRoots = []string{rootPath}
+		}
+	}
 
-	s.config.RootPath = rootPath
+	logger.Info("workspace configured", "rootPath", s.config.RootPath, "roots", s.config.WorkspaceRoots)
 	s.SetContext(ctx)
 
 	progressToken := "php-etymon-index" //nolint:gosec // progress token is a constant, not a credential
@@ -101,6 +95,10 @@ func (s *Server) HandleInitialize(ctx *glsp.Context, params *protocol.Initialize
 			ResolveProvider: BoolPtr(true),
 		},
 		Workspace: &protocol.ServerCapabilitiesWorkspace{
+			WorkspaceFolders: &protocol.WorkspaceFoldersServerCapabilities{
+				Supported:           BoolPtr(true),
+				ChangeNotifications: &protocol.BoolOrString{Value: true},
+			},
 			FileOperations: &protocol.ServerCapabilitiesWorkspaceFileOperations{
 				WillRename: &protocol.FileOperationRegistrationOptions{
 					Filters: []protocol.FileOperationFilter{
@@ -144,6 +142,42 @@ func (s *Server) HandleShutdown(ctx *glsp.Context) error {
 	return s.Shutdown()
 }
 
+func (s *Server) HandleDidChangeWorkspaceFolders(ctx *glsp.Context, params *protocol.DidChangeWorkspaceFoldersParams) error {
+	if params == nil {
+		return nil
+	}
+
+	mgr := s.GetIndexerManager()
+	if mgr == nil {
+		return nil
+	}
+
+	for _, folder := range params.Event.Removed {
+		path, err := util.URIToPath(folder.URI)
+		if err != nil {
+			logger.Warn("failed to convert removed folder URI", "uri", folder.URI, "error", err)
+			continue
+		}
+		mgr.RemoveRoot(path)
+		logger.Info("workspace folder removed", "path", path)
+	}
+
+	for _, folder := range params.Event.Added {
+		path, err := util.URIToPath(folder.URI)
+		if err != nil {
+			logger.Warn("failed to convert added folder URI", "uri", folder.URI, "error", err)
+			continue
+		}
+		if err := mgr.AddRoot(path, s.getFileContent); err != nil {
+			logger.Error("failed to add workspace folder", "path", path, "error", err)
+			continue
+		}
+		logger.Info("workspace folder added", "path", path)
+	}
+
+	return nil
+}
+
 func getRootPath(params *protocol.InitializeParams) (string, error) {
 	if params.RootPath != nil && *params.RootPath != "" {
 		return *params.RootPath, nil
@@ -176,6 +210,8 @@ func (s *Server) CreateHandler() protocol.Handler {
 		TextDocumentPrepareRename:  s.HandlePrepareRename,
 		TextDocumentRename:         s.HandleRename,
 		TextDocumentCodeLens:       s.HandleCodeLens,
+
+		WorkspaceDidChangeWorkspaceFolders: s.HandleDidChangeWorkspaceFolders,
 
 		WorkspaceWillRenameFiles: s.HandleWillRenameFiles,
 		WorkspaceDidRenameFiles:  s.HandleDidRenameFiles,
