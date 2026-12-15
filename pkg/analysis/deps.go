@@ -57,7 +57,8 @@ func ResolveLocalUsageTypesWithDeps(doc *Document, symbols []Symbol) ([]Symbol, 
 
 // CollectTypeDependencies returns every name whose declaration can influence
 // Pass 2 for this file: receiver classes consulted during resolution, class
-// names from signature types (including generic arguments), and parent classes.
+// names from signature types (including generic arguments), parent classes, and
+// the traits referenced by trait uses and trait adaptations.
 // It deliberately over-approximates.
 func CollectTypeDependencies(doc *Document, symbols []Symbol) []string {
 	_, deps := ResolveLocalUsageTypesWithDeps(doc, symbols)
@@ -84,7 +85,7 @@ func collectTypeDependencies(r *localResolver, recorderDeps map[string]struct{},
 		for _, iface := range s.Interfaces {
 			seen[iface] = struct{}{}
 		}
-		if s.ParentName != "" && isClassLikeKind(s.Kind) {
+		if s.ParentName != "" && (isClassLikeKind(s.Kind) || isTraitRelationshipKind(s.Kind)) {
 			seen[s.ParentName] = struct{}{}
 		}
 	}
@@ -120,6 +121,16 @@ func DeclaredDependencyNames(symbols []Symbol) []string {
 func isClassLikeKind(kind SymbolKind) bool {
 	switch kind {
 	case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
+		return true
+	}
+	return false
+}
+
+// isTraitRelationshipKind reports whether the symbol's ParentName names a
+// trait the declaration depends on (trait use edges and adaptation rows).
+func isTraitRelationshipKind(kind SymbolKind) bool {
+	switch kind {
+	case SymbolKindTraitUse, SymbolKindTraitAlias:
 		return true
 	}
 	return false

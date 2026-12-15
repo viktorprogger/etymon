@@ -69,6 +69,19 @@ class Child extends Base {
 	assertContainsDeps(t, deps, "App\\Base")
 }
 
+func TestCollectTypeDependenciesTraitUsesAndAdaptations(t *testing.T) {
+	deps := dependenciesFor(t, `<?php
+namespace App;
+class C {
+    use TraitA, TraitB {
+        TraitB::foo insteadof TraitA;
+        TraitA::foo as bar;
+    }
+}
+`)
+	assertContainsDeps(t, deps, "App\\TraitA", "App\\TraitB")
+}
+
 func TestDeclaredDependencyNames(t *testing.T) {
 	doc, err := Parse(context.Background(), []byte(`<?php
 namespace App;
