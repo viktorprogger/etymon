@@ -3,6 +3,7 @@ module github.com/viktorprogger/php-etymon
 go 1.26
 
 require (
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/mattn/go-sqlite3 v1.14.32
 	github.com/stretchr/testify v1.10.0
 	github.com/tliron/glsp v0.2.2

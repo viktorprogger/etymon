@@ -21,6 +21,8 @@ import (
 func (s *Server) HandleExecuteCommand(ctx *glsp.Context, params *protocol.ExecuteCommandParams) (any, error) {
 	logger.Info("execute command requested", "command", params.Command)
 
+	s.syncPendingChanges()
+
 	switch params.Command {
 	case ReindexCommand:
 		return s.executeReindexProject(ctx, params)

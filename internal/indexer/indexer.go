@@ -22,6 +22,7 @@ type Indexer struct {
 	storage           *store.Storage
 	rootPath          string
 	workspaceRoots    []string
+	workspaceRootsMu  sync.RWMutex
 	workers           int
 	ctx               context.Context
 	cancel            context.CancelFunc
@@ -40,6 +41,12 @@ type Indexer struct {
 	fileContentReader func(filePath string) ([]byte, error)
 	stopped           bool
 	stoppedMu         sync.Mutex
+	// lifecycleMu serializes Start and Stop and guards started and all fields
+	// (re)initialized by Start. Stop holds it while draining, so a concurrent
+	// Start either fully precedes Stop or is rejected after Stop.
+	lifecycleMu sync.Mutex
+	started     bool
+	reindexMu   sync.RWMutex
 
 	statChan          chan fileWithStat
 	filesToIndexChan  chan fileToIndex
@@ -66,6 +73,11 @@ type fileToIndex struct {
 	path    string
 	mtimeNs int64
 	size    int64
+
+	// content, when hasContent is set, is indexed instead of reading the file from disk or
+	// through fileContentReader. It supports open editor buffers whose backing file is gone.
+	content    []byte
+	hasContent bool
 }
 
 type profilingStats struct {
@@ -303,7 +315,22 @@ func (i *Indexer) addToBatch(file store.FileSymbols) error {
 	return err
 }
 
+// Start launches the initial scan and indexing workers. It is non-blocking.
+// Concurrent calls and calls concurrent with Stop are serialized; a second
+// Start while already started is an idempotent no-op, and Start after Stop
+// returns an error instead of relaunching indexing on closed storage.
 func (i *Indexer) Start() error {
+	i.lifecycleMu.Lock()
+	defer i.lifecycleMu.Unlock()
+
+	if i.isStopped() {
+		return fmt.Errorf("indexer stopped")
+	}
+	if i.started {
+		return nil
+	}
+	i.started = true
+
 	logger.Info("starting indexer", "workers", i.workers, "path", i.rootPath)
 
 	i.statChan = make(chan fileWithStat, 1000)
@@ -349,7 +376,91 @@ func (i *Indexer) WaitForReady() {
 	i.wg.Wait()
 }
 
+// WorkspaceRoots returns a snapshot of the roots covered by this indexer.
+func (i *Indexer) WorkspaceRoots() []string {
+	i.workspaceRootsMu.RLock()
+	defer i.workspaceRootsMu.RUnlock()
+
+	return append([]string(nil), i.workspaceRoots...)
+}
+
+// AddWorkspaceRoot registers root and indexes PHP files that already exist under it. The
+// indexing runs asynchronously so adding a large folder does not block the LSP handler.
+func (i *Indexer) AddWorkspaceRoot(root string) {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return
+	}
+
+	i.workspaceRootsMu.Lock()
+	for _, existing := range i.workspaceRoots {
+		if existing == root {
+			i.workspaceRootsMu.Unlock()
+			return
+		}
+	}
+	i.workspaceRoots = append(i.workspaceRoots, root)
+	i.workspaceRootsMu.Unlock()
+
+	go func() {
+		if err := i.indexRoot(root); err != nil {
+			logger.Error("failed to index added workspace root", "root", root, "error", err)
+		}
+	}()
+}
+
+// indexRoot indexes PHP files already present under root without clearing existing state.
+func (i *Indexer) indexRoot(root string) error {
+	i.WaitForReady()
+
+	i.reindexMu.RLock()
+	defer i.reindexMu.RUnlock()
+
+	if i.isStopped() {
+		return fmt.Errorf("indexer stopped")
+	}
+
+	var files []string
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if i.shouldSkipDirectory(path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if i.shouldIndexFile(path) {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to scan root: %w", err)
+	}
+
+	for _, filePath := range files {
+		select {
+		case <-i.ctx.Done():
+			return fmt.Errorf("indexer stopped")
+		default:
+		}
+		if err := i.indexFile(filePath); err != nil {
+			logger.Error("failed to index file in added workspace root", "path", filePath, "error", err)
+		}
+	}
+
+	return i.flushBatch()
+}
+
+// Stop drains indexing, flushes pending work and closes storage exactly once.
+// It is idempotent and serialized against Start: once Stop returns, Start
+// cannot relaunch indexing.
 func (i *Indexer) Stop() {
+	i.lifecycleMu.Lock()
+	defer i.lifecycleMu.Unlock()
+
 	// Make Stop() idempotent - safe to call multiple times
 	i.stoppedMu.Lock()
 	if i.stopped {
@@ -374,6 +485,11 @@ func (i *Indexer) Stop() {
 	})
 
 	i.wg.Wait()
+
+	// Drain any in-flight single-file reindex operations before closing storage.
+	i.reindexMu.Lock()
+	defer i.reindexMu.Unlock()
+
 	// Flush any remaining batch symbols
 	if err := i.flushBatch(); err != nil {
 		logger.Error("failed to flush final batch", "error", err)
@@ -537,10 +653,11 @@ func (i *Indexer) scanProject() {
 	}()
 
 	var files []fileWithStat
-	validRoots := make([]string, 0, len(i.workspaceRoots))
+	workspaceRoots := i.WorkspaceRoots()
+	validRoots := make([]string, 0, len(workspaceRoots))
 
 	// Filter out empty or invalid workspace roots
-	for _, root := range i.workspaceRoots {
+	for _, root := range workspaceRoots {
 		if root == "" {
 			logger.Info("Skipping empty workspace root")
 			continue
@@ -605,6 +722,12 @@ func (i *Indexer) scanProject() {
 }
 
 func (i *Indexer) shouldSkipDirectory(path string) bool {
+	return ShouldSkipDirectory(path)
+}
+
+// ShouldSkipDirectory reports whether path is a directory excluded from indexing
+// (for example dependency, VCS tooling, or cache directories).
+func ShouldSkipDirectory(path string) bool {
 	dirName := filepath.Base(path)
 	skipDirs := []string{
 		"node_modules", ".git", ".idea", ".vscode",
@@ -655,15 +778,18 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 
 	readStart := time.Now()
 	var content []byte
-	if i.fileContentReader != nil {
+	switch {
+	case f.hasContent:
+		content = f.content
+	case i.fileContentReader != nil:
 		content, err = i.fileContentReader(filePath)
-	} else {
+	default:
 		content, err = os.ReadFile(filePath)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
-	if i.profile {
+	if i.profile && !f.hasContent {
 		atomic.AddInt64(&i.profileStats.readNs, time.Since(readStart).Nanoseconds())
 	}
 
@@ -715,11 +841,79 @@ func (i *Indexer) Flush() error {
 	return i.flushBatch()
 }
 
+func (i *Indexer) isStopped() bool {
+	i.stoppedMu.Lock()
+	defer i.stoppedMu.Unlock()
+	return i.stopped
+}
+
+// ReindexFile reindexes a single file from its current content source. It waits for the
+// initial scan to finish so incremental work cannot be overwritten by stale scan output.
 func (i *Indexer) ReindexFile(filePath string) error {
+	i.WaitForReady()
+
+	i.reindexMu.RLock()
+	defer i.reindexMu.RUnlock()
+
+	if i.isStopped() {
+		return fmt.Errorf("indexer stopped")
+	}
+
+	// Persist any pending batch first so a previous stale entry for the same path cannot
+	// be flushed together with the freshly parsed symbols.
+	if err := i.flushBatch(); err != nil {
+		return err
+	}
 	if err := i.indexFile(filePath); err != nil {
 		return err
 	}
 	return i.flushBatch()
+}
+
+// ReindexFileContent reindexes filePath from the supplied content instead of from disk. It is
+// used when an open editor buffer is canonical but the backing file no longer exists. The stored
+// file state gets a zero mtime, so any real file at that path is always considered changed and
+// is reindexed from disk.
+func (i *Indexer) ReindexFileContent(filePath string, content []byte) error {
+	i.WaitForReady()
+
+	i.reindexMu.RLock()
+	defer i.reindexMu.RUnlock()
+
+	if i.isStopped() {
+		return fmt.Errorf("indexer stopped")
+	}
+
+	if err := i.flushBatch(); err != nil {
+		return err
+	}
+	if err := i.indexFileWithData(fileToIndex{
+		path:       filePath,
+		size:       int64(len(content)),
+		content:    content,
+		hasContent: true,
+	}); err != nil {
+		return err
+	}
+	return i.flushBatch()
+}
+
+// RemoveFile clears all indexed state associated with filePath (symbols, usages, file state,
+// and inheritance/implementation rows for classes defined in it).
+func (i *Indexer) RemoveFile(filePath string) error {
+	i.WaitForReady()
+
+	i.reindexMu.RLock()
+	defer i.reindexMu.RUnlock()
+
+	if i.isStopped() {
+		return fmt.Errorf("indexer stopped")
+	}
+
+	if err := i.flushBatch(); err != nil {
+		return err
+	}
+	return i.storage.ClearFile(filePath)
 }
 
 type ProgressCallback func(current, total int, message string)

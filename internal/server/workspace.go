@@ -25,6 +25,8 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 		return &protocol.WorkspaceEdit{}, nil
 	}
 
+	s.syncPendingChanges()
+
 	var allDocumentChanges []any
 	processedFiles := make(map[string]bool)
 
@@ -114,14 +116,16 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 	return result, nil
 }
 
+// HandleDidRenameFiles feeds a rename into the same change throttle and per-file reindex
+// queue that OS watcher and LSP document events use, so a bulk rename cannot reindex files
+// inline or race a queued reconcile for the same path. A rename is modelled as a removal of the
+// old path plus a change of the new path.
 func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.RenameFilesParams) error {
 	if params == nil {
 		return fmt.Errorf("params cannot be nil")
 	}
 
 	logger.Info("workspace/didRenameFiles called", "fileCount", len(params.Files))
-
-	var reindexErrors []error
 
 	for _, fileOp := range params.Files {
 		oldURI := fileOp.OldURI
@@ -132,58 +136,63 @@ func (s *Server) HandleDidRenameFiles(ctx *glsp.Context, params *protocol.Rename
 			continue
 		}
 
-		newPath, err := util.URIToPath(fileOp.NewURI)
+		oldPath, err := util.URIToPath(oldURI)
+		if err != nil {
+			logger.Error("failed to convert old URI to path", "error", err)
+			continue
+		}
+
+		newPath, err := util.URIToPath(newURI)
 		if err != nil {
 			logger.Error("failed to convert new URI to path", "error", err)
 			continue
 		}
 
-		if s.GetIndexerForFile(newPath) == nil {
-			logger.Warn("new path is outside workspace", "path", newPath)
+		if s.GetIndexerForFile(oldPath) == nil && s.GetIndexerForFile(newPath) == nil {
+			logger.Warn("rename is outside workspace", "old", oldPath, "new", newPath)
 			continue
 		}
 
+		// The old path is reconciled first: if it is gone from disk, its stale symbols are
+		// removed; if it still exists (e.g. a copy), it is reindexed from disk.
+		s.enqueueChangedPath(oldPath)
+
 		info, err := os.Stat(newPath)
 		if err != nil {
-			logger.Error("failed to stat new path", "path", newPath, "error", err)
+			logger.Warn("failed to stat new path", "path", newPath, "error", err)
+			// The path still gets reconciled: the flush decides from disk state whether it
+			// must be indexed or removed.
+			s.enqueueChangedPath(newPath)
 			continue
 		}
 
 		if info.IsDir() {
-			logger.Debug("reindexing directory", "path", newPath)
-			if err := s.reindexDirectory(newPath); err != nil {
-				logger.Error("failed to reindex directory", "path", newPath, "error", err)
-				reindexErrors = append(reindexErrors, err)
-			}
-		} else {
-			logger.Debug("reindexing file", "path", newPath)
-			idx := s.GetIndexerForFile(newPath)
-			if idx == nil {
-				logger.Warn("no indexer for file", "path", newPath)
-				continue
-			}
-			if err := idx.ReindexFile(newPath); err != nil {
-				logger.Error("failed to reindex file", "path", newPath, "error", err)
-				reindexErrors = append(reindexErrors, err)
-			}
+			s.enqueueDirectoryFiles(newPath)
+			continue
 		}
-	}
-
-	if len(reindexErrors) > 0 {
-		logger.Warn("some files failed to reindex", "errorCount", len(reindexErrors))
+		s.enqueueChangedPath(newPath)
 	}
 
 	return nil
 }
 
-func (s *Server) reindexDirectory(dirPath string) error {
-	return s.walkAndReindex(dirPath)
+// enqueueChangedPath schedules one path for reconciliation through the shared change
+// throttle. It is the rename counterpart of a watcher or document event.
+func (s *Server) enqueueChangedPath(path string) {
+	if path == "" || s.changeThrottle == nil {
+		return
+	}
+	s.changeThrottle.Add(path)
 }
 
-func (s *Server) walkAndReindex(dirPath string) error {
+// enqueueDirectoryFiles schedules every PHP file below dirPath for reconciliation. Old files
+// that are no longer on disk cannot be enumerated here; the OS watcher reports their removal
+// when it is available.
+func (s *Server) enqueueDirectoryFiles(dirPath string) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
-		return err
+		logger.Error("failed to read renamed directory", "path", dirPath, "error", err)
+		return
 	}
 
 	for _, entry := range entries {
@@ -193,22 +202,11 @@ func (s *Server) walkAndReindex(dirPath string) error {
 			if shouldSkipDirectory(entry.Name()) {
 				continue
 			}
-			if err := s.walkAndReindex(fullPath); err != nil {
-				logger.Error("failed to walk directory", "path", fullPath, "error", err)
-			}
+			s.enqueueDirectoryFiles(fullPath)
 		} else if strings.HasSuffix(entry.Name(), ".php") {
-			idx := s.GetIndexerForFile(fullPath)
-			if idx == nil {
-				logger.Warn("no indexer for file", "path", fullPath)
-				continue
-			}
-			if err := idx.ReindexFile(fullPath); err != nil {
-				logger.Error("failed to reindex file", "path", fullPath, "error", err)
-			}
+			s.enqueueChangedPath(fullPath)
 		}
 	}
-
-	return nil
 }
 
 func shouldSkipDirectory(name string) bool {

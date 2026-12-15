@@ -3,7 +3,12 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func TestIsPathWithinWorkspace(t *testing.T) {
@@ -55,7 +60,40 @@ func TestIsPathWithinWorkspace(t *testing.T) {
 	}
 }
 
-func TestWalkAndReindex_ShortFilename(t *testing.T) {
+func TestHandleDidChangeWorkspaceFolders_SharedModeIndexesAddedRoot(t *testing.T) {
+	root := t.TempDir()
+	addedRoot := t.TempDir()
+	addedFile := filepath.Join(addedRoot, "PreExisting.php")
+	writeFile(t, addedFile, "<?php\nnamespace Added;\nclass PreExisting {}\n")
+
+	ts := newTestServerForRoot(t, root)
+	ts.GetConfig().RootPath = root
+	ts.GetConfig().WorkspaceRoots = []string{root}
+	ts.GetConfig().MultiRootMode = "shared"
+
+	idx := ts.InitIndexer()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	t.Cleanup(func() { idx.Stop() })
+	idx.WaitForReady()
+
+	err := ts.HandleDidChangeWorkspaceFolders(newNoopGLSPContext(), &protocol.DidChangeWorkspaceFoldersParams{
+		Event: protocol.WorkspaceFoldersChangeEvent{
+			Added: []protocol.WorkspaceFolder{{URI: util.PathToURI(addedRoot), Name: "added"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandleDidChangeWorkspaceFolders error: %v", err)
+	}
+
+	if roots := ts.GetIndexerManager().GetRoots(); !slices.Contains(roots, addedRoot) {
+		t.Fatalf("added root not registered in shared indexer, roots = %v", roots)
+	}
+	waitForIndexedSymbols(t, idx, `Added\PreExisting`)
+}
+
+func TestEnqueueDirectoryFiles_ShortFilename(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	// Create a short-named file (less than 4 chars) that should not cause panic.
@@ -71,10 +109,14 @@ func TestWalkAndReindex_ShortFilename(t *testing.T) {
 	}
 
 	srv := newTestServerForRoot(t, tmpDir)
-	startServerIndexer(t, srv)
+	idx := startServerIndexer(t, srv)
 
 	// This must not panic.
-	if err := srv.walkAndReindex(tmpDir); err != nil {
-		t.Fatalf("walkAndReindex returned unexpected error: %v", err)
+	srv.enqueueDirectoryFiles(tmpDir)
+	srv.changeThrottle.FlushNow()
+	srv.reindexQueue.Wait()
+
+	if !fileHasSymbol(idx, phpFile, "Test") {
+		t.Fatalf("queued directory file %s was not indexed", phpFile)
 	}
 }

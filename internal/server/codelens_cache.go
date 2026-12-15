@@ -92,61 +92,68 @@ func (c *codeLensCache) set(docPath string, lenses []protocol.CodeLens) {
 }
 
 // invalidateDependentCodeLensCache invalidates the code lens cache for docPath
-// and all files that depend on symbols defined in docPath.
+// and all files that depend on symbols defined in docPath or whose definition
+// lens depends on usages in docPath.
 func (s *Server) invalidateDependentCodeLensCache(idx *indexer.Indexer, docPath string) {
-	s.codeLensCache.invalidate(docPath)
+	s.invalidateCodeLensCachePaths(s.collectDependentCodeLensCachePaths(idx, docPath))
+}
 
+func (s *Server) invalidateCodeLensCachePaths(paths map[string]struct{}) {
+	for path := range paths {
+		s.codeLensCache.invalidate(path)
+	}
+}
+
+// collectDependentCodeLensCachePaths returns docPath plus every other file whose cached code
+// lens could depend on the indexed state of docPath: implementors/children of symbols defined
+// there, and definition files of symbols referenced by usages in docPath.
+func (s *Server) collectDependentCodeLensCachePaths(idx *indexer.Indexer, docPath string) map[string]struct{} {
+	seen := map[string]struct{}{docPath: {}}
 	if idx == nil {
-		return
+		return seen
+	}
+
+	add := func(path string) {
+		if path == "" || path == docPath {
+			return
+		}
+		seen[path] = struct{}{}
 	}
 
 	symbols, err := idx.FindSymbolsByFile(docPath)
 	if err != nil {
 		logger.Error("failed to find symbols for cache invalidation", "path", docPath, "error", err)
-		return
-	}
-
-	seen := make(map[string]struct{})
-	invalidate := func(path string) {
-		if path == docPath {
-			return
-		}
-		if _, ok := seen[path]; ok {
-			return
-		}
-		seen[path] = struct{}{}
-		s.codeLensCache.invalidate(path)
-	}
-
-	for _, sym := range symbols {
-		// For interfaces - find all implementations
-		if sym.Kind == "interface" {
-			impls, err := idx.FindImplementations(sym.Name)
-			if err == nil {
-				for _, impl := range impls {
-					invalidate(impl.FilePath)
+	} else {
+		for _, sym := range symbols {
+			// For interfaces - find all implementations
+			if sym.Kind == "interface" {
+				impls, err := idx.FindImplementations(sym.Name)
+				if err == nil {
+					for _, impl := range impls {
+						add(impl.FilePath)
+					}
 				}
 			}
-		}
 
-		// For classes/traits/interfaces - find direct children
-		children, err := idx.FindChildren(sym.Name)
-		if err == nil {
-			for _, child := range children {
-				invalidate(child.FilePath)
-			}
-		}
-
-		// For classes/traits/interfaces - find all classes that extend/implement this symbol
-		if sym.Kind == "class" || sym.Kind == "trait" || sym.Kind == "interface" {
-			refs, err := idx.FindReferences(sym.Name)
+			// For classes/traits/interfaces - find direct children
+			children, err := idx.FindChildren(sym.Name)
 			if err == nil {
-				for _, ref := range refs {
-					refSymbols, err := idx.FindSymbolsByFile(ref.FilePath)
-					if err == nil {
-						for _, refSym := range refSymbols {
-							if refSym.ParentName == sym.Name {
-								invalidate(ref.FilePath)
+				for _, child := range children {
+					add(child.FilePath)
+				}
+			}
+
+			// For classes/traits/interfaces - find all classes that extend/implement this symbol
+			if sym.Kind == "class" || sym.Kind == "trait" || sym.Kind == "interface" {
+				refs, err := idx.FindReferences(sym.Name)
+				if err == nil {
+					for _, ref := range refs {
+						refSymbols, err := idx.FindSymbolsByFile(ref.FilePath)
+						if err == nil {
+							for _, refSym := range refSymbols {
+								if refSym.ParentName == sym.Name {
+									add(ref.FilePath)
+								}
 							}
 						}
 					}
@@ -159,16 +166,15 @@ func (s *Server) invalidateDependentCodeLensCache(idx *indexer.Indexer, docPath 
 	usages, err := idx.FindUsagesByFile(docPath)
 	if err != nil {
 		logger.Error("failed to find usages for cache invalidation", "path", docPath, "error", err)
-		return
+		return seen
 	}
 	for _, usage := range usages {
 		def, err := idx.FindDefinition(usage.SymbolName)
-		if err != nil {
+		if err != nil || def == nil {
 			continue
 		}
-		if def == nil {
-			continue
-		}
-		invalidate(def.FilePath)
+		add(def.FilePath)
 	}
+
+	return seen
 }

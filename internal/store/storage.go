@@ -956,6 +956,39 @@ func (s *Storage) ClearFile(filePath string) error {
 	}
 	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
+	// Capture class/interface names defined in this file before deleting symbols so
+	// inheritance and implementations rows (which have no file_path column) are cleaned.
+	classRows, err := tx.Query(
+		"SELECT name FROM symbols WHERE file_path = ? AND kind IN ('class', 'interface')",
+		filePath,
+	)
+	if err != nil {
+		return err
+	}
+	var classNames []any
+	for classRows.Next() {
+		var name string
+		if err := classRows.Scan(&name); err != nil {
+			classRows.Close()
+			return err
+		}
+		classNames = append(classNames, name)
+	}
+	classRows.Close()
+	if err := classRows.Err(); err != nil {
+		return err
+	}
+
+	if len(classNames) > 0 {
+		placeholders := strings.Repeat("?, ", len(classNames)-1) + "?"
+		if _, err := tx.Exec("DELETE FROM inheritance WHERE child_name IN ("+placeholders+")", classNames...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM implementations WHERE class_name IN ("+placeholders+")", classNames...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+			return err
+		}
+	}
+
 	queries := []string{
 		"DELETE FROM symbols WHERE file_path = ?",
 		"DELETE FROM usages WHERE file_path = ?",

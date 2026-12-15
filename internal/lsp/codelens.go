@@ -14,7 +14,15 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
+// DefaultShowReferencesCommand is the editor built-in command used by code lenses when the
+// client handles showing references itself (e.g. Zed's "editor.action.showReferences").
+const DefaultShowReferencesCommand = "editor.action.showReferences"
+
+// BuildCodeLens builds code lenses for the document. Lenses emit the editor show-references
+// command (DefaultShowReferencesCommand); clients that cannot execute it directly must convert
+// the command arguments in their extension.
 func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]protocol.CodeLens, error) {
+	command := DefaultShowReferencesCommand
 	if idx == nil {
 		return nil, fmt.Errorf("indexer is nil")
 	}
@@ -69,14 +77,14 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			}
 			parentSym, err := idx.FindSymbolByName(cleanParentName)
 			if err == nil && parentSym != nil && parentSym.Kind != "interface" {
-				if implementsLens := buildImplementsLens(idx, sym, lensRange); implementsLens != nil {
+				if implementsLens := buildImplementsLens(idx, sym, lensRange, command); implementsLens != nil {
 					lenses = append(lenses, *implementsLens)
 				}
 			}
 		}
 
 		// Add extends lens for all symbols in classes/traits/interfaces
-		if extendsLens := buildExtendsLens(idx, sym, lensRange); extendsLens != nil {
+		if extendsLens := buildExtendsLens(idx, sym, lensRange, command); extendsLens != nil {
 			lenses = append(lenses, *extendsLens)
 		}
 
@@ -132,7 +140,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 
 		cmd := protocol.Command{
 			Title:   label,
-			Command: "php-etymon.showReferences",
+			Command: command,
 			Arguments: []any{
 				util.PathToURI(sym.FilePath),
 				protocol.Position{
@@ -152,7 +160,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 	return lenses, nil
 }
 
-func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange protocol.Range) *protocol.CodeLens {
+func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange protocol.Range, command string) *protocol.CodeLens {
 	// For methods, properties - check if they implement interface members
 	if sym.ParentName == "" {
 		return nil // Only for members of classes
@@ -197,7 +205,7 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 
 			cmd := protocol.Command{
 				Title:   "implements",
-				Command: "php-etymon.showReferences",
+				Command: command,
 				Arguments: []any{
 					util.PathToURI(sym.FilePath),
 					protocol.Position{
@@ -232,7 +240,7 @@ func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange pr
 	return nil
 }
 
-func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange protocol.Range) *protocol.CodeLens {
+func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange protocol.Range, command string) *protocol.CodeLens {
 	// For methods/properties - check if they override parent methods
 	if sym.Kind == analysis.SymbolKindMethod || sym.Kind == analysis.SymbolKindProperty {
 		if sym.ParentName == "" {
@@ -283,7 +291,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 
 		// Create lens for parent methods
 		count := len(parentMethods)
-		label := fmt.Sprintf("extends%d", count)
+		label := fmt.Sprintf("extends %d", count)
 		if count == 1 {
 			label = "extends"
 		}
@@ -294,7 +302,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 			method := parentMethods[0]
 			cmd = protocol.Command{
 				Title:   label,
-				Command: "php-etymon.showReferences",
+				Command: command,
 				Arguments: []any{
 					util.PathToURI(sym.FilePath),
 					protocol.Position{
@@ -339,7 +347,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 
 			cmd = protocol.Command{
 				Title:   label,
-				Command: "php-etymon.showReferences",
+				Command: command,
 				Arguments: []any{
 					util.PathToURI(sym.FilePath),
 					protocol.Position{
@@ -385,7 +393,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 	}
 
 	count := len(parents)
-	label := fmt.Sprintf("extends%d", count)
+	label := fmt.Sprintf("extends %d", count)
 	if count == 1 {
 		label = "extends"
 	}
@@ -396,7 +404,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		parent := parents[0]
 		cmd = protocol.Command{
 			Title:   label,
-			Command: "php-etymon.showReferences",
+			Command: command,
 			Arguments: []any{
 				util.PathToURI(sym.FilePath),
 				protocol.Position{
@@ -441,7 +449,7 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 
 		cmd = protocol.Command{
 			Title:   label,
-			Command: "php-etymon.showReferences",
+			Command: command,
 			Arguments: []any{
 				util.PathToURI(sym.FilePath),
 				protocol.Position{

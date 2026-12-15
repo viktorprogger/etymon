@@ -3,8 +3,11 @@ package lsp
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	protocol "github.com/tliron/glsp/protocol_3_16"
 
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 )
@@ -280,5 +283,179 @@ func TestBuildCodeLens_IgnoresNonSymbolNodes(t *testing.T) {
 	}
 	if len(lenses) != 0 {
 		t.Fatalf("expected 0 lenses, got %d", len(lenses))
+	}
+}
+
+// --- default (non-extension) client command contract ---
+
+const editorShowReferencesCommand = "editor.action.showReferences"
+
+// startLensIndexer creates and starts an indexer rooted at root for code lens tests.
+func startLensIndexer(t *testing.T, root string) *indexer.Indexer {
+	t.Helper()
+	idx, err := indexer.NewIndexer(indexer.IndexerConfig{RootPath: root, DBPath: filepath.Join(root, "test.db")})
+	if err != nil {
+		t.Fatalf("failed to create indexer: %v", err)
+	}
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	t.Cleanup(func() { idx.Stop() })
+	idx.WaitForReady()
+	return idx
+}
+
+// writeAndIndexLensFile writes src to path and reindexes it.
+func writeAndIndexLensFile(t *testing.T, idx *indexer.Indexer, path string, src []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, src, 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := idx.ReindexFile(path); err != nil {
+		t.Fatalf("reindex %s: %v", path, err)
+	}
+	if err := idx.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+}
+
+// assertDefaultLensCommandShape verifies the contract shared by every code lens handed to a
+// default client (e.g. Zed): the command is Zed's built-in "editor.action.showReferences" and
+// the arguments keep the 3-element [sourceURI, position, locations] shape.
+func assertDefaultLensCommandShape(t *testing.T, l protocol.CodeLens) {
+	t.Helper()
+	if l.Command == nil {
+		t.Fatalf("code lens at %+v has nil Command", l.Range)
+	}
+	if len(l.Command.Arguments) != 3 {
+		t.Fatalf("lens %q: expected 3 arguments, got %d (%#v)", l.Command.Title, len(l.Command.Arguments), l.Command.Arguments)
+	}
+	sourceURI, ok := l.Command.Arguments[0].(string)
+	if !ok {
+		t.Fatalf("lens %q: expected argument[0] to be source URI string, got %T", l.Command.Title, l.Command.Arguments[0])
+	}
+	if !strings.HasPrefix(sourceURI, "file://") {
+		t.Fatalf("lens %q: expected argument[0] to be a file URI, got %q", l.Command.Title, sourceURI)
+	}
+	pos, ok := l.Command.Arguments[1].(protocol.Position)
+	if !ok {
+		t.Fatalf("lens %q: expected argument[1] to be protocol.Position, got %T", l.Command.Title, l.Command.Arguments[1])
+	}
+	if pos.Line > 1_000_000 {
+		t.Fatalf("lens %q: implausible position %+v", l.Command.Title, pos)
+	}
+	locations, ok := l.Command.Arguments[2].([]protocol.Location)
+	if !ok {
+		t.Fatalf("lens %q: expected argument[2] to be []protocol.Location, got %T", l.Command.Title, l.Command.Arguments[2])
+	}
+	for i, loc := range locations {
+		if !strings.HasPrefix(string(loc.URI), "file://") {
+			t.Fatalf("lens %q: location[%d] has non-file URI %q", l.Command.Title, i, loc.URI)
+		}
+	}
+	if l.Command.Command != editorShowReferencesCommand {
+		t.Fatalf("lens %q: expected command %q for default client, got %q",
+			l.Command.Title, editorShowReferencesCommand, l.Command.Command)
+	}
+}
+
+// TestBuildCodeLens_DefaultCommandIsEditorShowReferences asserts that usage-count, extends and
+// implements lenses all use the client's built-in "editor.action.showReferences" command.
+func TestBuildCodeLens_DefaultCommandIsEditorShowReferences(t *testing.T) {
+	root := t.TempDir()
+	idx := startLensIndexer(t, root)
+
+	parentPath := filepath.Join(root, "Parent.php")
+	ifacePath := filepath.Join(root, "IName.php")
+	childPath := filepath.Join(root, "Child.php")
+
+	writeAndIndexLensFile(t, idx, parentPath,
+		[]byte("<?php\nnamespace App;\nclass ParentClass { public function getName(): string { return 'p'; } }\n"))
+	writeAndIndexLensFile(t, idx, ifacePath,
+		[]byte("<?php\nnamespace App;\ninterface IName { public function getName(): string; }\n"))
+	childSrc := []byte("<?php\nnamespace App;\nclass ChildClass extends ParentClass implements IName { public function getName(): string { return 'x'; } }\n")
+	writeAndIndexLensFile(t, idx, childPath, childSrc)
+
+	lenses, err := BuildCodeLens(idx, childPath, childSrc)
+	if err != nil {
+		t.Fatalf("BuildCodeLens error: %v", err)
+	}
+	if len(lenses) == 0 {
+		t.Fatal("expected at least one code lens")
+	}
+
+	var hasExtends, hasImplements, hasUsage bool
+	for _, l := range lenses {
+		assertDefaultLensCommandShape(t, l)
+		if l.Command == nil {
+			continue
+		}
+		switch {
+		case l.Command.Title == "implements":
+			hasImplements = true
+		case strings.HasPrefix(l.Command.Title, "extends"):
+			hasExtends = true
+		case strings.HasSuffix(l.Command.Title, " usage") || strings.HasSuffix(l.Command.Title, " usages"):
+			hasUsage = true
+		}
+	}
+	if !hasExtends {
+		t.Error("expected an extends code lens using the default client command")
+	}
+	if !hasImplements {
+		t.Error("expected an implements code lens using the default client command")
+	}
+	if !hasUsage {
+		t.Error("expected a usage-count code lens using the default client command")
+	}
+}
+
+// TestBuildCodeLens_UsageLens_DefaultCommandKeepsLocations asserts that a usage lens keeps its
+// "N usages"/"1 usage" title and that the number in the title matches the locations argument.
+func TestBuildCodeLens_UsageLens_DefaultCommandKeepsLocations(t *testing.T) {
+	root := t.TempDir()
+	idx := startLensIndexer(t, root)
+
+	greeterPath := filepath.Join(root, "Greeter.php")
+	callerPath := filepath.Join(root, "caller.php")
+	greeterSrc := []byte("<?php\nnamespace App;\nclass Greeter { public function greet(): void {} }\n")
+	callerSrc := []byte("<?php\nnamespace App;\nfunction run(): void {\n    $a = new Greeter();\n    $b = new Greeter();\n}\n")
+
+	writeAndIndexLensFile(t, idx, greeterPath, greeterSrc)
+	writeAndIndexLensFile(t, idx, callerPath, callerSrc)
+
+	lenses, err := BuildCodeLens(idx, greeterPath, greeterSrc)
+	if err != nil {
+		t.Fatalf("BuildCodeLens error: %v", err)
+	}
+	if len(lenses) == 0 {
+		t.Fatal("expected at least one code lens")
+	}
+
+	multiUsageFound := false
+	for _, l := range lenses {
+		assertDefaultLensCommandShape(t, l)
+		if l.Command == nil {
+			continue
+		}
+		title := l.Command.Title
+		fields := strings.Fields(title)
+		if len(fields) != 2 || (fields[1] != "usage" && fields[1] != "usages") {
+			continue
+		}
+		count, err := strconv.Atoi(fields[0])
+		if err != nil {
+			t.Fatalf("unexpected usage lens title %q: %v", title, err)
+		}
+		locations := l.Command.Arguments[2].([]protocol.Location)
+		if len(locations) != count {
+			t.Fatalf("lens %q: expected %d locations, got %d", title, count, len(locations))
+		}
+		if count >= 2 {
+			multiUsageFound = true
+		}
+	}
+	if !multiUsageFound {
+		t.Fatalf("expected a usage lens with >=2 usages for Greeter (two `new Greeter()` sites), got lenses: %v", lenses)
 	}
 }

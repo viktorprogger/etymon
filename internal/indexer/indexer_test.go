@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -243,6 +244,50 @@ func TestIndexer_StartStop(t *testing.T) {
 	indexer.Start()
 	time.Sleep(50 * time.Millisecond)
 	indexer.Stop()
+}
+
+func TestIndexer_StartStopConcurrent(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	for iter := 0; iter < 10; iter++ {
+		dbPath := filepath.Join(tmpDir, fmt.Sprintf("concurrent-%d.db", iter))
+		idx, err := NewIndexer(IndexerConfig{
+			RootPath: tmpDir,
+			DBPath:   dbPath,
+		})
+		if err != nil {
+			t.Fatalf("iteration %d: NewIndexer() error = %v", iter, err)
+		}
+
+		startDone := make(chan error, 1)
+		go func() {
+			startDone <- idx.Start()
+		}()
+
+		idx.Stop()
+
+		if err := <-startDone; err != nil {
+			// A clear error is acceptable when Stop wins the race; the lifecycle
+			// contract only requires that the indexer ends up stopped.
+			t.Logf("iteration %d: concurrent Start() error = %v", iter, err)
+		}
+
+		// Let any goroutines launched by the concurrent Start finish before probing
+		// Start-after-Stop, so a buggy implementation fails an assertion instead of
+		// panicking when two scans close the same channel.
+		idx.WaitForReady()
+
+		// Once Stop has completed, Start must refuse to relaunch indexing. The
+		// stopped indexer has already closed its storage, so a successful Start
+		// here would run workers against closed storage.
+		if err := idx.Start(); err == nil {
+			t.Errorf("iteration %d: Start() after Stop() = nil, want non-nil error", iter)
+			// Cleanup only after the contract violation above: the current buggy
+			// implementation relaunched workers, so cancel and wait for them.
+			idx.cancel()
+			idx.WaitForReady()
+		}
+	}
 }
 
 func TestIndexer_ReindexFile(t *testing.T) {

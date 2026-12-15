@@ -162,21 +162,20 @@ func (m *Manager) Start() error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	// Start is non-blocking (it only initializes and launches goroutines), so call it
+	// synchronously while holding the manager lock. This orders it against Stop, which
+	// needs the write lock: Stop can never overlap a goroutine-launched Start.
 	if m.sharedIndexer != nil {
-		go func() {
-			if err := m.sharedIndexer.Start(); err != nil {
-				logger.Error("shared indexer failed to start", "error", err)
-			}
-		}()
+		if err := m.sharedIndexer.Start(); err != nil {
+			logger.Error("shared indexer failed to start", "error", err)
+		}
 		return nil
 	}
 
 	for root, idx := range m.indexers {
-		go func() {
-			if err := idx.Start(); err != nil {
-				logger.Error("indexer failed to start", "root", root, "error", err)
-			}
-		}()
+		if err := idx.Start(); err != nil {
+			logger.Error("indexer failed to start", "root", root, "error", err)
+		}
 	}
 
 	return nil
@@ -242,14 +241,15 @@ func (m *Manager) GetRootForFile(filePath string) string {
 	defer m.mu.RUnlock()
 
 	if m.sharedIndexer != nil {
-		for _, root := range m.sharedIndexer.workspaceRoots {
+		roots := m.sharedIndexer.WorkspaceRoots()
+		for _, root := range roots {
 			rel, err := filepath.Rel(root, filePath)
 			if err == nil && !strings.HasPrefix(rel, "..") {
 				return root
 			}
 		}
-		if len(m.sharedIndexer.workspaceRoots) > 0 {
-			return m.sharedIndexer.workspaceRoots[0]
+		if len(roots) > 0 {
+			return roots[0]
 		}
 		return ""
 	}
@@ -387,7 +387,7 @@ func (m *Manager) GetRoots() []string {
 	defer m.mu.RUnlock()
 
 	if m.sharedIndexer != nil {
-		return m.sharedIndexer.workspaceRoots
+		return m.sharedIndexer.WorkspaceRoots()
 	}
 
 	roots := make([]string, 0, len(m.indexers))
@@ -407,14 +407,16 @@ func (m *Manager) ReindexRoot(root string, progressCallback ProgressCallback) er
 }
 
 // AddRoot adds a new workspace root to the manager, creating and starting a new indexer for it.
-// In shared mode this is a no-op (the shared indexer already covers all roots).
+// In shared mode the root is registered with the shared indexer, which indexes its existing
+// PHP files asynchronously.
 func (m *Manager) AddRoot(root string, fileContentReader func(string) ([]byte, error)) error {
-	if m.sharedIndexer != nil {
-		return nil
-	}
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.sharedIndexer != nil {
+		m.sharedIndexer.AddWorkspaceRoot(root)
+		return nil
+	}
 
 	if _, exists := m.indexers[root]; exists {
 		return nil
@@ -434,11 +436,10 @@ func (m *Manager) AddRoot(root string, fileContentReader func(string) ([]byte, e
 
 	m.indexers[root] = idx
 
-	go func() {
-		if err := idx.Start(); err != nil {
-			logger.Error("indexer failed to start", "root", root, "error", err)
-		}
-	}()
+	// Synchronous under m.mu so RemoveRoot/Stop cannot race this Start.
+	if err := idx.Start(); err != nil {
+		logger.Error("indexer failed to start", "root", root, "error", err)
+	}
 
 	return nil
 }

@@ -25,6 +25,8 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 		return []protocol.CodeAction{}, nil
 	}
 
+	s.syncPendingChanges()
+
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return []protocol.CodeAction{}, nil

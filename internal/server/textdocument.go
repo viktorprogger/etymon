@@ -17,13 +17,7 @@ func (s *Server) HandleDidOpen(ctx *glsp.Context, params *protocol.DidOpenTextDo
 
 	filePath, err := util.URIToPath(params.TextDocument.URI)
 	if err == nil {
-		if idx := s.GetIndexerForFile(filePath); idx != nil {
-			s.reindexQueue.Submit(filePath, func() {
-				if err := idx.ReindexFile(filePath); err != nil {
-					logger.Error("failed to reindex opened file", "path", filePath, "error", err)
-				}
-			})
-		}
+		s.changeThrottle.Add(filePath)
 	}
 
 	return nil
@@ -44,25 +38,18 @@ func (s *Server) HandleDidChange(ctx *glsp.Context, params *protocol.DidChangeTe
 func (s *Server) HandleDidSave(ctx *glsp.Context, params *protocol.DidSaveTextDocumentParams) error {
 	logger.Info("document saved", "uri", params.TextDocument.URI)
 
+	// IncludeText is advertised, so saved text is authoritative even without a prior didChange.
+	if params.Text != nil {
+		s.docMgr.Set(params.TextDocument.URI, []byte(*params.Text))
+	}
+
 	filePath, err := util.URIToPath(params.TextDocument.URI)
 	if err != nil {
 		logger.Error("failed to convert URI to path", "uri", params.TextDocument.URI, "error", err)
 		return nil
 	}
 
-	if idx := s.GetIndexerForFile(filePath); idx != nil {
-		s.reindexQueue.Submit(filePath, func() {
-			if err := idx.ReindexFile(filePath); err != nil {
-				logger.Error("failed to reindex file", "path", filePath, "error", err)
-			}
-			if err := idx.Flush(); err != nil {
-				logger.Error("failed to flush indexer", "path", filePath, "error", err)
-			}
-
-			s.invalidateDependentCodeLensCache(idx, filePath)
-		})
-	}
-
+	s.changeThrottle.Add(filePath)
 	return nil
 }
 
@@ -76,6 +63,8 @@ func (s *Server) HandleDidClose(ctx *glsp.Context, params *protocol.DidCloseText
 	}
 
 	s.codeLensCache.invalidate(filePath)
+	// Reconcile against disk now that the editor buffer is no longer canonical.
+	s.changeThrottle.Add(filePath)
 	return nil
 }
 
@@ -86,6 +75,10 @@ func (s *Server) HandleCodeLens(ctx *glsp.Context, params *protocol.CodeLensPara
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
+
+	// Reconcile pending document/watcher changes before serving (or repopulating) the code lens
+	// cache so a stale cached lens can never be returned.
+	s.syncPendingChanges()
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
@@ -116,6 +109,8 @@ func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.Definition
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
+
+	s.syncPendingChanges()
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
@@ -154,6 +149,8 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
+
+	s.syncPendingChanges()
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
@@ -202,6 +199,8 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
+
+	s.syncPendingChanges()
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {

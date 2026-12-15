@@ -391,3 +391,135 @@ func TestHandleCodeLens_WithExtendsAndImplements(t *testing.T) {
 		t.Fatal("expected an implements code lens")
 	}
 }
+
+// --- code lens command selection per client (default vs VS Code extension) ---
+
+const editorShowReferencesCommand = "editor.action.showReferences"
+
+type codeLensFixture struct {
+	root       string
+	parentPath string
+	ifacePath  string
+	childPath  string
+	childSrc   string
+}
+
+// writeCodeLensFixture writes a Parent/IName/Child trio covering extends, implements and
+// usage-count lenses into a fresh temp dir.
+func writeCodeLensFixture(t *testing.T, root string) codeLensFixture {
+	t.Helper()
+	f := codeLensFixture{
+		root:       root,
+		parentPath: filepath.Join(root, "Parent.php"),
+		ifacePath:  filepath.Join(root, "IName.php"),
+		childPath:  filepath.Join(root, "Child.php"),
+		childSrc:   "<?php\nnamespace App;\nclass ChildClass extends ParentClass implements IName { public function getName(): string { return 'x'; } }\n",
+	}
+	writeFile(t, f.parentPath, "<?php\nnamespace App;\nclass ParentClass { public function getName(): string { return 'p'; } }\n")
+	writeFile(t, f.ifacePath, "<?php\nnamespace App;\ninterface IName { public function getName(): string; }\n")
+	writeFile(t, f.childPath, f.childSrc)
+	return f
+}
+
+// waitForIndexedSymbols polls until every named symbol is visible in idx. It is needed because
+// the indexer manager starts indexers asynchronously in goroutines.
+func waitForIndexedSymbols(t *testing.T, idx *indexer.Indexer, names ...string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		missing := ""
+		for _, name := range names {
+			sym, err := idx.FindSymbolByName(name)
+			if err != nil || sym == nil {
+				missing = name
+				break
+			}
+		}
+		if missing == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for symbol %q to be indexed", missing)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// assertServerLensCommandShape checks that a code lens uses wantCommand and keeps the
+// [sourceURI string, position object, locations []Location] argument shape.
+func assertServerLensCommandShape(t *testing.T, l protocol.CodeLens, wantCommand string) {
+	t.Helper()
+	if l.Command == nil {
+		t.Fatalf("code lens at %+v has nil Command", l.Range)
+	}
+	if len(l.Command.Arguments) != 3 {
+		t.Fatalf("lens %q: expected 3 arguments, got %d", l.Command.Title, len(l.Command.Arguments))
+	}
+	sourceURI, ok := l.Command.Arguments[0].(string)
+	if !ok || !strings.HasPrefix(sourceURI, "file://") {
+		t.Fatalf("lens %q: expected argument[0] to be a file URI string, got %#v", l.Command.Title, l.Command.Arguments[0])
+	}
+	if _, ok := l.Command.Arguments[1].(protocol.Position); !ok {
+		t.Fatalf("lens %q: expected argument[1] to be protocol.Position, got %T", l.Command.Title, l.Command.Arguments[1])
+	}
+	if _, ok := l.Command.Arguments[2].([]protocol.Location); !ok {
+		t.Fatalf("lens %q: expected argument[2] to be []protocol.Location, got %T", l.Command.Title, l.Command.Arguments[2])
+	}
+	if l.Command.Command != wantCommand {
+		t.Fatalf("lens %q: expected command %q, got %q", l.Command.Title, wantCommand, l.Command.Command)
+	}
+}
+
+// assertCodeLensKindsPresent reports whether extends, implements and usage-count lenses exist.
+func assertCodeLensKindsPresent(t *testing.T, lenses []protocol.CodeLens, wantCommand string) {
+	t.Helper()
+	if len(lenses) == 0 {
+		t.Fatal("expected at least one code lens")
+	}
+	var hasExtends, hasImplements, hasUsage bool
+	for _, l := range lenses {
+		assertServerLensCommandShape(t, l, wantCommand)
+		if l.Command == nil {
+			continue
+		}
+		switch {
+		case l.Command.Title == "implements":
+			hasImplements = true
+		case strings.HasPrefix(l.Command.Title, "extends"):
+			hasExtends = true
+		case strings.HasSuffix(l.Command.Title, " usage") || strings.HasSuffix(l.Command.Title, " usages"):
+			hasUsage = true
+		}
+	}
+	if !hasExtends {
+		t.Fatalf("expected an extends code lens with command %q, got lenses: %v", wantCommand, lenses)
+	}
+	if !hasImplements {
+		t.Fatalf("expected an implements code lens with command %q, got lenses: %v", wantCommand, lenses)
+	}
+	if !hasUsage {
+		t.Fatalf("expected a usage-count code lens with command %q, got lenses: %v", wantCommand, lenses)
+	}
+}
+
+// TestHandleCodeLens_UsesEditorShowReferencesCommand asserts that every code lens emits the
+// editor show-references command with the [uri, position, locations] argument shape.
+func TestHandleCodeLens_UsesEditorShowReferencesCommand(t *testing.T) {
+	root := t.TempDir()
+	ts := newTestServerForRoot(t, root)
+	idx := startServerIndexer(t, ts)
+
+	f := writeCodeLensFixture(t, root)
+	indexFiles(t, idx, f.parentPath, f.ifacePath, f.childPath)
+
+	childURI := util.PathToURI(f.childPath)
+	ts.OpenDocument(childURI, f.childSrc)
+
+	lenses, err := ts.HandleCodeLens(nil, &protocol.CodeLensParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: childURI},
+	})
+	if err != nil {
+		t.Fatalf("HandleCodeLens error: %v", err)
+	}
+	assertCodeLensKindsPresent(t, lenses, editorShowReferencesCommand)
+}

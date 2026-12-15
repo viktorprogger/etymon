@@ -18,6 +18,32 @@ type reindexQueue struct {
 	mu       sync.Mutex
 	inflight map[string]bool // filePath -> needsRerun
 	sem      chan struct{}
+
+	// cond is created lazily under mu so direct struct-literal construction of a
+	// reindexQueue keeps working.
+	cond *sync.Cond
+}
+
+// waitCond returns the queue's condition variable, creating it on first use. Callers must hold
+// q.mu.
+func (q *reindexQueue) waitCond() *sync.Cond {
+	if q.cond == nil {
+		q.cond = sync.NewCond(&q.mu)
+	}
+	return q.cond
+}
+
+// Wait blocks until every submitted file task (including coalesced reruns) has finished and the
+// queue is idle. Work submitted while Wait is blocked is also waited for. q.mu is released while
+// blocked, so callbacks that Submit more work cannot deadlock against Wait.
+func (q *reindexQueue) Wait() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	cond := q.waitCond()
+	for len(q.inflight) > 0 {
+		cond.Wait()
+	}
 }
 
 func newReindexQueue() *reindexQueue {
@@ -57,6 +83,9 @@ func (q *reindexQueue) Submit(filePath string, fn func()) {
 			q.mu.Lock()
 			if !q.inflight[filePath] {
 				delete(q.inflight, filePath)
+				if q.cond != nil {
+					q.cond.Broadcast()
+				}
 				q.mu.Unlock()
 				return
 			}

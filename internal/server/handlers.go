@@ -158,6 +158,7 @@ func (s *Server) HandleDidChangeWorkspaceFolders(ctx *glsp.Context, params *prot
 			logger.Warn("failed to convert removed folder URI", "uri", folder.URI, "error", err)
 			continue
 		}
+		s.removeWatchedRoot(path)
 		mgr.RemoveRoot(path)
 		logger.Info("workspace folder removed", "path", path)
 	}
@@ -172,6 +173,7 @@ func (s *Server) HandleDidChangeWorkspaceFolders(ctx *glsp.Context, params *prot
 			logger.Error("failed to add workspace folder", "path", path, "error", err)
 			continue
 		}
+		s.addWatchedRoot(path)
 		logger.Info("workspace folder added", "path", path)
 	}
 

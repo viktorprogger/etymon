@@ -57,29 +57,42 @@ func (dm *DocumentManager) ApplyChanges(uri protocol.DocumentUri, changes []any)
 	}
 
 	for _, change := range changes {
-		evt, ok := change.(protocol.TextDocumentContentChangeEvent)
-		if !ok {
-			continue
-		}
-
-		if evt.Range == nil {
+		switch evt := change.(type) {
+		case protocol.TextDocumentContentChangeEventWhole:
 			content = []byte(evt.Text)
-			continue
+		case *protocol.TextDocumentContentChangeEventWhole:
+			if evt != nil {
+				content = []byte(evt.Text)
+			}
+		case protocol.TextDocumentContentChangeEvent:
+			content = applyRangedChange(content, evt)
+		case *protocol.TextDocumentContentChangeEvent:
+			if evt != nil {
+				content = applyRangedChange(content, *evt)
+			}
 		}
-
-		start := util.PointToOffset(content, int(evt.Range.Start.Line), int(evt.Range.Start.Character))
-		end := util.PointToOffset(content, int(evt.Range.End.Line), int(evt.Range.End.Character))
-		if start < 0 || end < 0 || start > end || end > len(content) {
-			continue
-		}
-
-		updated := make([]byte, 0, len(content)-(end-start)+len(evt.Text))
-		updated = append(updated, content[:start]...)
-		updated = append(updated, []byte(evt.Text)...)
-		updated = append(updated, content[end:]...)
-		content = updated
 	}
 
 	dm.docs[uriStr] = content
 	return content
+}
+
+// applyRangedChange applies a single incremental change event to content. A nil range means
+// the full document was replaced.
+func applyRangedChange(content []byte, evt protocol.TextDocumentContentChangeEvent) []byte {
+	if evt.Range == nil {
+		return []byte(evt.Text)
+	}
+
+	start := util.PointToOffset(content, int(evt.Range.Start.Line), int(evt.Range.Start.Character))
+	end := util.PointToOffset(content, int(evt.Range.End.Line), int(evt.Range.End.Character))
+	if start < 0 || end < 0 || start > end || end > len(content) {
+		return content
+	}
+
+	updated := make([]byte, 0, len(content)-(end-start)+len(evt.Text))
+	updated = append(updated, content[:start]...)
+	updated = append(updated, []byte(evt.Text)...)
+	updated = append(updated, content[end:]...)
+	return updated
 }

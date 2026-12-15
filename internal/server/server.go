@@ -65,6 +65,8 @@ type Server struct {
 	codeLensCache  *codeLensCache
 	reindexQueue   *reindexQueue
 	changeThrottle *changeThrottle
+	fileWatcher    *fileWatcher
+	stopped        bool
 }
 
 func New(cfg *config.Config) *Server {
@@ -150,24 +152,112 @@ func (s *Server) GetConfig() *config.Config {
 	return s.config
 }
 
-func (s *Server) flushChangedFiles(paths []string) {
-	for _, filePath := range paths {
-		if idx := s.GetIndexerForFile(filePath); idx != nil {
-			s.reindexQueue.Submit(filePath, func() {
-				if err := idx.ReindexFile(filePath); err != nil {
-					logger.Error("failed to reindex changed file", "path", filePath, "error", err)
-				}
-				if err := idx.Flush(); err != nil {
-					logger.Error("failed to flush indexer after change", "path", filePath, "error", err)
-				}
-				s.invalidateDependentCodeLensCache(idx, filePath)
-			})
-		}
+func (s *Server) isStopped() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stopped
+}
+
+// syncPendingChanges synchronously flushes debounced change events (LSP document changes and OS
+// watcher events) and waits for the reindex queue to drain, so an on-demand request observes the
+// latest reconciled index and cache state instead of the state from before the change throttle
+// fired. Cache invalidation performed by the reconciliation runs before Wait returns.
+//
+// It must only be called from on-demand request handlers: never from reindexQueue work or from a
+// changeThrottle flush callback, and never while holding a lock those paths need.
+func (s *Server) syncPendingChanges() {
+	if s.isStopped() {
+		return
 	}
+	if s.changeThrottle != nil {
+		s.changeThrottle.FlushNow()
+	}
+	if s.reindexQueue != nil {
+		s.reindexQueue.Wait()
+	}
+}
+
+// flushChangedFiles runs on the unified change throttle after OS watcher and LSP document
+// events have coalesced. Each unique path is reconciled independently through the reindexQueue.
+func (s *Server) flushChangedFiles(paths []string) {
+	if s.isStopped() {
+		return
+	}
+
+	seen := make(map[string]struct{}, len(paths))
+	for _, filePath := range paths {
+		if filePath == "" {
+			continue
+		}
+		if _, dup := seen[filePath]; dup {
+			continue
+		}
+		seen[filePath] = struct{}{}
+
+		idx := s.GetIndexerForFile(filePath)
+		if idx == nil {
+			continue
+		}
+		s.reindexQueue.Submit(filePath, func() {
+			s.reconcileChangedFile(idx, filePath)
+		})
+	}
+}
+
+func (s *Server) reconcileChangedFile(idx *indexer.Indexer, filePath string) {
+	idx.WaitForReady()
+	if s.isStopped() {
+		return
+	}
+
+	// Capture pre-change dependency information before mutating the index so usages that are
+	// removed or moved by this change still invalidate their definition files' code lenses.
+	preChange := s.collectDependentCodeLensCachePaths(idx, filePath)
+	s.invalidateCodeLensCachePaths(preChange)
+
+	info, statErr := os.Stat(filePath)
+	switch {
+	case statErr == nil && info.IsDir():
+		// Directories are not indexed directly; their files are reconciled individually.
+		return
+	case statErr == nil:
+		if err := idx.ReindexFile(filePath); err != nil {
+			logger.Error("failed to reindex changed file", "path", filePath, "error", err)
+		}
+	case os.IsNotExist(statErr):
+		// An open editor buffer outlives its backing file: keep the buffer canonical and
+		// reindex its content instead of dropping the path. didClose reconciles it away.
+		if content, ok := s.docMgr.Get(util.PathToURI(filePath)); ok {
+			if err := idx.ReindexFileContent(filePath, content); err != nil {
+				logger.Error("failed to reindex open document with missing backing file", "path", filePath, "error", err)
+			}
+		} else if err := idx.RemoveFile(filePath); err != nil {
+			logger.Error("failed to remove deleted file from index", "path", filePath, "error", err)
+		}
+	default:
+		logger.Error("failed to stat changed file", "path", filePath, "error", statErr)
+	}
+
+	postChange := s.collectDependentCodeLensCachePaths(idx, filePath)
+	s.invalidateCodeLensCachePaths(preChange)
+	s.invalidateCodeLensCachePaths(postChange)
 }
 
 func (s *Server) Shutdown() error {
 	logger.Info("shutting down server")
+
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	s.stopped = true
+	s.mu.Unlock()
+
+	s.stopFileWatcher()
+	if s.changeThrottle != nil {
+		s.changeThrottle.Stop()
+	}
 	if mgr := s.GetIndexerManager(); mgr != nil {
 		mgr.Stop()
 	}
@@ -266,6 +356,14 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 	}
 
 	s.SetIndexerManager(mgr)
+
+	// Register filesystem watches synchronously before starting the initial scan so changes
+	// made during initial indexing are observed and not lost. Watcher availability is best-effort:
+	// exhausting inotify watches or lacking permissions must degrade to an unwatched server, not
+	// abort LSP initialization entirely.
+	if err := s.startFileWatcher(); err != nil {
+		logger.Warn("failed to start file watcher; continuing without filesystem watching", "error", err)
+	}
 
 	return mgr.Start()
 }
