@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 7
+const IndexFormatVersion = 8
 
 //go:embed schema.sql
 var schemaSQL string
@@ -42,15 +42,17 @@ func (s *Storage) DB() *sql.DB {
 }
 
 type SymbolInfo struct {
-	ID         int
-	Name       string
-	Kind       string
-	FilePath   string
-	Line       int
-	Col        int
-	EndLine    int
-	EndCol     int
-	ParentName string
+	ID           int
+	Name         string
+	Kind         string
+	FilePath     string
+	Line         int
+	Col          int
+	EndLine      int
+	EndCol       int
+	ParentName   string
+	ReturnType   string
+	DeclaredType string
 }
 
 type InheritanceInfo struct {
@@ -70,6 +72,36 @@ type UsageInfo struct {
 	Col        int
 	EndLine    int
 	EndCol     int
+}
+
+// symbolColumnList is the single source of truth for symbol column order. Every
+// SELECT and scan uses it through symbolColumns and scanSymbol so a schema change
+// cannot drift across queries.
+const symbolColumnList = "id, name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type"
+
+func symbolColumns(prefix string) string {
+	if prefix == "" {
+		return symbolColumnList
+	}
+	parts := strings.Split(symbolColumnList, ", ")
+	for i := range parts {
+		parts[i] = prefix + parts[i]
+	}
+	return strings.Join(parts, ", ")
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSymbol(sc rowScanner) (SymbolInfo, error) {
+	var info SymbolInfo
+	err := sc.Scan(
+		&info.ID, &info.Name, &info.Kind, &info.FilePath,
+		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
+		&info.ReturnType, &info.DeclaredType,
+	)
+	return info, err
 }
 
 func NewStorage(dbPath string) (*Storage, error) {
@@ -486,13 +518,13 @@ func execBatchedInsert(tx *sql.Tx, prefix string, cols int, args []any) error {
 
 func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 	const (
-		symbolCols      = 8
+		symbolCols      = 10
 		usageCols       = 6
 		inheritanceCols = 2
 		implCols        = 2
 	)
 
-	symbolInsertPrefix := "INSERT OR REPLACE INTO symbols (name, kind, file_path, line, col, end_line, end_col, parent_name) VALUES "
+	symbolInsertPrefix := "INSERT OR REPLACE INTO symbols (name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type) VALUES "
 	usageInsertPrefix := "INSERT OR REPLACE INTO usages (symbol_name, file_path, line, col, end_line, end_col) VALUES "
 	inheritanceInsertPrefix := "INSERT OR REPLACE INTO inheritance (child_name, parent_name) VALUES "
 	implementationInsertPrefix := "INSERT OR REPLACE INTO implementations (class_name, interface_name) VALUES "
@@ -542,6 +574,8 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 				symbol.Range.EndPoint.Row+1,
 				symbol.Range.EndPoint.Column,
 				symbol.ParentName,
+				symbol.ReturnType.String(),
+				symbol.DeclaredType.String(),
 			)
 
 			if symbol.Kind == analysis.SymbolKindClass || symbol.Kind == analysis.SymbolKindInterface {
@@ -604,17 +638,13 @@ func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
 
 func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ? AND kind IN ('class', 'interface', 'trait', 'enum')
 		LIMIT 1
 	`
 
-	var info SymbolInfo
-	err := s.db.QueryRow(query, symbolName).Scan(
-		&info.ID, &info.Name, &info.Kind, &info.FilePath,
-		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
-	)
+	info, err := scanSymbol(s.db.QueryRow(query, symbolName))
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -628,17 +658,13 @@ func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 
 func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ?
 		LIMIT 1
 	`
 
-	var info SymbolInfo
-	err := s.db.QueryRow(query, symbolName).Scan(
-		&info.ID, &info.Name, &info.Kind, &info.FilePath,
-		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
-	)
+	info, err := scanSymbol(s.db.QueryRow(query, symbolName))
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -760,7 +786,7 @@ func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
 
 func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN implementations i ON s.name = i.class_name
 		WHERE i.interface_name = ? AND s.kind = 'class'
@@ -775,9 +801,7 @@ func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error
 
 	var implementations []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -789,7 +813,7 @@ func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error
 
 func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN inheritance i ON s.name = i.child_name
 		WHERE i.parent_name = ? AND s.kind = 'class'
@@ -804,9 +828,7 @@ func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 
 	var children []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -818,7 +840,7 @@ func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 
 func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN inheritance i ON s.name = i.parent_name
 		WHERE i.child_name = ?
@@ -833,9 +855,7 @@ func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 
 	var parents []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -847,7 +867,7 @@ func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 
 func (s *Storage) FindMethodInterfaceImplementation(methodName, className string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN implementations i ON s.parent_name = i.interface_name
 		WHERE s.name = ? AND i.class_name = ? AND s.kind IN ('method', 'property')
@@ -862,9 +882,7 @@ func (s *Storage) FindMethodInterfaceImplementation(methodName, className string
 
 	var implementations []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -876,7 +894,7 @@ func (s *Storage) FindMethodInterfaceImplementation(methodName, className string
 
 func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN implementations i ON s.name = i.interface_name
 		WHERE i.class_name = ? AND s.kind = 'interface'
@@ -891,9 +909,7 @@ func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolIn
 
 	var interfaces []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1034,7 +1050,7 @@ func (s *Storage) Close() error {
 
 func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols
 		WHERE file_path = ? AND kind IN ('class', 'interface', 'trait', 'enum')
 		ORDER BY line
@@ -1048,9 +1064,7 @@ func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 
 	var symbols []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1063,7 +1077,7 @@ func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 // GetSymbolsByFile returns all symbols (any kind) defined in the given file.
 func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols
 		WHERE file_path = ?
 		ORDER BY line
@@ -1077,18 +1091,7 @@ func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 
 	var symbols []SymbolInfo
 	for rows.Next() {
-		var symbol SymbolInfo
-		err := rows.Scan(
-			&symbol.ID,
-			&symbol.Name,
-			&symbol.Kind,
-			&symbol.FilePath,
-			&symbol.Line,
-			&symbol.Col,
-			&symbol.EndLine,
-			&symbol.EndCol,
-			&symbol.ParentName,
-		)
+		symbol, err := scanSymbol(rows)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan symbol: %w", err)
 		}
@@ -1104,7 +1107,7 @@ func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 
 func (s *Storage) GetAllSymbols() ([]SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols
 		ORDER BY file_path, line
 	`
@@ -1117,18 +1120,7 @@ func (s *Storage) GetAllSymbols() ([]SymbolInfo, error) {
 
 	var symbols []SymbolInfo
 	for rows.Next() {
-		var symbol SymbolInfo
-		err := rows.Scan(
-			&symbol.ID,
-			&symbol.Name,
-			&symbol.Kind,
-			&symbol.FilePath,
-			&symbol.Line,
-			&symbol.Col,
-			&symbol.EndLine,
-			&symbol.EndCol,
-			&symbol.ParentName,
-		)
+		symbol, err := scanSymbol(rows)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan symbol: %w", err)
 		}

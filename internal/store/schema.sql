@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS symbols (
     end_line INTEGER,
     end_col INTEGER,
     parent_name TEXT,         -- For methods and properties
+    return_type TEXT NOT NULL DEFAULT '',
+    declared_type TEXT NOT NULL DEFAULT '',
     UNIQUE(name, kind, file_path, line, col)
 );
 
