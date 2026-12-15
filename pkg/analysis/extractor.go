@@ -29,12 +29,14 @@ const (
 )
 
 type Symbol struct {
-	Name       string
-	Kind       SymbolKind
-	ParentName string
-	Interfaces []string
-	Range      Range
-	FilePath   string
+	Name         string
+	Kind         SymbolKind
+	ParentName   string
+	Interfaces   []string
+	Range        Range
+	FilePath     string
+	ReturnType   Type
+	DeclaredType Type
 }
 
 func IsOffsetInsideUseDeclaration(content []byte, offset int) bool {
@@ -1258,6 +1260,8 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			ReturnType: signatureReturnType(
+				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
 		}
 
 	case "class_name":
@@ -1333,6 +1337,12 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
 		fullName := className + "::" + content
 
+		returnType := signatureReturnType(
+			enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className)
+		if returnType.IsUnknown() && content == "__construct" && className != "" {
+			returnType = Type{Union: []Conjunct{{Members: []NamedType{{Name: className}}}}}
+		}
+
 		return &Symbol{
 			Name:       fullName,
 			Kind:       SymbolKindMethod,
@@ -1340,6 +1350,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			ReturnType: returnType,
 		}
 
 	case "property_name":
@@ -1353,6 +1364,9 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			DeclaredType: signatureDeclaredType(
+				enclosingDeclaration(&c.Node, "property_declaration", "property_promotion_parameter"),
+				doc, nsInfo, className),
 		}
 
 	case "usage":
