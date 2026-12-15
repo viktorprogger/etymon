@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 
 	"github.com/viktorprogger/php-etymon/internal/logger"
@@ -356,6 +357,135 @@ func traitMethodExcluded(adaptations []TraitAdaptation, trait, method string) bo
 		}
 	}
 	return false
+}
+
+func splitMemberName(name string) (string, string) {
+	if idx := strings.Index(name, "::"); idx >= 0 {
+		return name[:idx], name[idx+2:]
+	}
+	return "", name
+}
+
+// memberTypeClosure returns class plus every ancestor and descendant. Member
+// references may be stored under any of them, depending on the receiver's
+// static type.
+func (s *Storage) memberTypeClosure(class string) ([]string, error) {
+	ancestors, err := s.FindAncestors(class)
+	if err != nil {
+		return nil, err
+	}
+	descendants, err := s.FindDescendants(class)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]bool, len(ancestors)+len(descendants))
+	out := make([]string, 0, len(ancestors)+len(descendants))
+	add := func(names []string) {
+		for _, name := range names {
+			key := strings.ToLower(name)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, name)
+		}
+	}
+	add(ancestors)
+	add(descendants)
+	return out, nil
+}
+
+// FindAllReferences returns unique usage positions for name. Member names
+// expand across ancestors and descendants so an override or a parent call is
+// counted once; class-like names keep FindReferences behavior.
+func (s *Storage) FindAllReferences(name string) ([]UsageInfo, error) {
+	normalized := strings.TrimPrefix(strings.TrimSpace(name), "\\")
+	if !strings.Contains(normalized, "::") {
+		return s.FindReferences(normalized)
+	}
+
+	class, member := splitMemberName(normalized)
+	member = strings.TrimPrefix(member, "$")
+	if class == "" || member == "" {
+		return nil, nil
+	}
+
+	types, err := s.memberTypeClosure(class)
+	if err != nil {
+		return nil, err
+	}
+	if len(types) == 0 {
+		return nil, nil
+	}
+
+	args := make([]any, 0, len(types))
+	placeholders := make([]string, 0, len(types))
+	for _, typ := range types {
+		args = append(args, typ+"::"+member)
+		placeholders = append(placeholders, "?")
+	}
+	where := "symbol_name IN (" + strings.Join(placeholders, ",") + ")"
+	if s.isMethodSymbol(normalized) {
+		lowered := make([]string, len(types))
+		for i := range types {
+			lowered[i] = "lower(?)"
+		}
+		where = "lower(symbol_name) IN (" + strings.Join(lowered, ",") + ")"
+	}
+
+	query := `
+		SELECT symbol_name, file_path, line, col, end_line, end_col
+		FROM usages
+		WHERE ` + where + `
+		ORDER BY file_path, line, col, end_line, end_col, symbol_name
+	`
+	rows, err := s.db.Query(query, args...) //nolint:gosec // placeholders are generated internally
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seen := make(map[string]bool)
+	var out []UsageInfo
+	for rows.Next() {
+		var info UsageInfo
+		if err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol); err != nil {
+			return nil, err
+		}
+		key := fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%d", info.FilePath, info.Line, info.Col, info.EndLine, info.EndCol)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, info)
+	}
+	return out, rows.Err()
+}
+
+// FindMemberDefinition returns the declaration a member usage points at,
+// preferring the nearest ancestor (own class, traits, parent, interfaces).
+func (s *Storage) FindMemberDefinition(class, member string) (*SymbolInfo, error) {
+	member = strings.TrimPrefix(member, "$")
+	if class == "" || member == "" {
+		return nil, nil
+	}
+
+	info, ok, err := s.lookupMember(class, member, analysis.SymbolKindMethod, true)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return &info, nil
+	}
+	info, ok, err = s.lookupMember(class, member, analysis.SymbolKindProperty, false)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return &info, nil
+	}
+	return nil, nil
 }
 
 func (s *Storage) lookupMember(class, member string, kind analysis.SymbolKind, caseInsensitive bool) (SymbolInfo, bool, error) {

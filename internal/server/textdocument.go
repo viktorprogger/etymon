@@ -170,7 +170,7 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 	}
 	s.waitForDependentsOfSymbol(idx, symbol.Name)
 
-	references, err := idx.FindReferences(symbol.Name)
+	references, err := idx.FindAllReferences(symbol.Name)
 	if err != nil {
 		logger.Debug("failed to find references", "error", err)
 		return nil, nil

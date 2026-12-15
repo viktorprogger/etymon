@@ -1244,6 +1244,16 @@ func (i *Indexer) FindReferences(symbolName string) ([]store.UsageInfo, error) {
 	return i.storage.FindReferences(symbolName)
 }
 
+// FindAllReferences expands member references across ancestors and descendants.
+func (i *Indexer) FindAllReferences(symbolName string) ([]store.UsageInfo, error) {
+	return i.storage.FindAllReferences(symbolName)
+}
+
+// FindMemberDefinition returns the declaration a member usage points at.
+func (i *Indexer) FindMemberDefinition(class, member string) (*store.SymbolInfo, error) {
+	return i.storage.FindMemberDefinition(class, member)
+}
+
 func (i *Indexer) FindImplementations(interfaceName string) ([]store.SymbolInfo, error) {
 	return i.storage.FindImplementations(interfaceName)
 }
@@ -1293,6 +1303,14 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)
 	if err == nil && usageSymbol != nil {
 		logger.Debug("found usage symbol", "symbolName", usageSymbol.SymbolName)
+		// Member usages point at a method or property declaration, which is
+		// not a class-like symbol and needs the member-aware lookup.
+		if class, member, ok := splitMemberName(usageSymbol.SymbolName); ok {
+			def, err := i.storage.FindMemberDefinition(class, member)
+			if err == nil && def != nil {
+				return def, nil
+			}
+		}
 		// Found a usage, now get the definition
 		def, err := i.storage.FindDefinition(usageSymbol.SymbolName)
 		if err == nil && def != nil {
@@ -1333,6 +1351,13 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 func (i *Indexer) getUsageAtPosition(filePath string, line, column int) (*store.UsageInfo, error) {
 	// LSP coordinates are 0-based; DB stores 1-based
 	return i.storage.FindUsageAtPosition(filePath, line+1, column+1)
+}
+
+func splitMemberName(name string) (string, string, bool) {
+	if idx := strings.Index(name, "::"); idx >= 0 {
+		return name[:idx], name[idx+2:], true
+	}
+	return "", name, false
 }
 
 func abs(x int) int {

@@ -99,7 +99,7 @@ SQLite-based persistent storage for symbols and relationships.
 
 **Schema**:
 - `symbols`: Symbol definitions with positions, return types, and declared property types
-- `usages`: Symbol references (bare names or validated `FQCN::member` names)
+- `usages`: Symbol references (bare names or validated `FQCN::member` names), guarded by a unique positional index `(file_path, line, col, end_line, end_col, symbol_name)`
 - `inheritance`: Class inheritance relationships
 - `implementations`: Interface implementations
 - `trait_uses`: Class/trait membership created by trait use declarations
@@ -116,6 +116,10 @@ SQLite-based persistent storage for symbols and relationships.
   re-extracts the file, resolves receivers first from local scope and then
   through the index (ancestors over inheritance, implementations, and trait
   use), and replaces the file's usage rows in one transaction.
+- Navigation reads the same `usages` index: position lookup uses the indexed file/line
+  range and picks the smallest enclosing range; `FindAllReferences` expands a member
+  across ancestors and descendants; member usages resolve to their declaration through
+  `FindMemberDefinition`.
 - A usage becomes `FQCN::member` only when the receiver resolves to exactly one
   candidate class and the member exists there. Ambiguous or unknown receivers
   keep the bare name, so no usage is bound to an unrelated symbol.

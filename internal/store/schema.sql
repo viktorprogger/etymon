@@ -46,7 +46,7 @@ CREATE INDEX IF NOT EXISTS idx_implementations_interface ON implementations(inte
 CREATE INDEX IF NOT EXISTS idx_implementations_class ON implementations(class_name);
 CREATE INDEX IF NOT EXISTS idx_usages_symbol ON usages(symbol_name);
 CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path);
-CREATE INDEX IF NOT EXISTS idx_usages_file_pos ON usages(file_path, line, col, end_line, end_col);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usages_position ON usages(file_path, line, col, end_line, end_col, symbol_name);
 
 CREATE TABLE IF NOT EXISTS file_state (
     file_path TEXT PRIMARY KEY,

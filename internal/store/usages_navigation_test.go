@@ -1,0 +1,259 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
+)
+
+func usageSymbol(name string, startLine, startCol, endLine, endCol int) analysis.Symbol {
+	return analysis.Symbol{
+		Name: name,
+		Kind: analysis.SymbolKindUsage,
+		Range: analysis.Range{
+			StartPoint: analysis.Point{Row: startLine, Column: startCol},
+			EndPoint:   analysis.Point{Row: endLine, Column: endCol},
+		},
+	}
+}
+
+func newNavigationStorage(t *testing.T) *Storage {
+	t.Helper()
+	storage, err := NewStorage(filepath.Join(t.TempDir(), "nav.db"))
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	t.Cleanup(func() { storage.Close() })
+	return storage
+}
+
+func TestUsagePositionUniqueKeepsUnionSymbols(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	symbols := []analysis.Symbol{
+		usageSymbol("App\\A::m", 0, 0, 0, 5),
+		usageSymbol("App\\A::m", 0, 0, 0, 5),
+		usageSymbol("App\\B::m", 0, 0, 0, 5),
+	}
+	if err := storage.ReplaceFileUsages("/x.php", symbols); err != nil {
+		t.Fatalf("ReplaceFileUsages failed: %v", err)
+	}
+
+	usages, err := storage.FindUsagesByFile("/x.php")
+	if err != nil {
+		t.Fatalf("FindUsagesByFile failed: %v", err)
+	}
+	if len(usages) != 2 {
+		t.Fatalf("expected duplicate collapsed and union kept, got %+v", usages)
+	}
+	names := map[string]bool{}
+	for _, u := range usages {
+		names[u.SymbolName] = true
+	}
+	if !names["App\\A::m"] || !names["App\\B::m"] {
+		t.Fatalf("union symbols missing: %+v", usages)
+	}
+}
+
+func TestFindUsageAtPositionMultiLineAndNested(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	if err := storage.ReplaceFileUsages("/x.php", []analysis.Symbol{
+		usageSymbol("Outer", 0, 0, 0, 20),
+		usageSymbol("Inner", 0, 5, 0, 10),
+		usageSymbol("Multi", 1, 10, 3, 5),
+	}); err != nil {
+		t.Fatalf("ReplaceFileUsages failed: %v", err)
+	}
+
+	at := func(line, col int) string {
+		t.Helper()
+		u, err := storage.FindUsageAtPosition("/x.php", line, col)
+		if err != nil {
+			t.Fatalf("FindUsageAtPosition(%d,%d) failed: %v", line, col, err)
+		}
+		if u == nil {
+			return ""
+		}
+		return u.SymbolName
+	}
+
+	// Nested ranges: the smallest enclosing range wins.
+	if got := at(1, 7); got != "Inner" {
+		t.Errorf("nested position = %q, want Inner", got)
+	}
+	// Multi-line boundaries (1-based lines).
+	if got := at(2, 11); got != "Multi" {
+		t.Errorf("first line = %q, want Multi", got)
+	}
+	if got := at(3, 0); got != "Multi" {
+		t.Errorf("middle line = %q, want Multi", got)
+	}
+	if got := at(4, 5); got != "Multi" {
+		t.Errorf("last line = %q, want Multi", got)
+	}
+	if got := at(4, 6); got != "" {
+		t.Errorf("past last column = %q, want none", got)
+	}
+	if got := at(5, 0); got != "" {
+		t.Errorf("past last line = %q, want none", got)
+	}
+}
+
+func TestFindReferencesMemberMatching(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	if err := storage.IndexSymbols([]analysis.Symbol{
+		testSymbol("App\\A", analysis.SymbolKindClass, "", 0),
+		testSymbol("App\\B", analysis.SymbolKindClass, "", 1),
+		{Name: "App\\A::m", Kind: analysis.SymbolKindMethod, ParentName: "App\\A", FilePath: "/a.php"},
+		{Name: "App\\B::m", Kind: analysis.SymbolKindMethod, ParentName: "App\\B", FilePath: "/b.php"},
+		{Name: "App\\A::$prop", Kind: analysis.SymbolKindProperty, ParentName: "App\\A", FilePath: "/a.php"},
+	}); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+	if err := storage.ReplaceFileUsages("/x.php", []analysis.Symbol{
+		usageSymbol("App\\A::m", 0, 0, 0, 5),
+		usageSymbol("m", 1, 0, 1, 1),
+		usageSymbol("App\\A::prop", 2, 0, 2, 5),
+	}); err != nil {
+		t.Fatalf("ReplaceFileUsages failed: %v", err)
+	}
+
+	refs, err := storage.FindReferences("App\\A::m")
+	if err != nil {
+		t.Fatalf("FindReferences failed: %v", err)
+	}
+	if len(refs) != 1 || refs[0].SymbolName != "App\\A::m" {
+		t.Fatalf("member references must not match bare names: %+v", refs)
+	}
+
+	refs, err = storage.FindReferences("app\\a::M")
+	if err != nil {
+		t.Fatalf("FindReferences failed: %v", err)
+	}
+	if len(refs) != 1 || refs[0].SymbolName != "App\\A::m" {
+		t.Fatalf("method references must be case-insensitive: %+v", refs)
+	}
+
+	refs, err = storage.FindReferences("App\\A::PROP")
+	if err != nil {
+		t.Fatalf("FindReferences failed: %v", err)
+	}
+	if len(refs) != 0 {
+		t.Fatalf("property references must be case-sensitive: %+v", refs)
+	}
+}
+
+func TestFindReferencesClassKeepsShortName(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	if err := storage.ReplaceFileUsages("/x.php", []analysis.Symbol{
+		usageSymbol("App\\Foo", 0, 0, 0, 5),
+		usageSymbol("Foo", 1, 0, 1, 3),
+	}); err != nil {
+		t.Fatalf("ReplaceFileUsages failed: %v", err)
+	}
+
+	refs, err := storage.FindReferences("App\\Foo")
+	if err != nil {
+		t.Fatalf("FindReferences failed: %v", err)
+	}
+	if len(refs) != 2 {
+		t.Fatalf("class references keep short-name compatibility: %+v", refs)
+	}
+}
+
+func TestFindAllReferencesExpandsAncestorsAndDescendants(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	if err := storage.IndexSymbols([]analysis.Symbol{
+		testSymbol("App\\I", analysis.SymbolKindInterface, "", 0),
+		testSymbol("App\\Impl", analysis.SymbolKindClass, "", 1),
+		{Name: "App\\Impl", Kind: analysis.SymbolKindClass, ParentName: "", FilePath: "/impl.php", Interfaces: []string{"App\\I"}},
+		{Name: "App\\I::save", Kind: analysis.SymbolKindMethod, ParentName: "App\\I", FilePath: "/i.php"},
+		{Name: "App\\Impl::save", Kind: analysis.SymbolKindMethod, ParentName: "App\\Impl", FilePath: "/impl.php"},
+	}); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+	if err := storage.ReplaceFileUsages("/x.php", []analysis.Symbol{
+		usageSymbol("App\\I::save", 0, 0, 0, 5),
+		usageSymbol("App\\Impl::save", 1, 0, 1, 5),
+	}); err != nil {
+		t.Fatalf("ReplaceFileUsages failed: %v", err)
+	}
+
+	for _, name := range []string{"App\\I::save", "App\\Impl::save"} {
+		refs, err := storage.FindAllReferences(name)
+		if err != nil {
+			t.Fatalf("FindAllReferences(%s) failed: %v", name, err)
+		}
+		if len(refs) != 2 {
+			t.Fatalf("FindAllReferences(%s) = %+v, want both interface and implementation", name, refs)
+		}
+	}
+}
+
+func TestFindAllReferencesDedupesDiamond(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	if err := storage.IndexSymbols([]analysis.Symbol{
+		testSymbol("App\\Base", analysis.SymbolKindClass, "", 0),
+		testSymbol("App\\Left", analysis.SymbolKindClass, "App\\Base", 1),
+		testSymbol("App\\Right", analysis.SymbolKindClass, "App\\Base", 2),
+		{Name: "App\\Leaf", Kind: analysis.SymbolKindClass, FilePath: "/leaf.php", Interfaces: []string{"App\\Left", "App\\Right"}},
+		{Name: "App\\Base::run", Kind: analysis.SymbolKindMethod, ParentName: "App\\Base", FilePath: "/base.php"},
+	}); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+	if err := storage.ReplaceFileUsages("/x.php", []analysis.Symbol{
+		usageSymbol("App\\Leaf::run", 0, 0, 0, 5),
+	}); err != nil {
+		t.Fatalf("ReplaceFileUsages failed: %v", err)
+	}
+
+	refs, err := storage.FindAllReferences("App\\Base::run")
+	if err != nil {
+		t.Fatalf("FindAllReferences failed: %v", err)
+	}
+	if len(refs) != 1 {
+		t.Fatalf("diamond expansion must dedupe by position: %+v", refs)
+	}
+}
+
+func TestFindMemberDefinitionPrefersNearest(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	c := testSymbol("App\\C", analysis.SymbolKindClass, "App\\P", 0)
+	c.Interfaces = []string{"App\\I"}
+	if err := storage.IndexSymbols([]analysis.Symbol{
+		c,
+		testSymbol("App\\P", analysis.SymbolKindClass, "", 1),
+		testSymbol("App\\I", analysis.SymbolKindInterface, "", 2),
+		testSymbol("App\\T", analysis.SymbolKindTrait, "", 3),
+		{Name: "App\\C", Kind: analysis.SymbolKindTraitUse, ParentName: "App\\T", FilePath: "/c.php"},
+		{Name: "App\\C::own", Kind: analysis.SymbolKindMethod, ParentName: "App\\C", FilePath: "/c.php"},
+		{Name: "App\\P::inherited", Kind: analysis.SymbolKindMethod, ParentName: "App\\P", FilePath: "/p.php"},
+		{Name: "App\\I::contract", Kind: analysis.SymbolKindMethod, ParentName: "App\\I", FilePath: "/i.php"},
+		{Name: "App\\T::fromTrait", Kind: analysis.SymbolKindMethod, ParentName: "App\\T", FilePath: "/t.php"},
+	}); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+
+	cases := map[string]string{
+		"own":       "App\\C::own",
+		"inherited": "App\\P::inherited",
+		"contract":  "App\\I::contract",
+		"fromTrait": "App\\T::fromTrait",
+	}
+	for member, want := range cases {
+		info, err := storage.FindMemberDefinition("App\\C", member)
+		if err != nil {
+			t.Fatalf("FindMemberDefinition(%s) failed: %v", member, err)
+		}
+		if info == nil || info.Name != want {
+			t.Fatalf("FindMemberDefinition(%s) = %+v, want %s", member, info, want)
+		}
+	}
+}

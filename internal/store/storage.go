@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 10
+const IndexFormatVersion = 11
 
 //go:embed schema.sql
 var schemaSQL string
@@ -297,7 +297,7 @@ func (s *Storage) DropIndexes() error {
 	indexes := []string{
 		"idx_symbols_name", "idx_symbols_kind", "idx_symbols_file",
 		"idx_parent", "idx_child", "idx_implementations_interface", "idx_implementations_class",
-		"idx_usages_symbol", "idx_usages_file", "idx_usages_file_pos", "idx_file_state_path",
+		"idx_usages_symbol", "idx_usages_file", "idx_usages_position", "idx_file_state_path",
 	}
 	for _, idx := range indexes {
 		if _, err := s.db.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
@@ -586,7 +586,7 @@ func (s *Storage) CreateIndexes() error {
 		"CREATE INDEX IF NOT EXISTS idx_implementations_class ON implementations(class_name)",
 		"CREATE INDEX IF NOT EXISTS idx_usages_symbol ON usages(symbol_name)",
 		"CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)",
-		"CREATE INDEX IF NOT EXISTS idx_usages_file_pos ON usages(file_path, line, col, end_line, end_col)",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_usages_position ON usages(file_path, line, col, end_line, end_col, symbol_name)",
 		"CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path)",
 		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn)",
 		"CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name)",
@@ -931,22 +931,41 @@ func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 
 func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 	normalized := strings.TrimPrefix(strings.TrimSpace(symbolName), "\\")
+	if normalized == "" {
+		return nil, nil
+	}
 	withLeading := "\\" + normalized
 
-	// Extract short name for search
+	if strings.Contains(normalized, "::") {
+		// Member references never fall back to a short name: that could bind a
+		// bare usage in an unrelated class (FR-E7).
+		if s.isMethodSymbol(normalized) {
+			return s.queryReferences(
+				"lower(symbol_name) IN (lower(?), lower(?)) ORDER BY file_path, line, col",
+				normalized, withLeading)
+		}
+		return s.queryReferences(
+			"symbol_name IN (?, ?) ORDER BY file_path, line, col",
+			normalized, withLeading)
+	}
+
+	// Class-like references keep the historical exact + leading-backslash +
+	// short-name behavior, compared case-insensitively.
 	shortName := normalized
 	if lastBackslash := strings.LastIndex(normalized, "\\"); lastBackslash >= 0 {
 		shortName = normalized[lastBackslash+1:]
 	}
+	return s.queryReferences(
+		"lower(symbol_name) IN (lower(?), lower(?), lower(?)) ORDER BY file_path, line, col",
+		normalized, withLeading, shortName)
+}
 
+func (s *Storage) queryReferences(where string, args ...any) ([]UsageInfo, error) {
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
-		WHERE symbol_name = ? OR symbol_name = ? OR symbol_name = ?
-		ORDER BY file_path, line
-	`
-
-	rows, err := s.db.Query(query, normalized, withLeading, shortName)
+		WHERE ` + where
+	rows, err := s.db.Query(query, args...) //nolint:gosec // where is an internal constant
 	if err != nil {
 		return nil, err
 	}
@@ -955,14 +974,24 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 	var references []UsageInfo
 	for rows.Next() {
 		var info UsageInfo
-		err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol)
-		if err != nil {
+		if err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol); err != nil {
 			return nil, err
 		}
 		references = append(references, info)
 	}
+	return references, rows.Err()
+}
 
-	return references, nil
+// isMethodSymbol reports whether a fully qualified member name belongs to a
+// method declaration. It distinguishes method (case-insensitive) from property
+// (case-sensitive) usage matching.
+func (s *Storage) isMethodSymbol(memberName string) bool {
+	var one int
+	err := s.db.QueryRow(
+		"SELECT 1 FROM symbols WHERE kind = 'method' AND lower(name) = lower(?) LIMIT 1",
+		memberName,
+	).Scan(&one)
+	return err == nil
 }
 
 // FindUsageAtPosition finds the usage record at the given 1-based (line, col) position.
@@ -971,10 +1000,10 @@ func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInf
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
-		WHERE file_path = ?
-		ORDER BY line, col
+		WHERE file_path = ? AND line <= ? AND end_line >= ?
+		ORDER BY (end_line - line) ASC, (end_col - col) ASC, symbol_name ASC
 	`
-	rows, err := s.db.Query(query, filePath)
+	rows, err := s.db.Query(query, filePath, line, line)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query usages: %w", err)
 	}
@@ -1330,7 +1359,8 @@ func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) 
 		if symbol.Kind != analysis.SymbolKindUsage {
 			continue
 		}
-		key := fmt.Sprintf("%d:%d:%d:%d",
+		key := fmt.Sprintf("%s:%d:%d:%d:%d",
+			symbol.Name,
 			symbol.Range.StartPoint.Row, symbol.Range.StartPoint.Column,
 			symbol.Range.EndPoint.Row, symbol.Range.EndPoint.Column)
 		if seen[key] {
