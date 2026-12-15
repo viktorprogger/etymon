@@ -112,6 +112,15 @@ func (l *Lookup) TemplateArgsOf(symbolName string) string {
 	return info.TemplateArgs
 }
 
+// ParamTypesOf returns a symbol's encoded formal parameter types.
+func (l *Lookup) ParamTypesOf(symbolName string) string {
+	info, err := l.storage.FindSymbolByName(symbolName)
+	if err != nil || info == nil {
+		return ""
+	}
+	return info.ParamTypes
+}
+
 // Ancestors returns class and every ancestor through inheritance,
 // implementations, and trait use. It adapts the optional analysis interface
 // used for generic Traversable checks.

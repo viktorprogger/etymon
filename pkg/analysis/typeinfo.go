@@ -119,6 +119,37 @@ type TemplateParams []TemplateParam
 // TemplateBindings maps template names to concrete types.
 type TemplateBindings map[string]Type
 
+// CallParam is one formal parameter's name and declared type.
+type CallParam struct {
+	Name string
+	Type Type
+}
+
+// ParseCallParams decodes the "$name=Type;..." parameter encoding.
+func ParseCallParams(text string) []CallParam {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	var out []CallParam
+	for _, part := range strings.Split(text, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, typText := part, ""
+		if idx := strings.Index(part, "="); idx >= 0 {
+			name = strings.TrimSpace(part[:idx])
+			typText = strings.TrimSpace(part[idx+1:])
+		}
+		if name == "" {
+			continue
+		}
+		out = append(out, CallParam{Name: name, Type: ParseCanonicalType(typText)})
+	}
+	return out
+}
+
 // MaxTemplateDepth bounds recursive template substitution.
 const MaxTemplateDepth = 8
 
@@ -404,7 +435,13 @@ func ParseTypeExprWithTemplates(text string, ns *NamespaceInfo, selfClass string
 // returns the number of bytes consumed. Used for PHPDoc tag values such as
 // "@var Foo $x" or "@return Bar description".
 func ParseTypePrefix(text string, ns *NamespaceInfo, selfClass string) (Type, int) {
-	p := &typeParser{src: text, ns: ns, selfClass: selfClass}
+	return ParseTypePrefixWithTemplates(text, ns, selfClass, nil)
+}
+
+// ParseTypePrefixWithTemplates is ParseTypePrefix with declared template names
+// preserved.
+func ParseTypePrefixWithTemplates(text string, ns *NamespaceInfo, selfClass string, templates map[string]bool) (Type, int) {
+	p := &typeParser{src: text, ns: ns, selfClass: selfClass, templates: templates}
 	t, end := p.parseUnion()
 	return normalizeType(t), end
 }

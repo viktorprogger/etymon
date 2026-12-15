@@ -363,3 +363,95 @@ func TestAncestorBindingsPropagatesTemplateArgs(t *testing.T) {
 		t.Fatalf("template_args binding = %q, want App\\Foo", got)
 	}
 }
+
+func TestBindCallTemplates(t *testing.T) {
+	templates := TemplateParams{{Name: "T"}, {Name: "K"}}
+
+	bindings := bindCallTemplates(templates, ParseCallParams("$x=T"), []callArg{{Type: ParseCanonicalType("App\\Foo")}})
+	if got := bindings["T"].String(); got != "App\\Foo" {
+		t.Fatalf("T = %q, want App\\Foo", got)
+	}
+
+	bindings = bindCallTemplates(templates, ParseCallParams("$x=array<T>"), []callArg{{Type: ParseCanonicalType("array<int,App\\Foo>")}})
+	if got := bindings["T"].String(); got != "App\\Foo" {
+		t.Fatalf("array shape T = %q, want App\\Foo", got)
+	}
+
+	bindings = bindCallTemplates(templates, ParseCallParams("$x=array<K,T>"), []callArg{{Type: ParseCanonicalType("array<string,App\\Foo>")}})
+	if got := bindings["K"].String(); got != "string" || bindings["T"].String() != "App\\Foo" {
+		t.Fatalf("keyed array bindings = %+v", bindings)
+	}
+
+	// A shape that does not match binds nothing.
+	bindings = bindCallTemplates(templates, ParseCallParams("$x=T"), []callArg{{Type: ParseCanonicalType("string")}})
+	if got := bindings["T"].String(); got != "string" {
+		t.Fatalf("scalar T = %q, want string", got)
+	}
+
+	// Repeated bindings union; an unknown branch makes the binding unknown.
+	bindings = bindCallTemplates(templates, ParseCallParams("$x=T;$y=T"), []callArg{
+		{Type: ParseCanonicalType("App\\Foo")},
+		{Type: ParseCanonicalType("App\\Bar")},
+	})
+	if got := bindings["T"].String(); got != "App\\Foo|App\\Bar" {
+		t.Fatalf("merged T = %q", got)
+	}
+}
+
+func TestResolveUsageTypesCallAndConstructorTemplates(t *testing.T) {
+	lookup := &fakeLookup{
+		methods: map[string]Type{
+			"app\\foo::m": namedClassType("void"),
+		},
+	}
+
+	src := []byte(`<?php
+namespace App;
+
+/**
+ * @template T
+ */
+class Box {
+    /** @param T $value */
+    public function __construct($value) {}
+    /** @return T */
+    public function get() {}
+}
+
+/**
+ * @template T
+ * @param T $value
+ * @return T
+ */
+function id($value) {}
+
+function run() {
+    $box = new Box(new Foo());
+    $box->get()->m();
+    id(new Foo())->m();
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "calltemplates.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	resolved := ResolveUsageTypes(doc, symbols, lookup)
+	gotResolved, _ := classifyUsages(resolved)
+
+	count := 0
+	for _, name := range gotResolved {
+		if name == "App\\Foo::m" {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected constructor and call template bindings, got %d in %v", count, gotResolved)
+	}
+}

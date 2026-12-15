@@ -50,6 +50,8 @@ type Symbol struct {
 	// @extends/@implements parent types for class-like symbols.
 	TemplateParams TemplateParams
 	TemplateArgs   string
+	// ParamTypes encodes formal parameters as "$name=Type;...".
+	ParamTypes string
 
 	// Trait adaptation metadata, used by SymbolKindTraitAlias.
 	MethodName string
@@ -1445,6 +1447,8 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			FilePath:   doc.Path,
 			ReturnType: signatureReturnType(
 				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
+			ParamTypes: signatureParamTypes(
+				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
 		}
 
 	case "class_name":
@@ -1550,6 +1554,8 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
 			ReturnType: returnType,
+			ParamTypes: signatureParamTypes(
+				enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className),
 		}
 
 	case "property_name":

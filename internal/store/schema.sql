@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS symbols (
     declared_type TEXT NOT NULL DEFAULT '',
     template_params TEXT NOT NULL DEFAULT '',
     template_args TEXT NOT NULL DEFAULT '',
+    param_types TEXT NOT NULL DEFAULT '',
     UNIQUE(name, kind, file_path, line, col)
 );
 

@@ -131,7 +131,9 @@ SQLite-based persistent storage for symbols and relationships.
 - Receiver generic arguments bind a class's template parameters before a member return type
   is substituted (`Collection<Foo>` makes `first(): T` return `Foo`). `@extends`/`@implements`
   arguments are stored in `symbols.template_args` and propagated through the ancestor graph,
-  so `class IntCollection extends Collection<Foo>` gives `first(): Foo` too. `class-string<T>`
+  so `class IntCollection extends Collection<Foo>` gives `first(): Foo` too. Constructor and
+  call argument shapes are matched against `symbols.param_types` to bind method and function
+  templates. `class-string<T>`
   receivers resolve `new $cls()` and `$cls::member()` to exactly `T`, never its descendants.
 - Generic arguments are interpreted for containers: `array`, `list`, `iterable`, and
   `class-string` expose element and key types; `foreach` targets and array access bind

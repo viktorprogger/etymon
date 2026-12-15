@@ -89,4 +89,64 @@ function run(IntCollection $collection) {
 	if !containsName(names, "App\\Foo::m") {
 		t.Fatalf("template argument from @extends not propagated: %v", names)
 	}
+
+	if err := idx.ReindexFile(caller); err != nil {
+		t.Fatalf("ReindexFile failed: %v", err)
+	}
+	incremental := usageNames(t, idx, caller)
+	if !reflect.DeepEqual(names, incremental) {
+		t.Fatalf("initial %v and incremental %v differ", names, incremental)
+	}
+}
+
+func TestCallAndConstructorTemplatesAcrossFiles(t *testing.T) {
+	dir := t.TempDir()
+
+	writePHPFile(t, dir, "Foo.php", `<?php
+namespace App;
+class Foo {
+    public function m(): void {}
+}
+`)
+	writePHPFile(t, dir, "Box.php", `<?php
+namespace App;
+/**
+ * @template T
+ */
+class Box {
+    /** @param T $value */
+    public function __construct($value) {}
+    /** @return T */
+    public function get() {}
+}
+`)
+	writePHPFile(t, dir, "id.php", `<?php
+namespace App;
+/**
+ * @template T
+ * @param T $value
+ * @return T
+ */
+function id($value) {}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function run() {
+    $box = new Box(new Foo());
+    $box->get()->m();
+    id(new Foo())->m();
+}
+`)
+
+	idx := newCrossFileIndexer(t, dir)
+	names := usageNames(t, idx, caller)
+	count := 0
+	for _, name := range names {
+		if name == "App\\Foo::m" {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected constructor and call template bindings across files, got %d in %v", count, names)
+	}
 }

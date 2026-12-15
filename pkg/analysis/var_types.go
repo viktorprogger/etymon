@@ -44,6 +44,12 @@ type templateArgsLookup interface {
 	TemplateArgsOf(symbolName string) string
 }
 
+// paramTypesLookup is an optional extension exposing a symbol's encoded
+// formal parameter types.
+type paramTypesLookup interface {
+	ParamTypesOf(symbolName string) string
+}
+
 type memberOwnerLookup interface {
 	MethodOwner(class, member string) (owner, declared string, ok bool)
 	PropertyOwner(class, property string) (string, bool)
@@ -60,16 +66,18 @@ type lookupResult struct {
 type ScopeTypes map[string]Type
 
 type methodSignature struct {
-	Class  string
-	Method string
-	Return Type
-	Params TemplateParams
+	Class      string
+	Method     string
+	Return     Type
+	Params     TemplateParams
+	ParamTypes string
 }
 
 type functionSignature struct {
-	Name   string
-	Return Type
-	Params TemplateParams
+	Name       string
+	Return     Type
+	Params     TemplateParams
+	ParamTypes string
 }
 
 type localResolver struct {
@@ -90,6 +98,7 @@ type localResolver struct {
 	classTemplateArgs map[string]string
 	templateCache     map[string]TemplateParams
 	templateArgsCache map[string]string
+	paramCache        map[string][]CallParam
 }
 
 // ResolveLocalUsageTypes rewrites usage symbol names that can be resolved from
@@ -134,6 +143,7 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 		classTemplateArgs: make(map[string]string),
 		templateCache:     make(map[string]TemplateParams),
 		templateArgsCache: make(map[string]string),
+		paramCache:        make(map[string][]CallParam),
 	}
 
 	for _, s := range symbols {
@@ -141,14 +151,14 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 		case SymbolKindMethod:
 			if s.ParentName != "" {
 				key := strings.ToLower(s.ParentName + "::" + shortMemberName(s.Name))
-				r.methods[key] = methodSignature{Class: s.ParentName, Method: shortMemberName(s.Name), Return: s.ReturnType, Params: s.TemplateParams}
+				r.methods[key] = methodSignature{Class: s.ParentName, Method: shortMemberName(s.Name), Return: s.ReturnType, Params: s.TemplateParams, ParamTypes: s.ParamTypes}
 			}
 		case SymbolKindProperty:
 			if s.ParentName != "" {
 				r.properties[s.ParentName+"::"+strings.TrimPrefix(shortMemberName(s.Name), "$")] = s.DeclaredType
 			}
 		case SymbolKindFunction:
-			r.functions[strings.ToLower(s.Name)] = functionSignature{Name: s.Name, Return: s.ReturnType, Params: s.TemplateParams}
+			r.functions[strings.ToLower(s.Name)] = functionSignature{Name: s.Name, Return: s.ReturnType, Params: s.TemplateParams, ParamTypes: s.ParamTypes}
 		case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
 			if len(s.TemplateParams) > 0 {
 				r.classTemplates[strings.ToLower(s.Name)] = s.TemplateParams
@@ -662,7 +672,10 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 			case "name", "qualified_name":
 				class := resolveQualifiedName(nodeText(ch, r.doc.Content), r.ns)
 				r.recordDep(class)
-				return namedClassType(class)
+				args := r.callArguments(argumentsNode(n))
+				constructorTemplates := append(append(TemplateParams{}, r.templateParamsOf(class)...), r.templateParamsOf(class+"::__construct")...)
+				bindings := bindCallTemplates(constructorTemplates, r.paramTypesOf(class+"::__construct"), args)
+				return r.genericClassType(class, bindings)
 			case "anonymous_class":
 				return Type{}
 			case "variable_name":
@@ -692,11 +705,26 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 			return Type{}
 		}
 		fnName := nodeText(nameNode, r.doc.Content)
-		if sig, ok := r.functions[strings.ToLower(fnName)]; ok {
-			return r.resolveMarkers(sig.Return, sig.Name)
+		args := r.callArguments(argumentsNode(n))
+		qualified := fnName
+		if r.ns != nil && r.ns.Namespace != "" && !strings.Contains(qualified, "\\") {
+			qualified = r.ns.Namespace + "\\" + fnName
 		}
-		if typ, ok := r.functionReturn(fnName); ok {
-			return typ
+		candidates := []string{qualified}
+		if qualified != fnName {
+			// PHP falls back to the global function when the namespaced one is
+			// not declared.
+			candidates = append(candidates, fnName)
+		}
+		for _, candidate := range candidates {
+			if sig, ok := r.functions[strings.ToLower(candidate)]; ok {
+				bindings := bindCallTemplates(sig.Params, r.paramTypesOf(sig.Name), args)
+				return r.resolveMarkers(sig.Return.Substitute(bindings), sig.Name)
+			}
+			if typ, ok := r.functionReturn(candidate); ok {
+				bindings := bindCallTemplates(r.templateParamsOf(candidate), r.paramTypesOf(candidate), args)
+				return typ.Substitute(bindings)
+			}
 		}
 		return Type{}
 	case "clone_expression":
@@ -762,14 +790,19 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 				continue
 			}
 			bindings := r.receiverBindings(named.Name, named.Args)
+			args := r.callArguments(argumentsNode(n))
 			if sig, ok := r.methods[strings.ToLower(named.Name+"::"+method)]; ok {
 				bindings = mergeTemplateBindings(bindings, r.ancestorBindings(named.Name, named.Args, sig.Class))
+				callTemplates := append(append(TemplateParams{}, r.templateParamsOf(sig.Class)...), sig.Params...)
+				bindings = mergeTemplateBindings(bindings, bindCallTemplates(callTemplates, r.paramTypesOf(sig.Class+"::"+method), args))
 				out = unionTypes(out, r.resolveMarkers(sig.Return.Substitute(bindings), sig.Class))
 				continue
 			}
 			if typ, ok := r.methodReturn(named.Name, method); ok {
 				if owner, _ := r.methodOwner(named.Name, method); owner != "" {
 					bindings = mergeTemplateBindings(bindings, r.ancestorBindings(named.Name, named.Args, owner))
+					callTemplates := append(append(TemplateParams{}, r.templateParamsOf(owner)...), r.templateParamsOf(owner+"::"+method)...)
+					bindings = mergeTemplateBindings(bindings, bindCallTemplates(callTemplates, r.paramTypesOf(owner+"::"+method), args))
 				}
 				out = unionTypes(out, typ.Substitute(bindings))
 			}
@@ -793,6 +826,24 @@ func (r *localResolver) receiverBindings(class string, args []Type) TemplateBind
 		bindings[param.Name] = args[i]
 	}
 	return bindings
+}
+
+// genericClassType renders C with one argument per bound template parameter.
+// If any parameter is unbound, it returns the plain class type.
+func (r *localResolver) genericClassType(class string, bindings TemplateBindings) Type {
+	params := r.templateParamsOf(class)
+	if len(params) == 0 || len(bindings) == 0 {
+		return namedClassType(class)
+	}
+	args := make([]Type, 0, len(params))
+	for _, param := range params {
+		bound, ok := bindings[param.Name]
+		if !ok || bound.IsUnknown() {
+			return namedClassType(class)
+		}
+		args = append(args, bound)
+	}
+	return Type{Union: []Conjunct{{Members: []NamedType{{Name: class, Args: args}}}}}
 }
 
 func (r *localResolver) templateParamsOf(symbolName string) TemplateParams {
@@ -828,6 +879,188 @@ func (r *localResolver) templateArgsOf(symbolName string) string {
 	}
 	r.templateArgsCache[key] = text
 	return text
+}
+
+// paramTypesOf returns a symbol's decoded formal parameters.
+func (r *localResolver) paramTypesOf(symbolName string) []CallParam {
+	key := strings.ToLower(symbolName)
+	if params, ok := r.paramCache[key]; ok {
+		return params
+	}
+	var encoded string
+	if idx := strings.Index(key, "::"); idx >= 0 {
+		if sig, ok := r.methods[key]; ok {
+			encoded = sig.ParamTypes
+		}
+	} else if sig, ok := r.functions[key]; ok {
+		encoded = sig.ParamTypes
+	}
+	if encoded == "" && r.lookup != nil {
+		if pl, ok := r.lookup.(paramTypesLookup); ok {
+			r.recordDep(symbolName)
+			encoded = pl.ParamTypesOf(symbolName)
+		}
+	}
+	params := ParseCallParams(encoded)
+	r.paramCache[key] = params
+	return params
+}
+
+// callArg is one argument at a call site.
+type callArg struct {
+	Name string // named-argument name, without "$"
+	Type Type
+}
+
+// callArguments reads argument expressions from an arguments node.
+func (r *localResolver) callArguments(argsNode *treesitter.Node) []callArg {
+	if argsNode == nil {
+		return nil
+	}
+	var out []callArg
+	for i := uint(0); i < argsNode.NamedChildCount(); i++ {
+		arg := argsNode.NamedChild(i)
+		if arg == nil || arg.Kind() != "argument" {
+			continue
+		}
+		item := callArg{}
+		var expr *treesitter.Node
+		for j := uint(0); j < arg.NamedChildCount(); j++ {
+			ch := arg.NamedChild(j)
+			if ch == nil {
+				continue
+			}
+			if ch.Kind() == "name" && item.Name == "" && j == 0 && arg.NamedChildCount() > 1 {
+				item.Name = strings.TrimPrefix(nodeText(ch, r.doc.Content), "$")
+				continue
+			}
+			expr = ch
+		}
+		if expr != nil {
+			item.Type = r.exprType(expr)
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func argumentsNode(n *treesitter.Node) *treesitter.Node {
+	if n == nil {
+		return nil
+	}
+	if args := n.ChildByFieldName("arguments"); args != nil {
+		return args
+	}
+	for i := uint(0); i < n.NamedChildCount(); i++ {
+		if ch := n.NamedChild(i); ch != nil && ch.Kind() == "arguments" {
+			return ch
+		}
+	}
+	return nil
+}
+
+// mergeTemplateBinding unions repeated bindings; an unknown branch makes the
+// whole binding unknown.
+func mergeTemplateBinding(bindings TemplateBindings, name string, typ Type) {
+	if typ.IsUnknown() {
+		bindings[name] = Type{}
+		return
+	}
+	if old, ok := bindings[name]; ok {
+		if old.IsUnknown() {
+			return
+		}
+		bindings[name] = unionTypes(old, typ)
+		return
+	}
+	bindings[name] = typ
+}
+
+// bindTemplateShape matches a declared parameter shape against an argument
+// type and records template bindings. It never guesses: shapes it does not
+// understand bind nothing.
+func bindTemplateShape(param, arg Type, declared map[string]bool, bindings TemplateBindings, depth int) {
+	if depth > MaxTemplateDepth || param.IsUnknown() || arg.IsUnknown() {
+		return
+	}
+	if len(param.Union) != 1 || len(param.Union[0].Members) != 1 {
+		return
+	}
+	pm := param.Union[0].Members[0]
+
+	if !pm.Builtin && len(pm.Args) == 0 && declared[pm.Name] {
+		mergeTemplateBinding(bindings, pm.Name, arg)
+		return
+	}
+
+	if pm.Builtin {
+		switch pm.Name {
+		case "array", "list", "iterable":
+			switch {
+			case len(pm.Args) == 1:
+				bindTemplateShape(pm.Args[0], arg.ElementType(), declared, bindings, depth+1)
+				return
+			case len(pm.Args) >= 2:
+				bindTemplateShape(pm.Args[0], arg.KeyType(), declared, bindings, depth+1)
+				bindTemplateShape(pm.Args[1], arg.ElementType(), declared, bindings, depth+1)
+				return
+			}
+		}
+	}
+
+	for _, conjunct := range arg.Union {
+		for _, am := range conjunct.Members {
+			if !strings.EqualFold(am.Name, pm.Name) {
+				continue
+			}
+			for i, parg := range pm.Args {
+				if i < len(am.Args) {
+					bindTemplateShape(parg, am.Args[i], declared, bindings, depth+1)
+				}
+			}
+		}
+	}
+}
+
+// bindCallTemplates binds method or function templates from call arguments.
+func bindCallTemplates(templates TemplateParams, params []CallParam, args []callArg) TemplateBindings {
+	if len(templates) == 0 || len(params) == 0 || len(args) == 0 {
+		return nil
+	}
+	declared := make(map[string]bool, len(templates))
+	for _, template := range templates {
+		declared[template.Name] = true
+	}
+
+	bindings := TemplateBindings{}
+	positional := 0
+	for _, arg := range args {
+		var param CallParam
+		if arg.Name != "" {
+			found := false
+			for _, p := range params {
+				if strings.EqualFold(strings.TrimPrefix(p.Name, "$"), arg.Name) {
+					param = p
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		} else {
+			if positional >= len(params) {
+				break
+			}
+			param = params[positional]
+			positional++
+		}
+		bindTemplateShape(param.Type, arg.Type, declared, bindings, 0)
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	return bindings
 }
 
 func bindingsKey(bindings TemplateBindings) string {
