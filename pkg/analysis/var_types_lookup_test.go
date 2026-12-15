@@ -331,3 +331,35 @@ function run(Holder $holder) {
 		}
 	}
 }
+
+func TestAncestorBindingsPropagatesTemplateArgs(t *testing.T) {
+	r := &localResolver{
+		lookup: &fakeLookup{
+			templates: map[string]TemplateParams{
+				"app\\collection": {{Name: "T"}},
+			},
+			ancestors: map[string][]string{
+				"app\\collection": {"App\\Collection", "App\\Traversable"},
+			},
+		},
+		classTemplates: map[string]TemplateParams{
+			"app\\intcollection": {{Name: "U"}},
+		},
+		classTemplateArgs: map[string]string{
+			"app\\intcollection": "App\\Collection<App\\Foo>",
+		},
+		templateCache:     map[string]TemplateParams{},
+		templateArgsCache: map[string]string{},
+	}
+
+	bindings := r.ancestorBindings("App\\IntCollection", nil, "App\\Collection")
+	if got := bindings["T"].String(); got != "App\\Foo" {
+		t.Fatalf("T = %q, want App\\Foo (bindings %+v)", got, bindings)
+	}
+
+	// Explicit receiver arguments win over template_args.
+	bindings = r.ancestorBindings("App\\IntCollection", []Type{ParseCanonicalType("App\\Bar")}, "App\\Collection")
+	if got := bindings["T"].String(); got != "App\\Foo" {
+		t.Fatalf("template_args binding = %q, want App\\Foo", got)
+	}
+}

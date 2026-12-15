@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"sort"
 	"strings"
 
 	treesitter "github.com/tree-sitter/go-tree-sitter"
@@ -35,6 +36,12 @@ type ancestorLookup interface {
 // parameters for a class or function/method symbol.
 type templateParamsLookup interface {
 	TemplateParamsOf(symbolName string) TemplateParams
+}
+
+// templateArgsLookup is an optional extension exposing @extends/@implements
+// parent types of a class-like symbol.
+type templateArgsLookup interface {
+	TemplateArgsOf(symbolName string) string
 }
 
 type memberOwnerLookup interface {
@@ -79,8 +86,10 @@ type localResolver struct {
 	deps       map[string]struct{}
 	// classTemplates holds template declarations from the current document;
 	// templateCache memoizes lookups for the rest.
-	classTemplates map[string]TemplateParams
-	templateCache  map[string]TemplateParams
+	classTemplates    map[string]TemplateParams
+	classTemplateArgs map[string]string
+	templateCache     map[string]TemplateParams
+	templateArgsCache map[string]string
 }
 
 // ResolveLocalUsageTypes rewrites usage symbol names that can be resolved from
@@ -111,18 +120,20 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 	}
 
 	r := &localResolver{
-		doc:            doc,
-		ns:             buildNamespaceInfoFromDoc(doc),
-		env:            ScopeTypes{},
-		methods:        make(map[string]methodSignature),
-		properties:     make(map[string]Type),
-		functions:      make(map[string]functionSignature),
-		fixes:          make(map[uint32]string),
-		lookup:         lookup,
-		cache:          make(map[string]lookupResult),
-		deps:           make(map[string]struct{}),
-		classTemplates: make(map[string]TemplateParams),
-		templateCache:  make(map[string]TemplateParams),
+		doc:               doc,
+		ns:                buildNamespaceInfoFromDoc(doc),
+		env:               ScopeTypes{},
+		methods:           make(map[string]methodSignature),
+		properties:        make(map[string]Type),
+		functions:         make(map[string]functionSignature),
+		fixes:             make(map[uint32]string),
+		lookup:            lookup,
+		cache:             make(map[string]lookupResult),
+		deps:              make(map[string]struct{}),
+		classTemplates:    make(map[string]TemplateParams),
+		classTemplateArgs: make(map[string]string),
+		templateCache:     make(map[string]TemplateParams),
+		templateArgsCache: make(map[string]string),
 	}
 
 	for _, s := range symbols {
@@ -141,6 +152,9 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 		case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
 			if len(s.TemplateParams) > 0 {
 				r.classTemplates[strings.ToLower(s.Name)] = s.TemplateParams
+			}
+			if s.TemplateArgs != "" {
+				r.classTemplateArgs[strings.ToLower(s.Name)] = s.TemplateArgs
 			}
 		}
 	}
@@ -749,10 +763,14 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 			}
 			bindings := r.receiverBindings(named.Name, named.Args)
 			if sig, ok := r.methods[strings.ToLower(named.Name+"::"+method)]; ok {
+				bindings = mergeTemplateBindings(bindings, r.ancestorBindings(named.Name, named.Args, sig.Class))
 				out = unionTypes(out, r.resolveMarkers(sig.Return.Substitute(bindings), sig.Class))
 				continue
 			}
 			if typ, ok := r.methodReturn(named.Name, method); ok {
+				if owner, _ := r.methodOwner(named.Name, method); owner != "" {
+					bindings = mergeTemplateBindings(bindings, r.ancestorBindings(named.Name, named.Args, owner))
+				}
 				out = unionTypes(out, typ.Substitute(bindings))
 			}
 		}
@@ -795,6 +813,114 @@ func (r *localResolver) templateParamsOf(symbolName string) TemplateParams {
 	return params
 }
 
+// templateArgsOf returns a class's canonical @extends/@implements parent types.
+func (r *localResolver) templateArgsOf(symbolName string) string {
+	key := strings.ToLower(symbolName)
+	if text, ok := r.templateArgsCache[key]; ok {
+		return text
+	}
+	text := r.classTemplateArgs[key]
+	if text == "" && r.lookup != nil {
+		if tl, ok := r.lookup.(templateArgsLookup); ok {
+			r.recordDep(symbolName)
+			text = tl.TemplateArgsOf(symbolName)
+		}
+	}
+	r.templateArgsCache[key] = text
+	return text
+}
+
+func bindingsKey(bindings TemplateBindings) string {
+	keys := make([]string, 0, len(bindings))
+	for k := range bindings {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+bindings[k].String())
+	}
+	return strings.Join(parts, ",")
+}
+
+func mergeTemplateBindings(base, derived TemplateBindings) TemplateBindings {
+	if len(derived) == 0 {
+		return base
+	}
+	out := make(TemplateBindings, len(base)+len(derived))
+	for k, v := range derived {
+		out[k] = v
+	}
+	for k, v := range base {
+		out[k] = v
+	}
+	return out
+}
+
+// ancestorBindings propagates receiver arguments through @extends/@implements
+// declarations until owner is reached. Explicit receiver arguments win.
+func (r *localResolver) ancestorBindings(class string, args []Type, owner string) TemplateBindings {
+	owner = strings.ToLower(owner)
+	if owner == "" {
+		return nil
+	}
+	type frame struct {
+		name     string
+		bindings TemplateBindings
+		depth    int
+	}
+	start := r.receiverBindings(class, args)
+	queue := []frame{{name: class, bindings: start}}
+	visited := make(map[string]bool)
+	result := TemplateBindings{}
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		if f.depth > MaxTemplateDepth {
+			continue
+		}
+		key := strings.ToLower(f.name) + "|" + bindingsKey(f.bindings)
+		if visited[key] {
+			continue
+		}
+		visited[key] = true
+		if strings.ToLower(f.name) == owner {
+			for k, v := range f.bindings {
+				result[k] = v
+			}
+		}
+		argsText := r.templateArgsOf(f.name)
+		if argsText == "" {
+			continue
+		}
+		for _, part := range strings.Split(argsText, ";") {
+			typ := ParseCanonicalType(part).Substitute(f.bindings)
+			for _, conjunct := range typ.Union {
+				for _, named := range conjunct.Members {
+					if named.Builtin || named.Name == "" {
+						continue
+					}
+					bindings := make(TemplateBindings, len(f.bindings))
+					for k, v := range f.bindings {
+						bindings[k] = v
+					}
+					params := r.templateParamsOf(named.Name)
+					for i, param := range params {
+						if i < len(named.Args) && !named.Args[i].IsUnknown() {
+							bindings[param.Name] = named.Args[i]
+						}
+					}
+					queue = append(queue, frame{name: named.Name, bindings: bindings, depth: f.depth + 1})
+				}
+			}
+		}
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
 func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
 	obj := n.ChildByFieldName("object")
 	nameNode := n.ChildByFieldName("name")
@@ -815,6 +941,9 @@ func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
 				continue
 			}
 			if typ, ok := r.propertyType(named.Name, prop); ok {
+				if owner := r.propertyOwner(named.Name, prop); owner != "" {
+					bindings = mergeTemplateBindings(bindings, r.ancestorBindings(named.Name, named.Args, owner))
+				}
 				out = unionTypes(out, typ.Substitute(bindings))
 			}
 		}
@@ -912,6 +1041,9 @@ func (r *localResolver) recordDep(name string) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return
+	}
+	if r.deps == nil {
+		r.deps = make(map[string]struct{})
 	}
 	r.deps[name] = struct{}{}
 }

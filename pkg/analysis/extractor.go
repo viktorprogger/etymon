@@ -46,8 +46,10 @@ type Symbol struct {
 	DeclaredType Type
 
 	// TemplateParams holds @template declarations attached to a class-like,
-	// function, or method symbol.
+	// function, or method symbol. TemplateArgs holds canonical
+	// @extends/@implements parent types for class-like symbols.
 	TemplateParams TemplateParams
+	TemplateArgs   string
 
 	// Trait adaptation metadata, used by SymbolKindTraitAlias.
 	MethodName string
@@ -1412,7 +1414,9 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 	switch symbol.Kind {
 	case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
 		if decl := enclosingDeclaration(&c.Node, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); decl != nil {
-			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+			comment := precedingDocComment(decl, doc)
+			symbol.TemplateParams = ExtractTemplateParams(comment)
+			symbol.TemplateArgs = ExtractTemplateArgs(comment, nsInfo, symbol.Name)
 		}
 	case SymbolKindFunction:
 		if decl := enclosingDeclaration(&c.Node, "function_definition"); decl != nil {

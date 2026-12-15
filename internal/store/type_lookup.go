@@ -102,6 +102,16 @@ func (l *Lookup) TemplateParamsOf(symbolName string) analysis.TemplateParams {
 	return analysis.ParseTemplateParams(info.TemplateParams)
 }
 
+// TemplateArgsOf returns the canonical @extends/@implements parent types of a
+// class-like symbol.
+func (l *Lookup) TemplateArgsOf(symbolName string) string {
+	info, err := l.storage.FindSymbolByName(symbolName)
+	if err != nil || info == nil {
+		return ""
+	}
+	return info.TemplateArgs
+}
+
 // Ancestors returns class and every ancestor through inheritance,
 // implementations, and trait use. It adapts the optional analysis interface
 // used for generic Traversable checks.

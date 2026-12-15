@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 13
+const IndexFormatVersion = 14
 
 //go:embed schema.sql
 var schemaSQL string
@@ -68,6 +68,7 @@ type SymbolInfo struct {
 	ReturnType     string
 	DeclaredType   string
 	TemplateParams string
+	TemplateArgs   string
 }
 
 type InheritanceInfo struct {
@@ -92,7 +93,7 @@ type UsageInfo struct {
 // symbolColumnList is the single source of truth for symbol column order. Every
 // SELECT and scan uses it through symbolColumns and scanSymbol so a schema change
 // cannot drift across queries.
-const symbolColumnList = "id, name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type, template_params"
+const symbolColumnList = "id, name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type, template_params, template_args"
 
 func symbolColumns(prefix string) string {
 	if prefix == "" {
@@ -114,7 +115,7 @@ func scanSymbol(sc rowScanner) (SymbolInfo, error) {
 	err := sc.Scan(
 		&info.ID, &info.Name, &info.Kind, &info.FilePath,
 		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
-		&info.ReturnType, &info.DeclaredType, &info.TemplateParams,
+		&info.ReturnType, &info.DeclaredType, &info.TemplateParams, &info.TemplateArgs,
 	)
 	return info, err
 }
@@ -718,7 +719,7 @@ func execBatchedInsert(tx *sql.Tx, prefix string, cols int, args []any) error {
 
 func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 	const (
-		symbolCols      = 11
+		symbolCols      = 12
 		usageCols       = 6
 		inheritanceCols = 2
 		implCols        = 2
@@ -727,7 +728,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		fileDepCols     = 2
 	)
 
-	symbolInsertPrefix := "INSERT OR REPLACE INTO symbols (name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type, template_params) VALUES "
+	symbolInsertPrefix := "INSERT OR REPLACE INTO symbols (name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type, template_params, template_args) VALUES "
 	usageInsertPrefix := "INSERT OR REPLACE INTO usages (symbol_name, file_path, line, col, end_line, end_col) VALUES "
 	inheritanceInsertPrefix := "INSERT OR REPLACE INTO inheritance (child_name, parent_name) VALUES "
 	implementationInsertPrefix := "INSERT OR REPLACE INTO implementations (class_name, interface_name) VALUES "
@@ -815,6 +816,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 				symbol.ReturnType.String(),
 				symbol.DeclaredType.String(),
 				symbol.TemplateParams.String(),
+				symbol.TemplateArgs,
 			)
 
 			if symbol.Kind == analysis.SymbolKindClass || symbol.Kind == analysis.SymbolKindInterface {

@@ -17,7 +17,7 @@ func signatureReturnType(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 	}
 	if comment := precedingDocComment(decl, doc); comment != "" {
 		if v := phpDocTagValue(comment, "@return"); v != "" {
-			return ParsePHPDocTypeTag(v, ns, selfClass)
+			return parseDocTypeWithTemplates(v, ns, selfClass, templateNamesFor(decl, doc))
 		}
 	}
 	return Type{}
@@ -34,10 +34,49 @@ func signatureDeclaredType(decl *treesitter.Node, doc *Document, ns *NamespaceIn
 	}
 	if comment := precedingDocComment(decl, doc); comment != "" {
 		if v := phpDocTagValue(comment, "@var"); v != "" {
-			return ParsePHPDocTypeTag(v, ns, selfClass)
+			return parseDocTypeWithTemplates(v, ns, selfClass, templateNamesFor(decl, doc))
 		}
 	}
 	return Type{}
+}
+
+// templateNamesFor collects template names declared on the declaration and on
+// its enclosing class-like, so PHPDoc types keep T instead of resolving it as
+// a class.
+func templateNamesFor(decl *treesitter.Node, doc *Document) map[string]bool {
+	names := make(map[string]bool)
+	add := func(comment string) {
+		for _, param := range ExtractTemplateParams(comment) {
+			names[param.Name] = true
+		}
+	}
+	add(precedingDocComment(decl, doc))
+	if classDecl := enclosingDeclaration(decl, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); classDecl != nil {
+		add(precedingDocComment(classDecl, doc))
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return names
+}
+
+// parseDocTypeWithTemplates parses a PHPDoc tag value while preserving
+// declared template names.
+func parseDocTypeWithTemplates(value string, ns *NamespaceInfo, selfClass string, templates map[string]bool) Type {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return Type{}
+	}
+	if strings.HasPrefix(value, "$") {
+		idx := strings.IndexAny(value, " \t")
+		if idx < 0 {
+			return Type{}
+		}
+		value = strings.TrimSpace(value[idx:])
+	}
+	p := &typeParser{src: value, ns: ns, selfClass: selfClass, templates: templates}
+	t, _ := p.parseUnion()
+	return normalizeType(t)
 }
 
 // enclosingDeclaration walks up from n and returns the first ancestor whose

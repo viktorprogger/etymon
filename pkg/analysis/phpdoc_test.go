@@ -208,3 +208,23 @@ func TestExtractTemplateParams(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractTemplateArgs(t *testing.T) {
+	ns := &NamespaceInfo{Namespace: "App"}
+	cases := []struct {
+		comment string
+		want    string
+	}{
+		{"/** @extends Collection<int> */", "App\\Collection<int>"},
+		{"/** @implements I<string> */", "App\\I<string>"},
+		{"/** @template T\n * @extends Base<T> */", "App\\Base<T>"},
+		{"/** @template-extends Collection<int> */", "App\\Collection<int>"},
+		{"/** @phpstan-implements I<int>\n * @psalm-extends Base<string> */", "App\\I<int>;App\\Base<string>"},
+		{"/** no template args */", ""},
+	}
+	for _, tc := range cases {
+		if got := ExtractTemplateArgs(tc.comment, ns, "App\\Child"); got != tc.want {
+			t.Errorf("ExtractTemplateArgs(%q) = %q, want %q", tc.comment, got, tc.want)
+		}
+	}
+}

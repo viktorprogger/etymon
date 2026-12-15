@@ -50,3 +50,43 @@ function run(Holder $holder) {
 		t.Fatalf("initial %v and incremental %v differ", initial, incremental)
 	}
 }
+
+func TestTemplateArgsPropagateThroughExtends(t *testing.T) {
+	dir := t.TempDir()
+
+	writePHPFile(t, dir, "Collection.php", `<?php
+namespace App;
+/**
+ * @template T
+ */
+class Collection {
+    /** @return T */
+    public function first() {}
+}
+`)
+	writePHPFile(t, dir, "Foo.php", `<?php
+namespace App;
+class Foo {
+    public function m(): void {}
+}
+`)
+	writePHPFile(t, dir, "IntCollection.php", `<?php
+namespace App;
+/**
+ * @extends Collection<Foo>
+ */
+class IntCollection extends Collection {}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function run(IntCollection $collection) {
+    $collection->first()->m();
+}
+`)
+
+	idx := newCrossFileIndexer(t, dir)
+	names := usageNames(t, idx, caller)
+	if !containsName(names, "App\\Foo::m") {
+		t.Fatalf("template argument from @extends not propagated: %v", names)
+	}
+}

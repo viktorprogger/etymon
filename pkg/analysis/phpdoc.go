@@ -182,6 +182,54 @@ func ExtractTemplateParams(comment string) TemplateParams {
 	return out
 }
 
+var templateArgsTags = []string{
+	"@extends", "@implements",
+	"@template-extends", "@template-implements",
+	"@phpstan-extends", "@phpstan-implements",
+	"@psalm-extends", "@psalm-implements",
+}
+
+// ExtractTemplateArgs parses @extends/@implements declarations into the
+// canonical ";"-separated form stored per class-like symbol. Declared template
+// names are preserved while the rest of each type resolves against ns.
+func ExtractTemplateArgs(comment string, ns *NamespaceInfo, selfClass string) string {
+	if strings.TrimSpace(comment) == "" {
+		return ""
+	}
+	params := ExtractTemplateParams(comment)
+	declared := make(map[string]bool, len(params))
+	for _, param := range params {
+		declared[param.Name] = true
+	}
+
+	var parts []string
+	for _, line := range strings.Split(comment, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "/**")
+		line = strings.TrimSuffix(line, "*/")
+		line = strings.TrimSpace(strings.TrimPrefix(line, "*"))
+		for _, tag := range templateArgsTags {
+			if !strings.HasPrefix(line, tag) {
+				continue
+			}
+			rest := line[len(tag):]
+			if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+				continue
+			}
+			rest = strings.TrimSpace(rest)
+			if rest == "" {
+				break
+			}
+			typ := ParseTypeExprWithTemplates(rest, ns, selfClass, declared)
+			if !typ.IsUnknown() {
+				parts = append(parts, typ.String())
+			}
+			break
+		}
+	}
+	return strings.Join(parts, ";")
+}
+
 func FindPhpDocEditsForSymbol(content []byte, oldFullName, newFullName string) []PhpDocEdit {
 	oldFullName = strings.TrimPrefix(strings.TrimSpace(oldFullName), "\\")
 	newFullName = strings.TrimPrefix(strings.TrimSpace(newFullName), "\\")
