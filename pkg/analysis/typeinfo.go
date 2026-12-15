@@ -1,0 +1,440 @@
+package analysis
+
+import (
+	"sort"
+	"strings"
+)
+
+// Type is a normalized PHP type expression. The zero value means unknown.
+//
+// A Type is a union of conjuncts; each conjunct is an intersection of named
+// types. Generic arguments are preserved even when a later stage is the one
+// that interprets them.
+type Type struct {
+	Union []Conjunct
+}
+
+// Conjunct is one union branch: an intersection of one or more named types.
+type Conjunct struct {
+	Members []NamedType
+}
+
+// NamedType is a single named type such as App\Foo, int, or Collection<Foo>.
+type NamedType struct {
+	// Name is a fully qualified class name or a lowercase builtin keyword.
+	Name string
+	// Args holds generic arguments parsed from the annotation.
+	Args []Type
+	// Builtin is true for PHP builtin and pseudo types (int, array, class-string, ...).
+	Builtin bool
+}
+
+var builtinTypes = map[string]struct{}{
+	"array": {}, "array-key": {}, "bool": {}, "boolean": {}, "callable": {},
+	"class-string": {}, "double": {}, "false": {}, "float": {}, "int": {},
+	"integer": {}, "iterable": {}, "list": {}, "mixed": {}, "never": {},
+	"non-empty-array": {}, "non-empty-string": {}, "null": {}, "numeric": {},
+	"object": {}, "resource": {}, "scalar": {}, "string": {}, "true": {},
+	"void": {},
+}
+
+// IsUnknown reports whether no type information is known.
+func (t Type) IsUnknown() bool {
+	return len(t.Union) == 0
+}
+
+// String renders the canonical text form stored in the index.
+func (t Type) String() string {
+	parts := make([]string, 0, len(t.Union))
+	for _, c := range t.Union {
+		members := make([]string, 0, len(c.Members))
+		for _, m := range c.Members {
+			s := m.Name
+			if len(m.Args) > 0 {
+				args := make([]string, len(m.Args))
+				for i, a := range m.Args {
+					args[i] = a.String()
+				}
+				s += "<" + strings.Join(args, ",") + ">"
+			}
+			members = append(members, s)
+		}
+		if len(members) > 0 {
+			parts = append(parts, strings.Join(members, "&"))
+		}
+	}
+	return strings.Join(parts, "|")
+}
+
+// Equal reports whether two types have the same canonical form.
+func (t Type) Equal(other Type) bool {
+	return t.String() == other.String()
+}
+
+// TopLevelClassNames returns the class names of the outermost named types,
+// excluding builtins, deduplicated and sorted.
+func (t Type) TopLevelClassNames() []string {
+	seen := make(map[string]struct{})
+	for _, c := range t.Union {
+		for _, m := range c.Members {
+			if m.Builtin || m.Name == "" || isTypeMarker(m.Name) {
+				continue
+			}
+			seen[m.Name] = struct{}{}
+		}
+	}
+	return sortedKeys(seen)
+}
+
+// AllClassNames returns every class name in the type, including generic
+// arguments, deduplicated and sorted.
+func (t Type) AllClassNames() []string {
+	seen := make(map[string]struct{})
+	var walk func(Type)
+	walk = func(cur Type) {
+		for _, c := range cur.Union {
+			for _, m := range c.Members {
+				if !m.Builtin && m.Name != "" && !isTypeMarker(m.Name) {
+					seen[m.Name] = struct{}{}
+				}
+				for _, a := range m.Args {
+					walk(a)
+				}
+			}
+		}
+	}
+	walk(t)
+	return sortedKeys(seen)
+}
+
+// ElementType returns the value type produced by iterating or indexing t.
+// It is implemented in stage 08a; before that it returns unknown.
+func (t Type) ElementType() Type {
+	return Type{}
+}
+
+func isTypeMarker(name string) bool {
+	return name == "parent" || name == "self" || name == "static"
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ParseCanonicalType parses the canonical text form back into a Type.
+func ParseCanonicalType(text string) Type {
+	return ParseTypeExpr(text, nil, "")
+}
+
+// ParseTypeExpr parses a PHP type expression (native hint or PHPDoc) and
+// resolves names against ns. selfClass resolves self, static, and $this.
+func ParseTypeExpr(text string, ns *NamespaceInfo, selfClass string) Type {
+	p := &typeParser{src: text, ns: ns, selfClass: selfClass}
+	t, _ := p.parseUnion()
+	return normalizeType(t)
+}
+
+// ParseTypePrefix parses the longest type expression at the start of text and
+// returns the number of bytes consumed. Used for PHPDoc tag values such as
+// "@var Foo $x" or "@return Bar description".
+func ParseTypePrefix(text string, ns *NamespaceInfo, selfClass string) (Type, int) {
+	p := &typeParser{src: text, ns: ns, selfClass: selfClass}
+	t, end := p.parseUnion()
+	return normalizeType(t), end
+}
+
+// ParsePHPDocTypeTag extracts the type from a PHPDoc tag value. It accepts
+// both "@var Foo $x" and "@var $x Foo" shapes and ignores trailing prose.
+func ParsePHPDocTypeTag(value string, ns *NamespaceInfo, selfClass string) Type {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return Type{}
+	}
+	if strings.HasPrefix(value, "$") {
+		idx := strings.IndexAny(value, " \t")
+		if idx < 0 {
+			return Type{}
+		}
+		value = strings.TrimSpace(value[idx:])
+	}
+	t, _ := ParseTypePrefix(value, ns, selfClass)
+	return t
+}
+
+type typeParser struct {
+	src       string
+	pos       int
+	ns        *NamespaceInfo
+	selfClass string
+}
+
+func (p *typeParser) eof() bool {
+	return p.pos >= len(p.src)
+}
+
+func (p *typeParser) skipSpace() {
+	for !p.eof() {
+		switch p.src[p.pos] {
+		case ' ', '\t', '\n', '\r':
+			p.pos++
+		default:
+			return
+		}
+	}
+}
+
+func (p *typeParser) peek() byte {
+	if p.eof() {
+		return 0
+	}
+	return p.src[p.pos]
+}
+
+// parseUnion parses "intersection ('|' intersection)*" and returns the end
+// offset of the consumed type expression.
+func (p *typeParser) parseUnion() (Type, int) {
+	var out Type
+	start := p.pos
+	first, end := p.parseIntersection()
+	if first.IsUnknown() && end == start {
+		return Type{}, start
+	}
+	out.Union = append(out.Union, first.Union...)
+	lastEnd := end
+	for {
+		p.pos = lastEnd
+		p.skipSpace()
+		if p.peek() != '|' {
+			break
+		}
+		p.pos++
+		p.skipSpace()
+		next, nextEnd := p.parseIntersection()
+		if nextEnd == p.pos && next.IsUnknown() {
+			break
+		}
+		out.Union = append(out.Union, next.Union...)
+		lastEnd = nextEnd
+	}
+	return normalizeType(out), lastEnd
+}
+
+func (p *typeParser) parseIntersection() (Type, int) {
+	first, end := p.parsePostfix()
+	if end == p.pos && first.IsUnknown() {
+		return Type{}, end
+	}
+	out := first
+	lastEnd := end
+	for {
+		p.pos = lastEnd
+		p.skipSpace()
+		if p.peek() != '&' {
+			break
+		}
+		p.pos++
+		p.skipSpace()
+		next, nextEnd := p.parsePostfix()
+		if next.IsUnknown() && nextEnd == p.pos {
+			break
+		}
+		out = intersectTypes(out, next)
+		lastEnd = nextEnd
+	}
+	return out, lastEnd
+}
+
+func (p *typeParser) parsePostfix() (Type, int) {
+	t, end := p.parsePrimary()
+	for {
+		p.pos = end
+		p.skipSpace()
+		if !strings.HasPrefix(p.src[p.pos:], "[]") {
+			break
+		}
+		p.pos += 2
+		t = Type{Union: []Conjunct{{Members: []NamedType{{
+			Name:    "array",
+			Builtin: true,
+			Args:    []Type{t},
+		}}}}}
+		end = p.pos
+	}
+	return t, end
+}
+
+func (p *typeParser) parsePrimary() (Type, int) {
+	p.skipSpace()
+	if p.eof() {
+		return Type{}, p.pos
+	}
+	switch p.peek() {
+	case '?':
+		p.pos++
+		inner, end := p.parsePrimary()
+		if inner.IsUnknown() {
+			return Type{}, end
+		}
+		// Null carries no class information, so normalization drops it.
+		return inner, end
+	case '(':
+		p.pos++
+		inner, _ := p.parseUnion()
+		p.skipSpace()
+		if p.peek() == ')' {
+			p.pos++
+		}
+		return inner, p.pos
+	}
+	return p.parseNamed()
+}
+
+func (p *typeParser) parseNamed() (Type, int) {
+	p.skipSpace()
+	start := p.pos
+	for !p.eof() {
+		ch := p.src[p.pos]
+		if isNameChar(ch) {
+			p.pos++
+			continue
+		}
+		break
+	}
+	raw := p.src[start:p.pos]
+	if raw == "" {
+		return Type{}, start
+	}
+	named := p.resolveName(raw)
+
+	p.skipSpace()
+	if p.peek() == '<' {
+		p.pos++
+		for {
+			p.skipSpace()
+			arg, _ := p.parseUnion()
+			if !arg.IsUnknown() {
+				named.Args = append(named.Args, arg)
+			}
+			p.skipSpace()
+			if p.peek() == ',' {
+				p.pos++
+				continue
+			}
+			if p.peek() == '>' {
+				p.pos++
+			}
+			break
+		}
+	}
+
+	if p.peek() == '{' {
+		// Array shapes and object shapes are not supported yet: consume the
+		// balanced braces and degrade to unknown instead of guessing "array".
+		p.skipBalancedBraces()
+		return Type{}, p.pos
+	}
+
+	return Type{Union: []Conjunct{{Members: []NamedType{named}}}}, p.pos
+}
+
+func (p *typeParser) skipBalancedBraces() {
+	depth := 0
+	for !p.eof() {
+		switch p.src[p.pos] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		}
+		p.pos++
+		if depth == 0 {
+			return
+		}
+	}
+}
+
+func (p *typeParser) resolveName(raw string) NamedType {
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(raw, "\\") {
+		return NamedType{Name: strings.TrimPrefix(raw, "\\")}
+	}
+	switch {
+	case raw == "$this" || raw == "self" || raw == "static":
+		if p.selfClass != "" {
+			return NamedType{Name: p.selfClass}
+		}
+		return NamedType{Name: lower}
+	case raw == "parent":
+		return NamedType{Name: "parent"}
+	case strings.HasPrefix(raw, "namespace\\"):
+		rest := strings.TrimPrefix(raw, "namespace\\")
+		if p.ns != nil && p.ns.Namespace != "" {
+			return NamedType{Name: p.ns.Namespace + "\\" + rest}
+		}
+		return NamedType{Name: rest}
+	}
+
+	if _, ok := builtinTypes[lower]; ok {
+		return NamedType{Name: lower, Builtin: true}
+	}
+
+	return NamedType{Name: resolveQualifiedName(raw, p.ns)}
+}
+
+func isNameChar(ch byte) bool {
+	switch {
+	case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9':
+		return true
+	case ch == '_' || ch == '\\' || ch == '-' || ch == '$':
+		return true
+	}
+	return false
+}
+
+func intersectTypes(left, right Type) Type {
+	out := Type{}
+	for _, lc := range left.Union {
+		for _, rc := range right.Union {
+			members := make([]NamedType, 0, len(lc.Members)+len(rc.Members))
+			members = append(members, lc.Members...)
+			members = append(members, rc.Members...)
+			out.Union = append(out.Union, Conjunct{Members: members})
+		}
+	}
+	return normalizeType(out)
+}
+
+// normalizeType drops unknown branches, redundant nulls, and duplicates while
+// preserving first-seen order for deterministic output.
+func normalizeType(t Type) Type {
+	var out Type
+	seen := make(map[string]struct{}, len(t.Union))
+	for _, c := range t.Union {
+		members := make([]NamedType, 0, len(c.Members))
+		for _, m := range c.Members {
+			if m.Name == "" || m.Name == "null" {
+				continue
+			}
+			members = append(members, m)
+		}
+		if len(members) == 0 {
+			continue
+		}
+		part := Conjunct{Members: members}
+		key := Type{Union: []Conjunct{part}}.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out.Union = append(out.Union, part)
+	}
+	return out
+}
