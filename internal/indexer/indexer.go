@@ -812,6 +812,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	if err != nil {
 		return fmt.Errorf("failed to extract symbols: %w", err)
 	}
+	symbols = analysis.ResolveLocalUsageTypes(doc, symbols)
 	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
 		s.FilePath = filePath
 		symbols = append(symbols, s)
@@ -977,6 +978,7 @@ func (i *Indexer) buildReindexResult(filePath string) reindexResult {
 	if err != nil {
 		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to extract symbols: %w", err)}
 	}
+	symbols = analysis.ResolveLocalUsageTypes(doc, symbols)
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
 	}
