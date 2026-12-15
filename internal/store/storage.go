@@ -28,6 +28,8 @@ type FileSymbols struct {
 	MtimeNs  int64
 	Size     int64
 	Symbols  []analysis.Symbol
+	// Deps are the names whose declarations can influence Pass 2 for this file.
+	Deps []string
 }
 
 type FileCheckInfo struct {
@@ -390,12 +392,21 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 
 	if len(files) > 0 {
 		valueArgs := make([]any, 0, len(files)*3)
+		depArgs := make([]any, 0, len(files)*2)
 		for _, f := range files {
 			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size)
+			for _, dep := range f.Deps {
+				depArgs = append(depArgs, f.FilePath, dep)
+			}
 		}
 
 		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size) VALUES `, 3, valueArgs); err != nil {
 			return err
+		}
+		if len(depArgs) > 0 {
+			if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_deps (file_path, dep_fqcn) VALUES `, 2, depArgs); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1027,6 +1038,48 @@ func (s *Storage) ReindexFileSymbols(filePath string, mtimeNs, size int64, symbo
 
 // ReplaceFileUsages atomically replaces all usage rows of filePath with the
 // usage symbols in symbols. On any error the previous rows survive.
+// ReplaceFileDeps atomically replaces the dependency edges of one file.
+func (s *Storage) ReplaceFileDeps(filePath string, deps []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin dependency transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	if _, err := tx.Exec("DELETE FROM file_deps WHERE file_path = ?", filePath); err != nil {
+		return fmt.Errorf("failed to delete file dependencies: %w", err)
+	}
+	if len(deps) > 0 {
+		args := make([]any, 0, len(deps)*2)
+		for _, dep := range deps {
+			args = append(args, filePath, dep)
+		}
+		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_deps (file_path, dep_fqcn) VALUES `, 2, args); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// FileDependencies returns the stored dependency names for a file.
+func (s *Storage) FileDependencies(filePath string) ([]string, error) {
+	rows, err := s.db.Query("SELECT dep_fqcn FROM file_deps WHERE file_path = ? ORDER BY dep_fqcn", filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var deps []string
+	for rows.Next() {
+		var dep string
+		if err := rows.Scan(&dep); err != nil {
+			return nil, err
+		}
+		deps = append(deps, dep)
+	}
+	return deps, rows.Err()
+}
+
 func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) error {
 	tx, err := s.db.Begin()
 	if err != nil {

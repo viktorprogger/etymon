@@ -135,3 +135,182 @@ function useIt(Child $c) {
 		t.Fatalf("missing member must stay unresolved; usages = %v", names)
 	}
 }
+
+func TestInitialScanRunsPass2(t *testing.T) {
+	dir := t.TempDir()
+
+	writePHPFile(t, dir, "A.php", `<?php
+namespace App;
+class A {
+    public function getB(): B {}
+}
+`)
+	writePHPFile(t, dir, "B.php", `<?php
+namespace App;
+class B {
+    public function run(): void {}
+}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function useIt(A $a) {
+    $a->getB()->run();
+}
+`)
+
+	idx := newCrossFileIndexer(t, dir)
+
+	names := usageNames(t, idx, caller)
+	if !containsName(names, "App\\A::getB") || !containsName(names, "App\\B::run") {
+		t.Fatalf("initial scan did not resolve cross-file usages; usages = %v", names)
+	}
+}
+
+func TestTwoPassVisibilityBarrierBatchSizes(t *testing.T) {
+	run := func(t *testing.T, batchSize string) []string {
+		t.Helper()
+		t.Setenv("PHP_LSP_BATCH_SIZE", batchSize)
+		dir := t.TempDir()
+
+		writePHPFile(t, dir, "A.php", `<?php
+namespace App;
+class A {
+    public function getB(): B {}
+}
+`)
+		writePHPFile(t, dir, "B.php", `<?php
+namespace App;
+class B {
+    public function run(): void {}
+}
+`)
+		caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function useIt(A $a) {
+    $a->getB()->run();
+}
+`)
+		idx := newCrossFileIndexer(t, dir)
+		return usageNames(t, idx, caller)
+	}
+
+	small := run(t, "1")
+	large := run(t, "100")
+	if len(small) != len(large) {
+		t.Fatalf("batch size changed usage rows: batch=1 %v, batch=100 %v", small, large)
+	}
+	for idx := range small {
+		if small[idx] != large[idx] {
+			t.Fatalf("batch size changed usage rows: batch=1 %v, batch=100 %v", small, large)
+		}
+	}
+}
+
+func TestInitialScanTerminatesOnDependencyCycle(t *testing.T) {
+	dir := t.TempDir()
+
+	writePHPFile(t, dir, "A.php", `<?php
+namespace App;
+class A extends B {}
+`)
+	writePHPFile(t, dir, "B.php", `<?php
+namespace App;
+class B extends A {
+    public function fromB(): void {}
+}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function useIt(A $a) {
+    $a->fromB();
+}
+`)
+
+	idx := newCrossFileIndexer(t, dir)
+
+	names := usageNames(t, idx, caller)
+	if !containsName(names, "App\\B::fromB") {
+		t.Fatalf("cyclic inheritance did not resolve; usages = %v", names)
+	}
+}
+
+func TestInitialScanKeepsAmbiguousAndMissingBare(t *testing.T) {
+	dir := t.TempDir()
+
+	writePHPFile(t, dir, "A.php", `<?php
+namespace App;
+class A {
+    public function shared(): void {}
+}
+`)
+	writePHPFile(t, dir, "B.php", `<?php
+namespace App;
+class B {
+    public function shared(): void {}
+}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function useIt() {
+    $u = rand() ? new A() : new B();
+    $u->shared();
+    $v = new \Vendor\Missing();
+    $v->unknown();
+}
+`)
+
+	idx := newCrossFileIndexer(t, dir)
+
+	names := usageNames(t, idx, caller)
+	if !containsName(names, "shared") {
+		t.Fatalf("ambiguous receiver must stay bare; usages = %v", names)
+	}
+	if !containsName(names, "unknown") {
+		t.Fatalf("missing vendor class must stay bare; usages = %v", names)
+	}
+	for _, name := range names {
+		if name == "App\\A::shared" || name == "App\\B::shared" {
+			t.Fatalf("ambiguous receiver was bound: %v", names)
+		}
+	}
+}
+
+func TestInitialScanAndReindexFileAgree(t *testing.T) {
+	dir := t.TempDir()
+
+	writePHPFile(t, dir, "A.php", `<?php
+namespace App;
+class A {
+    public function getB(): B {}
+}
+`)
+	writePHPFile(t, dir, "B.php", `<?php
+namespace App;
+class B {
+    public function run(): void {}
+}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function useIt(A $a) {
+    $a->getB()->run();
+}
+`)
+
+	idx := newCrossFileIndexer(t, dir)
+	initial := usageNames(t, idx, caller)
+
+	if err := idx.ReindexFile(caller); err != nil {
+		t.Fatalf("ReindexFile failed: %v", err)
+	}
+	incremental := usageNames(t, idx, caller)
+
+	if len(initial) != len(incremental) {
+		t.Fatalf("initial %v and incremental %v differ", initial, incremental)
+	}
+	for i := range initial {
+		if initial[i] != incremental[i] {
+			t.Fatalf("initial %v and incremental %v differ", initial, incremental)
+		}
+	}
+}

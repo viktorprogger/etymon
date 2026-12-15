@@ -46,7 +46,16 @@ type Indexer struct {
 	// Start either fully precedes Stop or is rejected after Stop.
 	lifecycleMu sync.Mutex
 	started     bool
+	// startedFlag mirrors started for lock-free reads from ReindexFile, which
+	// holds reindexMu while Stop may hold lifecycleMu and wait for reindexMu.
+	startedFlag int32
 	reindexMu   sync.RWMutex
+
+	scheduler     *passScheduler
+	schedulerOnce sync.Once
+	pass2Wg       sync.WaitGroup
+	initialIdle   <-chan struct{}
+	pass1Cache    *pass1ResultCache
 
 	statChan          chan fileWithStat
 	filesToIndexChan  chan fileToIndex
@@ -91,6 +100,13 @@ type profilingStats struct {
 	parseNs      int64
 	extractNs    int64
 	dbNs         int64
+	pass1Ns      int64
+	pass2Ns      int64
+	pass2Files   int64
+	pass2Retries int64
+	pass1Reruns  int64
+	cacheHits    int64
+	cacheMisses  int64
 }
 
 func parseBatchSize() int {
@@ -196,6 +212,16 @@ func (i *Indexer) logProfileSummary(totalFiles int, totalDuration time.Duration)
 		percent(walkNs), percent(statNs), percent(stateNs),
 		percent(readNs), percent(parseNs), percent(extractNs), percent(dbNs),
 	))
+	logger.Info(fmt.Sprintf(
+		"Two-pass profile: pass1=%s pass2=%s pass2_files=%d retries=%d pass1_reruns=%d cache_hits=%d cache_misses=%d",
+		time.Duration(atomic.LoadInt64(&i.profileStats.pass1Ns)).String(),
+		time.Duration(atomic.LoadInt64(&i.profileStats.pass2Ns)).String(),
+		atomic.LoadInt64(&i.profileStats.pass2Files),
+		atomic.LoadInt64(&i.profileStats.pass2Retries),
+		atomic.LoadInt64(&i.profileStats.pass1Reruns),
+		atomic.LoadInt64(&i.profileStats.cacheHits),
+		atomic.LoadInt64(&i.profileStats.cacheMisses),
+	))
 }
 
 type IndexerConfig struct {
@@ -271,6 +297,7 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		maxFileSize:       parseMaxFileSizeBytes(),
 		skipPaths:         parseSkipPathSubstrings(),
 		perFileIndexLog:   parsePerFileIndexLogEnabled(),
+		pass1Cache:        newPass1ResultCache(pass1CacheLimit),
 	}, nil
 }
 
@@ -330,6 +357,7 @@ func (i *Indexer) Start() error {
 		return nil
 	}
 	i.started = true
+	atomic.StoreInt32(&i.startedFlag, 1)
 
 	logger.Info("starting indexer", "workers", i.workers, "path", i.rootPath)
 
@@ -343,6 +371,9 @@ func (i *Indexer) Start() error {
 	atomic.StoreInt64(&i.filesUpToDate, 0)
 	atomic.StoreInt64(&i.filesToIndex, 0)
 	atomic.StoreInt64(&i.filesIndexed, 0)
+
+	scheduler := i.ensureScheduler()
+	i.initialIdle = scheduler.idle()
 
 	for w := 0; w < i.workers; w++ {
 		i.wg.Add(1)
@@ -359,6 +390,8 @@ func (i *Indexer) Start() error {
 		i.scanWg.Wait()
 		i.checkWg.Wait()
 		i.wg.Wait()
+		i.scheduler.sealPass1()
+		<-i.initialIdle
 		logger.Info("initial indexing complete, releasing memory to OS")
 		debug.FreeOSMemory()
 		store.ReleaseMemory()
@@ -374,6 +407,9 @@ func (i *Indexer) WaitForReady() {
 	i.scanWg.Wait()
 	i.checkWg.Wait()
 	i.wg.Wait()
+	if i.initialIdle != nil {
+		<-i.initialIdle
+	}
 }
 
 // WorkspaceRoots returns a snapshot of the roots covered by this indexer.
@@ -446,7 +482,7 @@ func (i *Indexer) indexRoot(root string) error {
 			return fmt.Errorf("indexer stopped")
 		default:
 		}
-		if err := i.indexFile(filePath); err != nil {
+		if _, err := i.indexFile(filePath); err != nil {
 			logger.Error("failed to index file in added workspace root", "path", filePath, "error", err)
 		}
 	}
@@ -487,8 +523,18 @@ func (i *Indexer) Stop() {
 	i.wg.Wait()
 
 	// Drain any in-flight single-file reindex operations before closing storage.
+	// Taking the lock first also prevents a concurrent ReindexFile from starting
+	// new Pass 2 executors while they are being stopped below.
 	i.reindexMu.Lock()
 	defer i.reindexMu.Unlock()
+
+	// Release scheduler waiters and stop Pass 2 executors. ReindexFile callers
+	// holding the read lock above are waiting on scheduler completion, so they
+	// are released here before storage closes.
+	if i.scheduler != nil {
+		i.scheduler.close()
+	}
+	i.pass2Wg.Wait()
 
 	// Flush any remaining batch symbols
 	if err := i.flushBatch(); err != nil {
@@ -524,9 +570,7 @@ func (i *Indexer) workerFileToIndex() {
 					return
 				default:
 				}
-				if err := i.indexFileWithData(f); err != nil {
-					logger.Error("failed to index file", "path", f.path, "error", err)
-				}
+				i.indexPass1(f)
 			}
 			return
 		}
@@ -747,11 +791,11 @@ func (i *Indexer) shouldIndexFile(path string) bool {
 	return ext == ".php"
 }
 
-func (i *Indexer) indexFile(filePath string) error {
+func (i *Indexer) indexFile(filePath string) (*pass1Outcome, error) {
 	statStart := time.Now()
 	stat, err := os.Stat(filePath)
 	if err != nil {
-		return fmt.Errorf("failed to stat file: %w", err)
+		return nil, fmt.Errorf("failed to stat file: %w", err)
 	}
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.statNs, time.Since(statStart).Nanoseconds())
@@ -760,7 +804,7 @@ func (i *Indexer) indexFile(filePath string) error {
 	return i.indexFileWithData(fileToIndex{path: filePath, mtimeNs: stat.ModTime().UnixNano(), size: stat.Size()})
 }
 
-func (i *Indexer) indexFileWithData(f fileToIndex) error {
+func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	filePath := f.path
 	mtimeNs := f.mtimeNs
 	size := f.size
@@ -768,12 +812,13 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 
 	if (i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(filePath) {
 		if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: nil}); err != nil {
-			return fmt.Errorf("failed to batch clear ignored file symbols: %w", err)
+			return nil, fmt.Errorf("failed to batch clear ignored file symbols: %w", err)
 		}
 		if i.profile {
 			atomic.AddInt64(&i.profileStats.filesIgnored, 1)
 		}
-		return nil
+		i.pass1Cache.remove(filePath)
+		return nil, nil
 	}
 
 	readStart := time.Now()
@@ -787,7 +832,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 		content, err = os.ReadFile(filePath)
 	}
 	if err != nil {
-		return fmt.Errorf("failed to read file: %w", err)
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 	if i.profile && !f.hasContent {
 		atomic.AddInt64(&i.profileStats.readNs, time.Since(readStart).Nanoseconds())
@@ -796,7 +841,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	parseStart := time.Now()
 	doc, err := analysis.Parse(i.ctx, content, filePath)
 	if err != nil {
-		return fmt.Errorf("failed to parse file: %w", err)
+		return nil, fmt.Errorf("failed to parse file: %w", err)
 	}
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.parseNs, time.Since(parseStart).Nanoseconds())
@@ -810,9 +855,11 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	extractStart := time.Now()
 	symbols, err := analysis.ExtractSymbols(doc)
 	if err != nil {
-		return fmt.Errorf("failed to extract symbols: %w", err)
+		return nil, fmt.Errorf("failed to extract symbols: %w", err)
 	}
 	symbols = analysis.ResolveLocalUsageTypes(doc, symbols)
+	deps := analysis.CollectTypeDependencies(doc, symbols)
+	declared := analysis.DeclaredDependencyNames(symbols)
 	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
 		s.FilePath = filePath
 		symbols = append(symbols, s)
@@ -822,8 +869,8 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	}
 
 	dbStart := time.Now()
-	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: symbols}); err != nil {
-		return fmt.Errorf("failed to add symbols to batch: %w", err)
+	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: symbols, Deps: deps}); err != nil {
+		return nil, fmt.Errorf("failed to add symbols to batch: %w", err)
 	}
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.dbNs, time.Since(dbStart).Nanoseconds())
@@ -833,13 +880,19 @@ func (i *Indexer) indexFileWithData(f fileToIndex) error {
 	atomic.AddInt64(&i.filesIndexed, 1)
 
 	if i.perFileIndexLog {
-		logger.Debug("indexed file", "path", filePath, "symbols", len(symbols))
+		logger.Debug("indexed file", "path", filePath, "symbols", len(symbols), "deps", len(deps))
 	}
-	return nil
+
+	i.pass1Cache.put(filePath, pass1CacheEntry{mtimeNs: mtimeNs, size: size})
+	return &pass1Outcome{declared: declared, deps: deps, mtimeNs: mtimeNs, size: size}, nil
 }
 
 func (i *Indexer) Flush() error {
 	return i.flushBatch()
+}
+
+func (i *Indexer) hasStarted() bool {
+	return atomic.LoadInt32(&i.startedFlag) == 1
 }
 
 func (i *Indexer) isStopped() bool {
@@ -865,16 +918,14 @@ func (i *Indexer) ReindexFile(filePath string) error {
 	if err := i.flushBatch(); err != nil {
 		return err
 	}
-	if err := i.indexFile(filePath); err != nil {
+	outcome, err := i.indexFile(filePath)
+	if err != nil {
 		return err
 	}
 	if err := i.flushBatch(); err != nil {
 		return err
 	}
-	if err := i.resolveFileUsages(filePath, nil, false); err != nil {
-		logger.Warn("pass 2 usage resolution failed", "path", filePath, "error", err)
-	}
-	return nil
+	return i.schedulePass2(filePath, outcome, nil, false)
 }
 
 // ReindexFileContent reindexes filePath from the supplied content instead of from disk. It is
@@ -894,21 +945,19 @@ func (i *Indexer) ReindexFileContent(filePath string, content []byte) error {
 	if err := i.flushBatch(); err != nil {
 		return err
 	}
-	if err := i.indexFileWithData(fileToIndex{
+	outcome, err := i.indexFileWithData(fileToIndex{
 		path:       filePath,
 		size:       int64(len(content)),
 		content:    content,
 		hasContent: true,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	if err := i.flushBatch(); err != nil {
 		return err
 	}
-	if err := i.resolveFileUsages(filePath, content, true); err != nil {
-		logger.Warn("pass 2 usage resolution failed", "path", filePath, "error", err)
-	}
-	return nil
+	return i.schedulePass2(filePath, outcome, content, true)
 }
 
 // resolveFileUsages runs Pass 2 for one file against the current index
@@ -1281,4 +1330,199 @@ func abs(x int) int {
 		return -x
 	}
 	return x
+}
+
+const (
+	// pass1CacheLimit bounds the mtime/size cache used to detect a file that
+	// changed between Pass 1 and Pass 2.
+	pass1CacheLimit = 10000
+	// pass2MaxAttempts bounds retries of a failing Pass 2 before the file is
+	// reported incomplete and indexing continues.
+	pass2MaxAttempts = 3
+	// maxPass1Generations bounds Pass 1 reruns triggered by a file changing
+	// between passes.
+	maxPass1Generations = 3
+)
+
+// pass1Outcome is what Pass 2 scheduling needs to know about a finished
+// Pass 1 file.
+type pass1Outcome struct {
+	declared []string
+	deps     []string
+	mtimeNs  int64
+	size     int64
+}
+
+type pass1CacheEntry struct {
+	mtimeNs int64
+	size    int64
+}
+
+// pass1ResultCache is a bounded FIFO of Pass 1 file states. Eviction only
+// disables change detection for that file; Pass 2 re-parses content anyway.
+type pass1ResultCache struct {
+	mu      sync.Mutex
+	entries map[string]pass1CacheEntry
+	order   []string
+	max     int
+}
+
+func newPass1ResultCache(max int) *pass1ResultCache {
+	return &pass1ResultCache{
+		entries: make(map[string]pass1CacheEntry),
+		max:     max,
+	}
+}
+
+func (c *pass1ResultCache) put(path string, entry pass1CacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[path]; !ok {
+		if len(c.order) >= c.max {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, oldest)
+		}
+		c.order = append(c.order, path)
+	}
+	c.entries[path] = entry
+}
+
+func (c *pass1ResultCache) get(path string) (pass1CacheEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[path]
+	return entry, ok
+}
+
+func (c *pass1ResultCache) remove(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[path]; !ok {
+		return
+	}
+	delete(c.entries, path)
+	for idx, p := range c.order {
+		if p == path {
+			c.order = append(c.order[:idx], c.order[idx+1:]...)
+			break
+		}
+	}
+}
+
+// ensureScheduler lazily creates the two-pass scheduler and its Pass 2
+// executors. ReindexFile can run without Start, so this cannot live only in
+// Start; Stop closes the scheduler exactly once.
+func (i *Indexer) ensureScheduler() *passScheduler {
+	i.schedulerOnce.Do(func() {
+		i.scheduler = newPassScheduler()
+		for w := 0; w < i.workers; w++ {
+			i.pass2Wg.Add(1)
+			go i.pass2Worker()
+		}
+	})
+	return i.scheduler
+}
+
+// indexPass1 indexes one file and registers its Pass 1 completion with the
+// scheduler. The batch is flushed first: Pass 2 readers must never miss a
+// symbol that is still in memory.
+func (i *Indexer) indexPass1(f fileToIndex) {
+	passStart := time.Now()
+	defer func() { atomic.AddInt64(&i.profileStats.pass1Ns, time.Since(passStart).Nanoseconds()) }()
+	outcome, err := i.indexFileWithData(f)
+	if err != nil {
+		logger.Error("failed to index file", "path", f.path, "error", err)
+		return
+	}
+	if outcome == nil {
+		return
+	}
+	if err := i.flushBatch(); err != nil {
+		logger.Error("failed to flush pass 1 batch", "path", f.path, "error", err)
+		return
+	}
+	i.ensureScheduler().register(f.path, outcome.declared, outcome.deps, nil, false)
+}
+
+// schedulePass2 registers a file for Pass 2 and waits for it. Waiting keeps the
+// ReindexFile contract that usages are current when the call returns; the
+// scheduler itself never blocks a worker on a dependency.
+func (i *Indexer) schedulePass2(filePath string, outcome *pass1Outcome, content []byte, hasContent bool) error {
+	if outcome == nil {
+		return nil
+	}
+	if !i.hasStarted() {
+		// Without an initial scan there is no Pass 1 stream to wait on, so
+		// resolving directly preserves single-file ReindexFile semantics.
+		return i.resolveFileUsages(filePath, content, hasContent)
+	}
+	done := i.ensureScheduler().register(filePath, outcome.declared, outcome.deps, content, hasContent)
+	select {
+	case <-done:
+		return nil
+	case <-i.ctx.Done():
+		return fmt.Errorf("indexer stopped")
+	}
+}
+
+func (i *Indexer) pass2Worker() {
+	defer i.pass2Wg.Done()
+	for {
+		task, ok := i.scheduler.nextTask()
+		if !ok {
+			return
+		}
+		i.runPass2Task(task)
+	}
+}
+
+// runPass2Task executes one scheduled Pass 2. If the file changed since Pass 1,
+// Pass 1 is rerun and a new generation is registered (bounded); otherwise the
+// usages are resolved and replaced with bounded retries.
+func (i *Indexer) runPass2Task(task *pass2Task) {
+	passStart := time.Now()
+	defer func() {
+		atomic.AddInt64(&i.profileStats.pass2Ns, time.Since(passStart).Nanoseconds())
+		atomic.AddInt64(&i.profileStats.pass2Files, 1)
+	}()
+	defer i.scheduler.completePass2(task.file, task.generation)
+
+	if i.ignoreFilePath(task.file) {
+		return
+	}
+
+	if !task.hasContent && task.generation < maxPass1Generations {
+		if entry, ok := i.pass1Cache.get(task.file); ok {
+			atomic.AddInt64(&i.profileStats.cacheHits, 1)
+			if info, err := os.Stat(task.file); err == nil &&
+				(info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size) {
+				outcome, err := i.indexFile(task.file)
+				if err == nil {
+					if err := i.flushBatch(); err != nil {
+						logger.Warn("failed to flush rerun pass 1 batch", "path", task.file, "error", err)
+					} else if outcome != nil {
+						atomic.AddInt64(&i.profileStats.pass1Reruns, 1)
+						i.scheduler.register(task.file, outcome.declared, outcome.deps, nil, false)
+						return
+					}
+				} else {
+					logger.Warn("failed to rerun pass 1 for changed file", "path", task.file, "error", err)
+				}
+			}
+		} else {
+			atomic.AddInt64(&i.profileStats.cacheMisses, 1)
+		}
+	}
+
+	var err error
+	for attempt := 1; attempt <= pass2MaxAttempts; attempt++ {
+		err = i.resolveFileUsages(task.file, task.content, task.hasContent)
+		if err == nil {
+			return
+		}
+		atomic.AddInt64(&i.profileStats.pass2Retries, 1)
+		logger.Warn("pass 2 attempt failed", "path", task.file, "attempt", attempt, "error", err)
+	}
+	logger.Error("pass 2 incomplete after retries; keeping previous usages", "path", task.file, "error", err)
 }

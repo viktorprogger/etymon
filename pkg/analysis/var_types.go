@@ -61,6 +61,7 @@ type localResolver struct {
 	fixes      map[uint32]string            // usage start byte -> resolved name
 	lookup     TypeLookup
 	cache      map[string]lookupResult
+	deps       map[string]struct{}
 }
 
 // ResolveLocalUsageTypes rewrites usage symbol names that can be resolved from
@@ -78,8 +79,16 @@ func ResolveLocalUsageTypes(doc *Document, symbols []Symbol) []Symbol {
 // from lookup when a declaration is not in the current document. Unresolved or
 // ambiguous usages keep their existing name.
 func ResolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) []Symbol {
+	_, out := resolveUsageTypes(doc, symbols, lookup)
+	return out
+}
+
+// resolveUsageTypes runs one resolution pass and returns the resolver state
+// together with the rewritten symbols, so callers can inspect inferred types
+// and collected dependencies.
+func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*localResolver, []Symbol) {
 	if doc == nil || doc.Tree == nil {
-		return symbols
+		return nil, symbols
 	}
 
 	r := &localResolver{
@@ -92,6 +101,7 @@ func ResolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) []Sym
 		fixes:      make(map[uint32]string),
 		lookup:     lookup,
 		cache:      make(map[string]lookupResult),
+		deps:       make(map[string]struct{}),
 	}
 
 	for _, s := range symbols {
@@ -111,9 +121,12 @@ func ResolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) []Sym
 	}
 
 	r.walk(doc.Tree.RootNode())
+	for _, typ := range r.env {
+		r.recordType(typ)
+	}
 
 	if len(r.fixes) == 0 {
-		return symbols
+		return r, symbols
 	}
 
 	out := make([]Symbol, len(symbols))
@@ -126,7 +139,7 @@ func ResolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) []Sym
 			out[i].Name = name
 		}
 	}
-	return out
+	return r, out
 }
 
 func shortMemberName(name string) string {
@@ -562,7 +575,9 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 			ch := n.NamedChild(i)
 			switch ch.Kind() {
 			case "name", "qualified_name":
-				return namedClassType(resolveQualifiedName(nodeText(ch, r.doc.Content), r.ns))
+				class := resolveQualifiedName(nodeText(ch, r.doc.Content), r.ns)
+				r.recordDep(class)
+				return namedClassType(class)
 			case "anonymous_class":
 				return Type{}
 			}
@@ -626,7 +641,9 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 		for i := uint(0); i < n.NamedChildCount(); i++ {
 			ch := n.NamedChild(i)
 			if ch.Kind() == "name" || ch.Kind() == "qualified_name" {
-				return namedClassType(resolveQualifiedName(nodeText(ch, r.doc.Content), r.ns))
+				class := resolveQualifiedName(nodeText(ch, r.doc.Content), r.ns)
+				r.recordDep(class)
+				return namedClassType(class)
 			}
 		}
 		return Type{}
@@ -754,6 +771,22 @@ func dedupeExact(names []string) []string {
 	return out
 }
 
+// recordDep remembers a name whose declarations can change this file's Pass 2
+// result. Over-approximation is safe; missing a dependency is not.
+func (r *localResolver) recordDep(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	r.deps[name] = struct{}{}
+}
+
+func (r *localResolver) recordType(t Type) {
+	for _, name := range t.AllClassNames() {
+		r.recordDep(name)
+	}
+}
+
 func (r *localResolver) cached(key string, load func() lookupResult) lookupResult {
 	if res, ok := r.cache[key]; ok {
 		return res
@@ -767,6 +800,7 @@ func (r *localResolver) methodOwner(class, member string) string {
 	if r.lookup == nil {
 		return ""
 	}
+	r.recordDep(class)
 	res := r.cached("mo|"+strings.ToLower(class)+"|"+strings.ToLower(member), func() lookupResult {
 		if ml, ok := r.lookup.(memberOwnerLookup); ok {
 			if owner, found := ml.MethodOwner(class, member); found {
@@ -782,6 +816,7 @@ func (r *localResolver) propertyOwner(class, property string) string {
 	if r.lookup == nil {
 		return ""
 	}
+	r.recordDep(class)
 	res := r.cached("po|"+strings.ToLower(class)+"|"+property, func() lookupResult {
 		if ml, ok := r.lookup.(memberOwnerLookup); ok {
 			if owner, found := ml.PropertyOwner(class, property); found {
@@ -797,6 +832,7 @@ func (r *localResolver) hasMethod(class, member string) bool {
 	if r.lookup == nil {
 		return false
 	}
+	r.recordDep(class)
 	return r.cached("hm|"+strings.ToLower(class)+"|"+strings.ToLower(member), func() lookupResult {
 		return lookupResult{ok: r.lookup.HasMethod(class, member)}
 	}).ok
@@ -806,6 +842,7 @@ func (r *localResolver) hasProperty(class, property string) bool {
 	if r.lookup == nil {
 		return false
 	}
+	r.recordDep(class)
 	return r.cached("hp|"+strings.ToLower(class)+"|"+property, func() lookupResult {
 		return lookupResult{ok: r.lookup.HasProperty(class, property)}
 	}).ok
@@ -815,6 +852,7 @@ func (r *localResolver) methodReturn(class, member string) (Type, bool) {
 	if r.lookup == nil {
 		return Type{}, false
 	}
+	r.recordDep(class)
 	res := r.cached("mr|"+strings.ToLower(class)+"|"+strings.ToLower(member), func() lookupResult {
 		typ, ok := r.lookup.MethodReturnType(class, member)
 		return lookupResult{typ: typ, ok: ok}
@@ -822,13 +860,16 @@ func (r *localResolver) methodReturn(class, member string) (Type, bool) {
 	if !res.ok {
 		return Type{}, false
 	}
-	return r.resolveMarkers(res.typ, class), true
+	out := r.resolveMarkers(res.typ, class)
+	r.recordType(out)
+	return out, true
 }
 
 func (r *localResolver) propertyType(class, property string) (Type, bool) {
 	if r.lookup == nil {
 		return Type{}, false
 	}
+	r.recordDep(class)
 	res := r.cached("pr|"+strings.ToLower(class)+"|"+property, func() lookupResult {
 		typ, ok := r.lookup.PropertyType(class, property)
 		return lookupResult{typ: typ, ok: ok}
@@ -836,13 +877,16 @@ func (r *localResolver) propertyType(class, property string) (Type, bool) {
 	if !res.ok {
 		return Type{}, false
 	}
-	return r.resolveMarkers(res.typ, class), true
+	out := r.resolveMarkers(res.typ, class)
+	r.recordType(out)
+	return out, true
 }
 
 func (r *localResolver) functionReturn(function string) (Type, bool) {
 	if r.lookup == nil {
 		return Type{}, false
 	}
+	r.recordDep(function)
 	res := r.cached("fr|"+strings.ToLower(function), func() lookupResult {
 		typ, ok := r.lookup.FunctionReturnType(function)
 		return lookupResult{typ: typ, ok: ok}
@@ -850,7 +894,9 @@ func (r *localResolver) functionReturn(function string) (Type, bool) {
 	if !res.ok {
 		return Type{}, false
 	}
-	return r.resolveMarkers(res.typ, ""), true
+	out := r.resolveMarkers(res.typ, "")
+	r.recordType(out)
+	return out, true
 }
 
 func (r *localResolver) parentClass() string {
@@ -859,6 +905,7 @@ func (r *localResolver) parentClass() string {
 	}
 	if pl, ok := r.lookup.(parentLookup); ok {
 		if parent, found := pl.ParentClass(r.class); found {
+			r.recordDep(parent)
 			return parent
 		}
 	}
@@ -888,6 +935,7 @@ func (r *localResolver) resolveMarkers(t Type, owner string) Type {
 					if owner != "" && r.lookup != nil {
 						if pl, ok := r.lookup.(parentLookup); ok {
 							parent, _ = pl.ParentClass(owner)
+							r.recordDep(parent)
 						}
 					}
 				}

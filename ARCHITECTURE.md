@@ -106,14 +106,22 @@ SQLite-based persistent storage for symbols and relationships.
 - `file_deps`: File-to-FQCN dependency edges for two-pass scheduling
 
 **Type resolution**:
-- Pass 1 parses, extracts, and stores declarations and usages.
-- Pass 2 (`ReindexFile` only until scheduling lands) re-extracts the file, resolves
-  receivers first from local scope and then through the index (ancestors over
-  inheritance, implementations, and trait use), and replaces the file's usage
-  rows in one transaction.
+- Pass 1 parses, extracts, and stores declarations and usages, records the
+  names the file depends on (`file_deps`), and registers completion with the
+  two-pass scheduler.
+- Pass 2 runs only after every direct and transitive dependency finished Pass 1;
+  the scheduler tolerates dependency cycles and releases dependencies that can
+  never complete (vendor or missing classes) once Pass 1 is sealed. Pass 2
+  re-extracts the file, resolves receivers first from local scope and then
+  through the index (ancestors over inheritance, implementations, and trait
+  use), and replaces the file's usage rows in one transaction.
 - A usage becomes `FQCN::member` only when the receiver resolves to exactly one
   candidate class and the member exists there. Ambiguous or unknown receivers
   keep the bare name, so no usage is bound to an unrelated symbol.
+- `ReindexFile` runs Pass 1 synchronously, flushes the batch, registers with the
+  scheduler, and waits for its Pass 2 generation. A file that changed between
+  passes is rerun through Pass 1 a bounded number of times; a failing Pass 2 is
+  retried a bounded number of times and then keeps its previous usage rows.
 
 **Design Decisions**:
 - Single SQLite connection (no connection pool)
@@ -268,9 +276,10 @@ Indexer.ReindexFile (update index)
 
 ### Goroutines
 
-- **Indexer workers**: Configurable number of workers (default: 4)
+- **Indexer workers**: Configurable number of workers (default: 4); they run Pass 1
+- **Pass 2 executors**: One per worker, fed by the dependency scheduler
 - **File reindexing**: Spawned on didOpen and didSave
-- **Initial indexing**: Background goroutine with progress reporting
+- **Initial indexing**: Background goroutine with progress reporting; `indexingReady` closes when Pass 1 finishes, the scheduler idle channel when Pass 2 finishes
 
 ## Performance Considerations
 
