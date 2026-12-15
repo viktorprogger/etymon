@@ -445,3 +445,89 @@ func TestExtractNamespaceNameByteRange(t *testing.T) {
 		t.Fatalf("unexpected namespace text: %q", got)
 	}
 }
+
+func TestExtractSymbolsTreeSitter_TraitAdaptations(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+trait A { public function foo() {} public function baz() {} }
+trait B { public function foo() {} }
+
+class C {
+    use A, B {
+        A::foo insteadof B;
+        B::foo as bar;
+        A::baz as private;
+        B::foo as public baz2;
+        A::foo as private alias3;
+    }
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	type row struct {
+		trait    string
+		method   string
+		alias    string
+		vis      string
+		excluded bool
+	}
+	got := make(map[row]bool)
+	for _, s := range symbols {
+		if s.Kind != SymbolKindTraitAlias {
+			continue
+		}
+		if s.Name != "App\\C" {
+			t.Fatalf("alias row has wrong class: %q", s.Name)
+		}
+		got[row{s.ParentName, s.MethodName, s.AliasName, s.Visibility, s.Excluded}] = true
+	}
+
+	want := []row{
+		{"App\\A", "foo", "", "", false},
+		{"App\\B", "foo", "", "", true},
+		{"App\\B", "foo", "bar", "", false},
+		{"App\\A", "baz", "", "private", false},
+		{"App\\B", "foo", "baz2", "public", false},
+		{"App\\A", "foo", "alias3", "private", false},
+	}
+	for _, r := range want {
+		if !got[r] {
+			t.Errorf("missing alias row %+v; got %v", r, got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("unexpected extra alias rows: got %d, want %d (%v)", len(got), len(want), got)
+	}
+}
+
+func TestExtractSymbolsTreeSitter_MalformedTraitAdaptationDoesNotPanic(t *testing.T) {
+	src := []byte(`<?php
+class C {
+    use A {
+        A::foo as;
+    }
+}
+`)
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+	if _, err := ExtractSymbolsTreeSitter(doc); err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+}

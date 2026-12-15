@@ -26,14 +26,15 @@ type parentLookup interface {
 // memberOwnerLookup is an optional extension that reports which class actually
 // declares a member, so usages point at the definition rather than the receiver.
 type memberOwnerLookup interface {
-	MethodOwner(class, member string) (string, bool)
+	MethodOwner(class, member string) (owner, declared string, ok bool)
 	PropertyOwner(class, property string) (string, bool)
 }
 
 type lookupResult struct {
-	typ  Type
-	name string
-	ok   bool
+	typ    Type
+	name   string
+	member string
+	ok     bool
 }
 
 // ScopeTypes maps variable names (with "$") to their inferred type.
@@ -451,11 +452,14 @@ func (r *localResolver) recordMethodCall(n *treesitter.Node) {
 			continue
 		}
 		if r.hasMethod(class, method) {
-			owner := r.methodOwner(class, method)
+			owner, declared := r.methodOwner(class, method)
 			if owner == "" {
 				owner = class
 			}
-			matches = append(matches, owner+"::"+method)
+			if declared == "" {
+				declared = method
+			}
+			matches = append(matches, owner+"::"+declared)
 		}
 	}
 
@@ -483,11 +487,14 @@ func (r *localResolver) recordScopedCall(n *treesitter.Node) {
 	if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
 		matches = append(matches, sig.Class+"::"+sig.Method)
 	} else if r.hasMethod(class, method) {
-		owner := r.methodOwner(class, method)
+		owner, declared := r.methodOwner(class, method)
 		if owner == "" {
 			owner = class
 		}
-		matches = append(matches, owner+"::"+method)
+		if declared == "" {
+			declared = method
+		}
+		matches = append(matches, owner+"::"+declared)
 	}
 
 	matches = dedupeFold(matches)
@@ -796,20 +803,20 @@ func (r *localResolver) cached(key string, load func() lookupResult) lookupResul
 	return res
 }
 
-func (r *localResolver) methodOwner(class, member string) string {
+func (r *localResolver) methodOwner(class, member string) (string, string) {
 	if r.lookup == nil {
-		return ""
+		return "", ""
 	}
 	r.recordDep(class)
 	res := r.cached("mo|"+strings.ToLower(class)+"|"+strings.ToLower(member), func() lookupResult {
 		if ml, ok := r.lookup.(memberOwnerLookup); ok {
-			if owner, found := ml.MethodOwner(class, member); found {
-				return lookupResult{name: owner, ok: true}
+			if owner, declared, found := ml.MethodOwner(class, member); found {
+				return lookupResult{name: owner, member: declared, ok: true}
 			}
 		}
 		return lookupResult{}
 	})
-	return res.name
+	return res.name, res.member
 }
 
 func (r *localResolver) propertyOwner(class, property string) string {

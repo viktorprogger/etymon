@@ -29,6 +29,10 @@ const (
 	// SymbolKindTraitUse is an index edge, not a declaration: Name is the class
 	// using the trait and ParentName is the trait FQCN.
 	SymbolKindTraitUse SymbolKind = "trait_use"
+	// SymbolKindTraitAlias records one trait adaptation row: Name is the class
+	// containing the use statement, ParentName the trait, MethodName the
+	// original method, and AliasName/Visibility/Excluded the adaptation.
+	SymbolKindTraitAlias SymbolKind = "trait_alias"
 )
 
 type Symbol struct {
@@ -40,6 +44,12 @@ type Symbol struct {
 	FilePath     string
 	ReturnType   Type
 	DeclaredType Type
+
+	// Trait adaptation metadata, used by SymbolKindTraitAlias.
+	MethodName string
+	AliasName  string
+	Visibility string
+	Excluded   bool
 }
 
 func IsOffsetInsideUseDeclaration(content []byte, offset int) bool {
@@ -1277,6 +1287,8 @@ func extractTraitUseSymbols(doc *Document, nsInfo *NamespaceInfo) []Symbol {
 								FilePath:   doc.Path,
 							})
 						}
+					case "use_list":
+						edges = append(edges, extractTraitAdaptations(ch, className, doc, nsInfo)...)
 					}
 				}
 			}
@@ -1288,6 +1300,104 @@ func extractTraitUseSymbols(doc *Document, nsInfo *NamespaceInfo) []Symbol {
 	}
 	walk(doc.Tree.RootNode())
 	return edges
+}
+
+// extractTraitAdaptations parses `{ ... }` trait adaptation clauses into alias
+// rows. Malformed clauses are skipped: the index must never fail on them.
+func extractTraitAdaptations(useList *treesitter.Node, className string, doc *Document, nsInfo *NamespaceInfo) []Symbol {
+	var out []Symbol
+	for i := uint(0); i < useList.NamedChildCount(); i++ {
+		clause := useList.NamedChild(i)
+		if clause == nil {
+			continue
+		}
+		switch clause.Kind() {
+		case "use_instead_of_clause":
+			var target, excludedTrait string
+			for j := uint(0); j < clause.NamedChildCount(); j++ {
+				ch := clause.NamedChild(j)
+				switch ch.Kind() {
+				case "class_constant_access_expression":
+					target = nodeText(ch, doc.Content)
+				case "name", "qualified_name", "namespace_name":
+					excludedTrait = nodeText(ch, doc.Content)
+				}
+			}
+			traitName, methodName := splitTraitMethod(target)
+			traitName = resolveQualifiedName(traitName, nsInfo)
+			if methodName == "" {
+				continue
+			}
+			if traitName != "" {
+				out = append(out, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitAlias,
+					ParentName: traitName,
+					MethodName: methodName,
+					Range:      makeRangeFromNode(*clause),
+					FilePath:   doc.Path,
+				})
+			}
+			if excludedTrait != "" {
+				out = append(out, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitAlias,
+					ParentName: resolveQualifiedName(excludedTrait, nsInfo),
+					MethodName: methodName,
+					Excluded:   true,
+					Range:      makeRangeFromNode(*clause),
+					FilePath:   doc.Path,
+				})
+			}
+		case "use_as_clause":
+			var target, aliasName, visibility string
+			seenTarget := false
+			for j := uint(0); j < clause.NamedChildCount(); j++ {
+				ch := clause.NamedChild(j)
+				switch ch.Kind() {
+				case "class_constant_access_expression":
+					if !seenTarget {
+						target = nodeText(ch, doc.Content)
+						seenTarget = true
+					}
+				case "name", "qualified_name", "namespace_name":
+					if !seenTarget {
+						target = nodeText(ch, doc.Content)
+						seenTarget = true
+					} else {
+						aliasName = nodeText(ch, doc.Content)
+					}
+				case "visibility_modifier":
+					visibility = strings.ToLower(nodeText(ch, doc.Content))
+				}
+			}
+			traitName, methodName := splitTraitMethod(target)
+			if methodName == "" {
+				continue
+			}
+			out = append(out, Symbol{
+				Name:       className,
+				Kind:       SymbolKindTraitAlias,
+				ParentName: resolveQualifiedName(traitName, nsInfo),
+				MethodName: methodName,
+				AliasName:  aliasName,
+				Visibility: visibility,
+				Range:      makeRangeFromNode(*clause),
+				FilePath:   doc.Path,
+			})
+		}
+	}
+	return out
+}
+
+// splitTraitMethod splits `Trait::method` into its parts. A bare method name
+// yields an empty trait.
+func splitTraitMethod(text string) (string, string) {
+	text = strings.TrimSpace(text)
+	if idx := strings.LastIndex(text, "::"); idx >= 0 {
+		return strings.TrimSpace(text[:idx]), strings.TrimSpace(text[idx+2:])
+	}
+	return "", text
 }
 
 func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {

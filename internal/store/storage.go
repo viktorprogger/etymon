@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 9
+const IndexFormatVersion = 10
 
 //go:embed schema.sql
 var schemaSQL string
@@ -373,6 +373,11 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 				classNames...); err != nil {
 				return fmt.Errorf("failed to delete from trait_uses: %w", err)
 			}
+			if _, err := tx.Exec(
+				"DELETE FROM trait_aliases WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+				classNames...); err != nil {
+				return fmt.Errorf("failed to delete from trait_aliases: %w", err)
+			}
 		}
 
 		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
@@ -428,6 +433,7 @@ func (s *Storage) CreateIndexes() error {
 		"CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path)",
 		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn)",
 		"CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name)",
+		"CREATE INDEX IF NOT EXISTS idx_trait_aliases_method ON trait_aliases(class_name, alias_name)",
 	}
 	for _, stmt := range indexes {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -544,6 +550,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		inheritanceCols = 2
 		implCols        = 2
 		traitUseCols    = 2
+		traitAliasCols  = 6
 		fileDepCols     = 2
 	)
 
@@ -552,6 +559,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 	inheritanceInsertPrefix := "INSERT OR REPLACE INTO inheritance (child_name, parent_name) VALUES "
 	implementationInsertPrefix := "INSERT OR REPLACE INTO implementations (class_name, interface_name) VALUES "
 	traitUseInsertPrefix := "INSERT OR REPLACE INTO trait_uses (class_name, trait_name) VALUES "
+	traitAliasInsertPrefix := "INSERT OR REPLACE INTO trait_aliases (class_name, trait_name, method_name, alias_name, visibility, excluded) VALUES "
 	fileDepInsertPrefix := "INSERT OR REPLACE INTO file_deps (file_path, dep_fqcn) VALUES "
 
 	var symbolArgs []any
@@ -559,6 +567,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 	var inheritanceArgs []any
 	var implementationArgs []any
 	var traitUseArgs []any
+	var traitAliasArgs []any
 	var fileDepArgs []any
 
 	// Use a map for usage deduplication
@@ -594,6 +603,9 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		if err := execBatchedInsert(tx, traitUseInsertPrefix, traitUseCols, traitUseArgs); err != nil {
 			return err
 		}
+		if err := execBatchedInsert(tx, traitAliasInsertPrefix, traitAliasCols, traitAliasArgs); err != nil {
+			return err
+		}
 		if err := execBatchedInsert(tx, fileDepInsertPrefix, fileDepCols, fileDepArgs); err != nil {
 			return err
 		}
@@ -603,6 +615,7 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		inheritanceArgs = inheritanceArgs[:0]
 		implementationArgs = implementationArgs[:0]
 		traitUseArgs = traitUseArgs[:0]
+		traitAliasArgs = traitAliasArgs[:0]
 		fileDepArgs = fileDepArgs[:0]
 		// Clear the sets for the next batch
 		for k := range usageKeySet {
@@ -650,6 +663,18 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		case analysis.SymbolKindTraitUse:
 			if symbol.Name != "" && symbol.ParentName != "" {
 				traitUseArgs = append(traitUseArgs, symbol.Name, symbol.ParentName)
+				addFileDep(symbol.FilePath, symbol.ParentName)
+			}
+
+		case analysis.SymbolKindTraitAlias:
+			if symbol.Name != "" && symbol.MethodName != "" {
+				excluded := 0
+				if symbol.Excluded {
+					excluded = 1
+				}
+				traitAliasArgs = append(traitAliasArgs,
+					symbol.Name, symbol.ParentName, symbol.MethodName,
+					symbol.AliasName, symbol.Visibility, excluded)
 				addFileDep(symbol.FilePath, symbol.ParentName)
 			}
 
@@ -1164,6 +1189,9 @@ func (s *Storage) ClearFile(filePath string) error {
 		if _, err := tx.Exec("DELETE FROM trait_uses WHERE class_name IN ("+placeholders+")", classNames...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
 			return err
 		}
+		if _, err := tx.Exec("DELETE FROM trait_aliases WHERE class_name IN ("+placeholders+")", classNames...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+			return err
+		}
 	}
 
 	queries := []string{
@@ -1197,6 +1225,7 @@ func (s *Storage) ClearAll() error {
 		"DELETE FROM file_state",
 		"DELETE FROM file_deps",
 		"DELETE FROM trait_uses",
+		"DELETE FROM trait_aliases",
 	}
 
 	for _, query := range queries {

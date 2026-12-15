@@ -69,5 +69,16 @@ CREATE TABLE IF NOT EXISTS trait_uses (
     trait_name TEXT NOT NULL,
     PRIMARY KEY (class_name, trait_name)
 );
+-- Trait method adaptations (`as`, `insteadof`, visibility)
+CREATE TABLE IF NOT EXISTS trait_aliases (
+    class_name  TEXT NOT NULL,
+    trait_name  TEXT NOT NULL,
+    method_name TEXT NOT NULL,
+    alias_name  TEXT NOT NULL DEFAULT '',
+    visibility  TEXT NOT NULL DEFAULT '',
+    excluded    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (class_name, trait_name, method_name, alias_name)
+);
 CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn);
 CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name);
+CREATE INDEX IF NOT EXISTS idx_trait_aliases_method ON trait_aliases(class_name, alias_name);

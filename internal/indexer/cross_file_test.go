@@ -314,3 +314,46 @@ function useIt(A $a) {
 		}
 	}
 }
+
+func TestTraitAdaptationsResolveThroughScheduler(t *testing.T) {
+	dir := t.TempDir()
+
+	writePHPFile(t, dir, "TraitA.php", `<?php
+namespace App;
+trait TraitA {
+    public function foo(): void {}
+}
+`)
+	writePHPFile(t, dir, "TraitB.php", `<?php
+namespace App;
+trait TraitB {
+    public function foo(): void {}
+}
+`)
+	writePHPFile(t, dir, "C.php", `<?php
+namespace App;
+class C {
+    use TraitA, TraitB {
+        TraitB::foo insteadof TraitA;
+        TraitA::foo as bar;
+    }
+}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function useIt(C $c) {
+    $c->foo();
+    $c->bar();
+}
+`)
+
+	idx := newCrossFileIndexer(t, dir)
+
+	names := usageNames(t, idx, caller)
+	if !containsName(names, "App\\TraitB::foo") {
+		t.Fatalf("insteadof winner not resolved; usages = %v", names)
+	}
+	if !containsName(names, "App\\TraitA::foo") {
+		t.Fatalf("trait alias not resolved; usages = %v", names)
+	}
+}

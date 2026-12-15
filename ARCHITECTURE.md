@@ -103,6 +103,7 @@ SQLite-based persistent storage for symbols and relationships.
 - `inheritance`: Class inheritance relationships
 - `implementations`: Interface implementations
 - `trait_uses`: Class/trait membership created by trait use declarations
+- `trait_aliases`: Trait method adaptations (`as` aliases, visibility changes, `insteadof` exclusions)
 - `file_deps`: File-to-FQCN dependency edges for two-pass scheduling
 
 **Type resolution**:
@@ -118,6 +119,10 @@ SQLite-based persistent storage for symbols and relationships.
 - A usage becomes `FQCN::member` only when the receiver resolves to exactly one
   candidate class and the member exists there. Ambiguous or unknown receivers
   keep the bare name, so no usage is bound to an unrelated symbol.
+- Trait method lookup applies adaptations: an alias name resolves to the
+  aliased trait method, `insteadof` excludes the losing trait for the original
+  name, and a private alias is not visible from a descendant. Alias chains are
+  followed with a visited set. Properties and constants are not aliased.
 - `ReindexFile` runs Pass 1 synchronously, flushes the batch, registers with the
   scheduler, and waits for its Pass 2 generation. A file that changed between
   passes is rerun through Pass 1 a bounded number of times; a failing Pass 2 is
