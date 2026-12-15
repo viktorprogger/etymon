@@ -91,7 +91,7 @@ func (t *changeThrottle) Stop() {
 
 	// Wait for any flush already in progress so no callback runs after Stop returns.
 	t.flushMu.Lock()
-	defer t.flushMu.Unlock()
+	defer t.flushMu.Unlock() //nolint:gocritic // lock/unlock pair is a barrier, not a critical section
 }
 
 func (t *changeThrottle) fire(gen uint64) {
