@@ -85,6 +85,36 @@ func nodeTextBytes(n *treesitter.Node, content []byte) string {
 	return string(content[start:end])
 }
 
+func closureUseContains(scope *treesitter.Node, name string, content []byte) bool {
+	var useClause *treesitter.Node
+	for i := uint(0); i < scope.NamedChildCount(); i++ {
+		ch := scope.NamedChild(i)
+		if ch != nil && ch.Kind() == "anonymous_function_use_clause" {
+			useClause = ch
+			break
+		}
+	}
+	if useClause == nil {
+		return false
+	}
+	var walk func(n *treesitter.Node) bool
+	walk = func(n *treesitter.Node) bool {
+		if n == nil {
+			return false
+		}
+		if n.Kind() == "variable_name" {
+			return strings.TrimPrefix(nodeTextBytes(n, content), "$") == name
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			if walk(n.NamedChild(i)) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(useClause)
+}
+
 func scopeDeclaresParameter(scope *treesitter.Node, name string, content []byte) bool {
 	params := scope.ChildByFieldName("parameters")
 	if params == nil {
@@ -231,7 +261,16 @@ func CollectVariableRenameEdits(doc *Document, offset int, newName string) ([]Ra
 			break
 		}
 	}
-	if inUseClause {
+	linkedByUse := inUseClause
+	if !linkedByUse && scopeIdx >= 0 && path[scopeIdx].Kind() == "anonymous_function" {
+		// A variable inside a closure body bound by `use ($x)` belongs to the
+		// outer binding; rename the outer scope and every inner use.
+		if !scopeDeclaresParameter(path[scopeIdx], oldName, doc.Content) &&
+			closureUseContains(path[scopeIdx], oldName, doc.Content) {
+			linkedByUse = true
+		}
+	}
+	if linkedByUse {
 		for idx := scopeIdx - 1; idx >= 0; idx-- {
 			if isScopeKind(path[idx].Kind()) {
 				scopeIdx = idx

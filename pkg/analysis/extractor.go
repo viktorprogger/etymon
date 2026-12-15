@@ -1538,6 +1538,10 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 
 	case "method_name":
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
+		if className == "" {
+			// Methods inside anonymous classes have no stable owner class.
+			return nil
+		}
 		fullName := className + "::" + content
 
 		returnType := signatureReturnType(
@@ -1560,6 +1564,9 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 
 	case "property_name":
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
+		if className == "" {
+			return nil
+		}
 		fullName := className + "::" + content
 
 		return &Symbol{
@@ -1633,17 +1640,25 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		}
 
 	case "const_usage":
+		// Class constants: the class/qualifier is the first named child of
+		// class_constant_access_expression; the grammar has no "class" field.
+		if strings.EqualFold(content, "class") {
+			// Foo::class is a magic class-name constant, not a declared member.
+			return nil
+		}
 		className := ""
-		if p := c.Node.Parent(); p != nil {
-			if p.Kind() == "class_constant_access_expression" {
-				classNode := p.ChildByFieldName("class")
-				if classNode != nil {
-					className = resolveQualifiedNameWithNamespace(nodeText(classNode, doc.Content), nsInfo, localNS)
+		if p := c.Node.Parent(); p != nil && p.Kind() == "class_constant_access_expression" {
+			for i := uint(0); i < p.NamedChildCount(); i++ {
+				ch := p.NamedChild(i)
+				if ch == nil || ch.Id() == c.Node.Id() {
+					continue
 				}
+				className = resolveQualifiedNameWithNamespace(nodeText(ch, doc.Content), nsInfo, localNS)
+				break
 			}
 		}
 		if className == "" {
-			className = resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
+			return nil
 		}
 		return &Symbol{
 			Name:       className + "::" + content,
@@ -1731,6 +1746,10 @@ func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *Namesp
 	parent := node.Parent()
 	for parent != nil {
 		kindID := parent.KindId()
+		if parent.Kind() == "anonymous_class" {
+			// Do not attribute anonymous-class members or $this to an outer class.
+			return ""
+		}
 		if kindID == kindClassDeclaration || kindID == kindInterfaceDeclaration || kindID == kindTraitDeclaration || kindID == kindEnumDeclaration {
 			for i := uint(0); i < parent.ChildCount(); i++ {
 				child := parent.Child(i)

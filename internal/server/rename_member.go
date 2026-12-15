@@ -276,6 +276,21 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 	for _, occ := range occurrences {
 		touched[occ.path] = true
 	}
+	var memberOwners []string
+	if !isFunction {
+		seenOwner := make(map[string]bool)
+		for _, decl := range declarations {
+			key := strings.ToLower(decl.ParentName)
+			if decl.ParentName == "" || seenOwner[key] {
+				continue
+			}
+			seenOwner[key] = true
+			memberOwners = append(memberOwners, decl.ParentName)
+		}
+		if len(memberOwners) == 0 && symbol.ParentName != "" {
+			memberOwners = append(memberOwners, symbol.ParentName)
+		}
+	}
 	for path := range touched {
 		content, err := s.getFileContent(path)
 		if err != nil {
@@ -292,13 +307,15 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 			}
 			continue
 		}
-		for _, edit := range analysis.FindPhpDocEditsForMember(content, symbol.ParentName, strings.TrimPrefix(member, "$"), newName) {
-			occurrences = append(occurrences, renameOccurrence{
-				path:  path,
-				start: positionAt(content, edit.Start),
-				end:   positionAt(content, edit.End),
-				text:  edit.Text,
-			})
+		for _, owner := range memberOwners {
+			for _, edit := range analysis.FindPhpDocEditsForMember(content, owner, strings.TrimPrefix(member, "$"), newName) {
+				occurrences = append(occurrences, renameOccurrence{
+					path:  path,
+					start: positionAt(content, edit.Start),
+					end:   positionAt(content, edit.End),
+					text:  edit.Text,
+				})
+			}
 		}
 	}
 

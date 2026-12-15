@@ -22,6 +22,9 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
+	if s.isStubPath(filePath) {
+		return nil, nil
+	}
 
 	s.syncPendingChanges(filePath)
 
@@ -101,6 +104,9 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 	filePath, err := util.URIToPath(params.TextDocument.URI)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
+	}
+	if s.isStubPath(filePath) {
+		return nil, nil
 	}
 
 	s.syncPendingChanges(filePath)

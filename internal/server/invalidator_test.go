@@ -117,3 +117,22 @@ func TestReindexQueueWaitFor(t *testing.T) {
 	}
 	q.Wait()
 }
+
+func TestSymbolSignatureIncludesTemplateFields(t *testing.T) {
+	base := store.SymbolInfo{Kind: "method", ReturnType: "T", ParamTypes: "$x=T"}
+	changed := base
+	changed.ParamTypes = "$x=U"
+	if symbolSignature(base) == symbolSignature(changed) {
+		t.Fatal("symbolSignature must change when parameter types change")
+	}
+	changed = base
+	changed.TemplateParams = "T"
+	if symbolSignature(base) == symbolSignature(changed) {
+		t.Fatal("symbolSignature must change when template params change")
+	}
+	changed = base
+	changed.TemplateArgs = "App\\Collection<T>"
+	if symbolSignature(base) == symbolSignature(changed) {
+		t.Fatal("symbolSignature must change when template args change")
+	}
+}

@@ -1136,6 +1136,10 @@ func (i *Indexer) buildReindexResult(filePath string) reindexResult {
 		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to extract symbols: %w", err)}
 	}
 	symbols = analysis.ResolveLocalUsageTypes(doc, symbols)
+	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
+		s.FilePath = filePath
+		symbols = append(symbols, s)
+	}
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
 	}
@@ -1352,6 +1356,12 @@ func (i *Indexer) FilesDependingOnAny(fqcns []string) ([]string, error) {
 // ClearStubsNotUnder drops stub-origin files from removed stub roots.
 func (i *Indexer) ClearStubsNotUnder(roots []string) error {
 	return i.storage.ClearStubsNotUnder(roots)
+}
+
+// FileRelationFingerprint returns a canonical fingerprint of the hierarchy and
+// trait relationship rows owned by classes declared in filePath.
+func (i *Indexer) FileRelationFingerprint(filePath string) (string, error) {
+	return i.storage.FileRelationFingerprint(filePath)
 }
 
 func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {

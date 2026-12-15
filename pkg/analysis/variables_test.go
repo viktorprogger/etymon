@@ -161,3 +161,21 @@ function f() {
 		t.Fatal("expected invalid new name to be rejected")
 	}
 }
+
+func TestCollectVariableRenameEditsClosureBodyFollowsUseBinding(t *testing.T) {
+	src := `<?php
+function f($x) {
+    echo $x;
+    $g = function () use ($x) { return $x + 1; };
+}
+`
+	doc := parseVariablesDoc(t, src)
+	// Select the inner `$x` in the closure body (last occurrence).
+	edits, err := CollectVariableRenameEdits(doc, offsetOf(t, src, "$x", 4), "renamed")
+	if err != nil {
+		t.Fatalf("CollectVariableRenameEdits failed: %v", err)
+	}
+	if len(edits) != 4 {
+		t.Fatalf("curve use-bound variable rename must cover outer and closure, got %d: %+v", len(edits), edits)
+	}
+}

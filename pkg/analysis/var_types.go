@@ -835,13 +835,19 @@ func (r *localResolver) genericClassType(class string, bindings TemplateBindings
 	if len(params) == 0 || len(bindings) == 0 {
 		return namedClassType(class)
 	}
+	// Keep the bound prefix of the parameter list: a partially bound class still
+	// lets receiverBindings map the leading arguments. An unbound parameter in
+	// the middle cannot be represented positionally, so stop there.
 	args := make([]Type, 0, len(params))
 	for _, param := range params {
 		bound, ok := bindings[param.Name]
 		if !ok || bound.IsUnknown() {
-			return namedClassType(class)
+			break
 		}
 		args = append(args, bound)
+	}
+	if len(args) == 0 {
+		return namedClassType(class)
 	}
 	return Type{Union: []Conjunct{{Members: []NamedType{{Name: class, Args: args}}}}}
 }

@@ -37,6 +37,11 @@
   )
 ) @property_def
 
+; Constructor promoted properties are properties too
+(property_promotion_parameter
+  name: (variable_name) @property_name
+) @property_def
+
 ; Find symbol usages
 (qualified_name) @usage
 

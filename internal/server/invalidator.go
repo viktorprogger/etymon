@@ -37,7 +37,7 @@ func newInvalidator(server *Server) *invalidator {
 // Schedule requests a reindex of filePath. Repeated requests coalesce: the
 // queued run always processes the latest generation.
 func (inv *invalidator) Schedule(filePath string, priority bool) {
-	if filePath == "" || inv.server.reindexQueue == nil {
+	if filePath == "" || inv.server.reindexQueue == nil || inv.server.isStubPath(filePath) {
 		return
 	}
 	inv.mu.Lock()
@@ -99,6 +99,7 @@ func (inv *invalidator) run(filePath string) {
 	}
 
 	oldSymbols, _ := idx.FindSymbolsByFile(filePath)
+	oldRelations, _ := idx.FileRelationFingerprint(filePath)
 	// Dependents are captured before the file's rows are replaced: a deleted
 	// class can otherwise lose its reverse edges mid-cascade.
 	beforeByOwner := make(map[string][]string)
@@ -110,7 +111,15 @@ func (inv *invalidator) run(filePath string) {
 	inv.server.reconcileChangedFile(idx, filePath)
 
 	newSymbols, _ := idx.FindSymbolsByFile(filePath)
+	newRelations, _ := idx.FileRelationFingerprint(filePath)
 	owners := changedOwnerClasses(oldSymbols, newSymbols)
+	if oldRelations != newRelations {
+		// Hierarchy, interface, trait use, or trait adaptation changes do not
+		// necessarily change declaration rows, yet dependents must re-resolve.
+		owners = append(owners, symbolOwnerClasses(oldSymbols)...)
+		owners = append(owners, symbolOwnerClasses(newSymbols)...)
+		owners = dedupeStrings(owners)
+	}
 	if len(owners) == 0 {
 		return
 	}
@@ -143,7 +152,25 @@ func (inv *invalidator) finish(filePath string, gen uint64) {
 }
 
 func symbolSignature(sym store.SymbolInfo) string {
-	return sym.Kind + "\x00" + sym.ReturnType + "\x00" + sym.DeclaredType + "\x00" + sym.ParentName
+	return sym.Kind + "\x00" + sym.ReturnType + "\x00" + sym.DeclaredType + "\x00" + sym.ParentName +
+		"\x00" + sym.TemplateParams + "\x00" + sym.TemplateArgs + "\x00" + sym.ParamTypes
+}
+
+func dedupeStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, v)
+	}
+	return out
 }
 
 func symbolOwner(sym store.SymbolInfo) string {

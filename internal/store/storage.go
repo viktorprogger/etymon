@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 15
+const IndexFormatVersion = 16
 
 //go:embed schema.sql
 var schemaSQL string
@@ -331,10 +331,13 @@ func (s *Storage) DropIndexes() error {
 // Signature is one declaration's identity and type shape, used to classify
 // what changed when a file is reindexed.
 type Signature struct {
-	Name         string
-	Kind         string
-	ReturnType   string
-	DeclaredType string
+	Name           string
+	Kind           string
+	ReturnType     string
+	DeclaredType   string
+	TemplateParams string
+	TemplateArgs   string
+	ParamTypes     string
 }
 
 // FileDelta describes the declaration-level change of one reindexed file.
@@ -369,10 +372,13 @@ func signaturesFromSymbols(symbols []analysis.Symbol) map[string]Signature {
 			continue
 		}
 		sig := Signature{
-			Name:         sym.Name,
-			Kind:         string(sym.Kind),
-			ReturnType:   sym.ReturnType.String(),
-			DeclaredType: sym.DeclaredType.String(),
+			Name:           sym.Name,
+			Kind:           string(sym.Kind),
+			ReturnType:     sym.ReturnType.String(),
+			DeclaredType:   sym.DeclaredType.String(),
+			TemplateParams: sym.TemplateParams.String(),
+			TemplateArgs:   sym.TemplateArgs,
+			ParamTypes:     sym.ParamTypes,
 		}
 		out[signatureKey(sig)] = sig
 	}
@@ -430,7 +436,7 @@ func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, erro
 		placeholders := strings.Repeat("?,", len(filePaths)-1) + "?"
 
 		sigRows, err := tx.Query(
-			"SELECT file_path, name, kind, return_type, declared_type FROM symbols WHERE file_path IN ("+placeholders+")", //nolint:gosec // SQL uses internal constants, not user input
+			"SELECT file_path, name, kind, return_type, declared_type, template_params, template_args, param_types FROM symbols WHERE file_path IN ("+placeholders+")", //nolint:gosec // SQL uses internal constants, not user input
 			args...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query old signatures: %w", err)
@@ -438,7 +444,7 @@ func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, erro
 		for sigRows.Next() {
 			var path string
 			var sig Signature
-			if err := sigRows.Scan(&path, &sig.Name, &sig.Kind, &sig.ReturnType, &sig.DeclaredType); err != nil {
+			if err := sigRows.Scan(&path, &sig.Name, &sig.Kind, &sig.ReturnType, &sig.DeclaredType, &sig.TemplateParams, &sig.TemplateArgs, &sig.ParamTypes); err != nil {
 				sigRows.Close()
 				return nil, fmt.Errorf("failed to scan old signature: %w", err)
 			}
@@ -1313,6 +1319,43 @@ func (s *Storage) FileDependencies(filePath string) ([]string, error) {
 		deps = append(deps, dep)
 	}
 	return deps, rows.Err()
+}
+
+// FileRelationFingerprint returns a canonical fingerprint of the hierarchy,
+// implementation, trait use, and trait adaptation rows owned by classes
+// declared in filePath. It lets invalidation detect structural changes that do
+// not alter declaration rows.
+func (s *Storage) FileRelationFingerprint(filePath string) (string, error) {
+	query := `
+SELECT 'inh|' || child_name || '|' || parent_name FROM inheritance
+WHERE lower(child_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+UNION ALL
+SELECT 'impl|' || class_name || '|' || interface_name FROM implementations
+WHERE lower(class_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+UNION ALL
+SELECT 'trait|' || class_name || '|' || trait_name FROM trait_uses
+WHERE lower(class_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+UNION ALL
+SELECT 'alias|' || class_name || '|' || trait_name || '|' || method_name || '|' || alias_name || '|' || visibility || '|' || excluded FROM trait_aliases
+WHERE lower(class_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+ORDER BY 1`
+	rows, err := s.db.Query(query, filePath, filePath, filePath, filePath)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var parts []string
+	for rows.Next() {
+		var part string
+		if err := rows.Scan(&part); err != nil {
+			return "", err
+		}
+		parts = append(parts, part)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return strings.Join(parts, "\n"), nil
 }
 
 // FilesDependingOn returns the files whose dependency set contains fqcn.

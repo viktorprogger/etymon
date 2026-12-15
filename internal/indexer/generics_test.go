@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -149,4 +150,40 @@ function run() {
 	if count != 2 {
 		t.Fatalf("expected constructor and call template bindings across files, got %d in %v", count, names)
 	}
+}
+
+func TestReindexAllKeepsPhpDocUsages(t *testing.T) {
+	dir := t.TempDir()
+	writePHPFile(t, dir, "A.php", `<?php
+namespace App;
+class A {}
+`)
+	docFile := writePHPFile(t, dir, "doc.php", `<?php
+namespace App;
+/** @var \App\A $a */
+function f() {}
+`)
+	idx, err := NewIndexer(IndexerConfig{
+		RootPath:       dir,
+		WorkspaceRoots: []string{dir},
+		DBPath:         filepath.Join(dir, "test.db"),
+	})
+	if err != nil {
+		t.Fatalf("NewIndexer failed: %v", err)
+	}
+	if err := idx.ReindexAll(nil); err != nil {
+		t.Fatalf("ReindexAll failed: %v", err)
+	}
+	defer idx.Stop()
+
+	usages, err := idx.FindUsagesByFile(docFile)
+	if err != nil {
+		t.Fatalf("FindUsagesByFile failed: %v", err)
+	}
+	for _, usage := range usages {
+		if usage.SymbolName == "App\\A" {
+			return
+		}
+	}
+	t.Fatalf("ReindexAll dropped PHPDoc usage: %+v", usages)
 }

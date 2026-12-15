@@ -313,3 +313,35 @@ class P {
 		t.Fatalf("unexpected replacements: %+v", counts)
 	}
 }
+
+func TestHandleRenamePromotedProperty(t *testing.T) {
+	ts := NewTestServer(t)
+	path := filepath.Join(ts.tmpDir, "Promoted.php")
+	src := `<?php
+namespace App;
+class Promoted {
+    public function __construct(private int $value) {}
+    public function get(): int { return $this->value; }
+}
+`
+	writeFile(t, path, src)
+	idx := ts.InitIndexer()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	idx.WaitForReady()
+	t.Cleanup(func() { idx.Stop() })
+
+	symbol, err := idx.FindMemberDefinition("App\\Promoted", "value")
+	if err != nil || symbol == nil {
+		t.Fatalf("promoted property not indexed: %v, %+v", err, symbol)
+	}
+	edit, err := ts.handleMemberRename(nil, idx, symbol, "amount")
+	if err != nil {
+		t.Fatalf("handleMemberRename failed: %v", err)
+	}
+	edits := collectRenameEdits(t, edit)[path]
+	if len(edits) != 2 {
+		t.Fatalf("expected promoted parameter and $this usage renamed, got %+v", edits)
+	}
+}

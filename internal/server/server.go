@@ -270,6 +270,9 @@ func (s *Server) flushChangedFiles(paths []string) {
 }
 
 func (s *Server) reconcileChangedFile(idx *indexer.Indexer, filePath string) {
+	if s.isStubPath(filePath) {
+		return
+	}
 	idx.WaitForReady()
 	if s.isStopped() {
 		return
@@ -436,11 +439,11 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 		logger.Warn("failed to start file watcher; continuing without filesystem watching", "error", err)
 	}
 
-	if len(cfg.StubPaths) > 0 {
-		for _, idx := range mgr.GetAllIndexers() {
-			if err := idx.ClearStubsNotUnder(cfg.StubPaths); err != nil {
-				logger.Warn("failed to clear stale stub files", "error", err)
-			}
+	// Always clear stale stub rows, including when stub paths were removed from
+	// the configuration entirely: disabling stubs must drop their indexed files.
+	for _, idx := range mgr.GetAllIndexers() {
+		if err := idx.ClearStubsNotUnder(cfg.StubPaths); err != nil {
+			logger.Warn("failed to clear stale stub files", "error", err)
 		}
 	}
 

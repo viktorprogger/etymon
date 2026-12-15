@@ -455,3 +455,50 @@ function run() {
 		t.Fatalf("expected constructor and call template bindings, got %d in %v", count, gotResolved)
 	}
 }
+
+func TestPartialConstructorTemplateBindings(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+/**
+ * @template T
+ * @template U
+ */
+class Pair {
+    /** @param T $first */
+    public function __construct($first) {}
+    /** @return T */
+    public function first() {}
+}
+
+class Foo { public function m(): void {} }
+class Bar { public function m(): void {} }
+
+function run() {
+    $pair = new Pair(new Foo());
+    $pair->first()->m();
+}
+`)
+	doc, err := Parse(context.Background(), src, "partial.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract error: %v", err)
+	}
+	resolved := ResolveUsageTypes(doc, symbols, &fakeLookup{
+		methods: map[string]Type{"app\\foo::m": namedClassType("void")},
+	})
+	gotResolved, _ := classifyUsages(resolved)
+	found := false
+	for _, n := range gotResolved {
+		if n == "App\\Foo::m" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("partially bound Pair<T,U> did not substitute T; resolved=%v", gotResolved)
+	}
+}

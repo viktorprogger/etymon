@@ -261,3 +261,30 @@ func TestTemplateParamsRoundTrip(t *testing.T) {
 		t.Fatalf("TemplateParams = %q", info.TemplateParams)
 	}
 }
+
+func TestClearStubsNotUnderEmptyRemovesAllStubs(t *testing.T) {
+	storage, err := NewStorage(filepath.Join(t.TempDir(), "clearstubs.db"))
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+	stub := testSymbol("PDO", analysis.SymbolKindClass, "", 0)
+	stub.FilePath = "/stubs/PDO.php"
+	ws := testSymbol("App\\Foo", analysis.SymbolKindClass, "", 0)
+	ws.FilePath = "/project/Foo.php"
+	if err := storage.ReindexFiles([]FileSymbols{
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/stubs", Symbols: []analysis.Symbol{stub}},
+		{FilePath: "/project/Foo.php", MtimeNs: 1, Size: 1, Symbols: []analysis.Symbol{ws}},
+	}); err != nil {
+		t.Fatalf("ReindexFiles failed: %v", err)
+	}
+	if err := storage.ClearStubsNotUnder(nil); err != nil {
+		t.Fatalf("ClearStubsNotUnder(nil) failed: %v", err)
+	}
+	if rows, _ := storage.GetSymbolsByFile("/stubs/PDO.php"); len(rows) != 0 {
+		t.Fatalf("stub rows survived: %+v", rows)
+	}
+	if rows, _ := storage.GetSymbolsByFile("/project/Foo.php"); len(rows) == 0 {
+		t.Fatal("workspace rows were removed")
+	}
+}
