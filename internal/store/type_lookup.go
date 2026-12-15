@@ -92,6 +92,16 @@ func (l *Lookup) MethodOwner(class, member string) (string, string, bool) {
 	return info.ParentName, shortSymbolMember(info.Name), true
 }
 
+// TemplateParamsOf returns the declared template parameters of a class or
+// function/method symbol.
+func (l *Lookup) TemplateParamsOf(symbolName string) analysis.TemplateParams {
+	info, err := l.storage.FindSymbolByName(symbolName)
+	if err != nil || info == nil {
+		return nil
+	}
+	return analysis.ParseTemplateParams(info.TemplateParams)
+}
+
 // Ancestors returns class and every ancestor through inheritance,
 // implementations, and trait use. It adapts the optional analysis interface
 // used for generic Traversable checks.

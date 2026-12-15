@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -185,5 +186,60 @@ func TestElementAndKeyType(t *testing.T) {
 		if got := typ.KeyType().String(); got != tc.key {
 			t.Errorf("KeyType(%s) = %q, want %q", tc.in, got, tc.key)
 		}
+	}
+}
+
+func TestTemplateParamsRoundTrip(t *testing.T) {
+	cases := []string{"", "T", "T=iterable", "T;U=array<int,App\\Foo>"}
+	for _, text := range cases {
+		params := ParseTemplateParams(text)
+		if got := params.String(); got != text {
+			t.Errorf("round trip %q = %q", text, got)
+		}
+	}
+	if got := ParseTemplateParams(";=;T;;").String(); got != "T" {
+		t.Errorf("malformed parse = %q, want T", got)
+	}
+}
+
+func TestTemplateSubstitute(t *testing.T) {
+	bindings := TemplateBindings{
+		"T": ParseCanonicalType("App\\Foo"),
+		"U": ParseCanonicalType("App\\Bar|int"),
+	}
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"T", "App\\Foo"},
+		{"Collection<T>", "Collection<App\\Foo>"},
+		{"T|null", "App\\Foo"},
+		{"T&App\\Base", "App\\Foo&App\\Base"},
+		{"U", "App\\Bar|int"},
+		{"Collection<U>", "Collection<App\\Bar|int>"},
+		{"Unknown", "Unknown"},
+	}
+	for _, tc := range cases {
+		if got := ParseCanonicalType(tc.in).Substitute(bindings).String(); got != tc.want {
+			t.Errorf("Substitute(%s) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	unbound := TemplateBindings{"T": {}}
+	if got := ParseCanonicalType("T").Substitute(unbound).String(); got != "" {
+		t.Errorf("unbound template = %q, want unknown", got)
+	}
+
+	cyclic := TemplateBindings{
+		"T": ParseCanonicalType("Collection<U>"),
+		"U": ParseCanonicalType("T"),
+	}
+	if got := ParseCanonicalType("T").Substitute(cyclic).String(); strings.Contains(got, "T") || strings.Contains(got, "U") {
+		t.Errorf("cyclic template left a declared name: %q", got)
+	}
+
+	// A name not declared in the bindings is an ordinary class, not a template.
+	if got := ParseCanonicalType("T").Substitute(TemplateBindings{"U": ParseCanonicalType("int")}).String(); got != "T" {
+		t.Errorf("undeclared name = %q, want T", got)
 	}
 }

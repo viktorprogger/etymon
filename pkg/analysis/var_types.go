@@ -31,6 +31,12 @@ type ancestorLookup interface {
 	Ancestors(class string) ([]string, bool)
 }
 
+// templateParamsLookup is an optional extension exposing declared template
+// parameters for a class or function/method symbol.
+type templateParamsLookup interface {
+	TemplateParamsOf(symbolName string) TemplateParams
+}
+
 type memberOwnerLookup interface {
 	MethodOwner(class, member string) (owner, declared string, ok bool)
 	PropertyOwner(class, property string) (string, bool)
@@ -50,11 +56,13 @@ type methodSignature struct {
 	Class  string
 	Method string
 	Return Type
+	Params TemplateParams
 }
 
 type functionSignature struct {
 	Name   string
 	Return Type
+	Params TemplateParams
 }
 
 type localResolver struct {
@@ -69,6 +77,10 @@ type localResolver struct {
 	lookup     TypeLookup
 	cache      map[string]lookupResult
 	deps       map[string]struct{}
+	// classTemplates holds template declarations from the current document;
+	// templateCache memoizes lookups for the rest.
+	classTemplates map[string]TemplateParams
+	templateCache  map[string]TemplateParams
 }
 
 // ResolveLocalUsageTypes rewrites usage symbol names that can be resolved from
@@ -99,16 +111,18 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 	}
 
 	r := &localResolver{
-		doc:        doc,
-		ns:         buildNamespaceInfoFromDoc(doc),
-		env:        ScopeTypes{},
-		methods:    make(map[string]methodSignature),
-		properties: make(map[string]Type),
-		functions:  make(map[string]functionSignature),
-		fixes:      make(map[uint32]string),
-		lookup:     lookup,
-		cache:      make(map[string]lookupResult),
-		deps:       make(map[string]struct{}),
+		doc:            doc,
+		ns:             buildNamespaceInfoFromDoc(doc),
+		env:            ScopeTypes{},
+		methods:        make(map[string]methodSignature),
+		properties:     make(map[string]Type),
+		functions:      make(map[string]functionSignature),
+		fixes:          make(map[uint32]string),
+		lookup:         lookup,
+		cache:          make(map[string]lookupResult),
+		deps:           make(map[string]struct{}),
+		classTemplates: make(map[string]TemplateParams),
+		templateCache:  make(map[string]TemplateParams),
 	}
 
 	for _, s := range symbols {
@@ -116,14 +130,18 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 		case SymbolKindMethod:
 			if s.ParentName != "" {
 				key := strings.ToLower(s.ParentName + "::" + shortMemberName(s.Name))
-				r.methods[key] = methodSignature{Class: s.ParentName, Method: shortMemberName(s.Name), Return: s.ReturnType}
+				r.methods[key] = methodSignature{Class: s.ParentName, Method: shortMemberName(s.Name), Return: s.ReturnType, Params: s.TemplateParams}
 			}
 		case SymbolKindProperty:
 			if s.ParentName != "" {
 				r.properties[s.ParentName+"::"+strings.TrimPrefix(shortMemberName(s.Name), "$")] = s.DeclaredType
 			}
 		case SymbolKindFunction:
-			r.functions[strings.ToLower(s.Name)] = functionSignature{Name: s.Name, Return: s.ReturnType}
+			r.functions[strings.ToLower(s.Name)] = functionSignature{Name: s.Name, Return: s.ReturnType, Params: s.TemplateParams}
+		case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
+			if len(s.TemplateParams) > 0 {
+				r.classTemplates[strings.ToLower(s.Name)] = s.TemplateParams
+			}
 		}
 	}
 
@@ -633,6 +651,11 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 				return namedClassType(class)
 			case "anonymous_class":
 				return Type{}
+			case "variable_name":
+				if target, ok := classStringTarget(r.exprType(ch)); ok {
+					r.recordDep(target)
+					return namedClassType(target)
+				}
 			}
 		}
 		return Type{}
@@ -719,16 +742,57 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 	method := nodeText(nameNode, r.doc.Content)
 
 	var out Type
-	for _, class := range r.exprType(obj).TopLevelClassNames() {
-		if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
-			out = unionTypes(out, r.resolveMarkers(sig.Return, sig.Class))
-			continue
-		}
-		if typ, ok := r.methodReturn(class, method); ok {
-			out = unionTypes(out, typ)
+	for _, conjunct := range r.exprType(obj).Union {
+		for _, named := range conjunct.Members {
+			if named.Builtin {
+				continue
+			}
+			bindings := r.receiverBindings(named.Name, named.Args)
+			if sig, ok := r.methods[strings.ToLower(named.Name+"::"+method)]; ok {
+				out = unionTypes(out, r.resolveMarkers(sig.Return.Substitute(bindings), sig.Class))
+				continue
+			}
+			if typ, ok := r.methodReturn(named.Name, method); ok {
+				out = unionTypes(out, typ.Substitute(bindings))
+			}
 		}
 	}
 	return out
+}
+
+// receiverBindings maps a class's template parameters to the generic
+// arguments of the receiver type.
+func (r *localResolver) receiverBindings(class string, args []Type) TemplateBindings {
+	params := r.templateParamsOf(class)
+	if len(params) == 0 || len(args) == 0 {
+		return nil
+	}
+	bindings := make(TemplateBindings, len(params))
+	for i, param := range params {
+		if i >= len(args) || args[i].IsUnknown() {
+			continue
+		}
+		bindings[param.Name] = args[i]
+	}
+	return bindings
+}
+
+func (r *localResolver) templateParamsOf(symbolName string) TemplateParams {
+	key := strings.ToLower(symbolName)
+	if params, ok := r.templateCache[key]; ok {
+		return params
+	}
+	var params TemplateParams
+	if declared, ok := r.classTemplates[key]; ok {
+		params = declared
+	} else if r.lookup != nil {
+		if tl, ok := r.lookup.(templateParamsLookup); ok {
+			r.recordDep(symbolName)
+			params = tl.TemplateParamsOf(symbolName)
+		}
+	}
+	r.templateCache[key] = params
+	return params
 }
 
 func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
@@ -740,13 +804,19 @@ func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
 	prop := strings.TrimPrefix(nodeText(nameNode, r.doc.Content), "$")
 
 	var out Type
-	for _, class := range r.exprType(obj).TopLevelClassNames() {
-		if typ, ok := r.properties[class+"::"+prop]; ok {
-			out = unionTypes(out, r.resolveMarkers(typ, class))
-			continue
-		}
-		if typ, ok := r.propertyType(class, prop); ok {
-			out = unionTypes(out, typ)
+	for _, conjunct := range r.exprType(obj).Union {
+		for _, named := range conjunct.Members {
+			if named.Builtin {
+				continue
+			}
+			bindings := r.receiverBindings(named.Name, named.Args)
+			if typ, ok := r.properties[named.Name+"::"+prop]; ok {
+				out = unionTypes(out, r.resolveMarkers(typ.Substitute(bindings), named.Name))
+				continue
+			}
+			if typ, ok := r.propertyType(named.Name, prop); ok {
+				out = unionTypes(out, typ.Substitute(bindings))
+			}
 		}
 	}
 	return out
@@ -786,6 +856,13 @@ func (r *localResolver) scopedPropertyType(n *treesitter.Node) Type {
 }
 
 func (r *localResolver) scopeClass(scope *treesitter.Node) string {
+	if scope.Kind() == "variable_name" {
+		if target, ok := classStringTarget(r.exprType(scope)); ok {
+			r.recordDep(target)
+			return target
+		}
+		return ""
+	}
 	text := nodeText(scope, r.doc.Content)
 	switch text {
 	case "self", "static":
@@ -910,6 +987,27 @@ func (r *localResolver) bindPattern(n *treesitter.Node, typ Type) {
 // elementType interprets generic arguments of a container.
 func (r *localResolver) elementType(t Type) Type {
 	return t.ElementTypeWith(r.isTraversable)
+}
+
+// classStringTarget extracts T from class-string<T> when T is exactly one
+// named class or interface. Unions and unknown arguments bind nothing.
+func classStringTarget(t Type) (string, bool) {
+	if len(t.Union) != 1 || len(t.Union[0].Members) != 1 {
+		return "", false
+	}
+	m := t.Union[0].Members[0]
+	if !m.Builtin || m.Name != "class-string" || len(m.Args) != 1 {
+		return "", false
+	}
+	arg := m.Args[0]
+	if len(arg.Union) != 1 || len(arg.Union[0].Members) != 1 {
+		return "", false
+	}
+	target := arg.Union[0].Members[0]
+	if target.Builtin || target.Name == "" || len(target.Args) != 0 {
+		return "", false
+	}
+	return target.Name, true
 }
 
 // keyType interprets generic key arguments of a container.

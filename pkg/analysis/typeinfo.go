@@ -107,6 +107,159 @@ func (t Type) AllClassNames() []string {
 	return sortedKeys(seen)
 }
 
+// TemplateParam is one declared template parameter with an optional bound.
+type TemplateParam struct {
+	Name  string
+	Bound Type
+}
+
+// TemplateParams is a declaration-order list of template parameters.
+type TemplateParams []TemplateParam
+
+// TemplateBindings maps template names to concrete types.
+type TemplateBindings map[string]Type
+
+// MaxTemplateDepth bounds recursive template substitution.
+const MaxTemplateDepth = 8
+
+// String encodes template declarations canonically: parameters are separated
+// by ";", a bound follows "=".
+func (p TemplateParams) String() string {
+	parts := make([]string, 0, len(p))
+	for _, param := range p {
+		text := param.Name
+		if !param.Bound.IsUnknown() {
+			text += "=" + param.Bound.String()
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, ";")
+}
+
+// ParseTemplateParams decodes the canonical template declaration text.
+// Malformed entries are skipped.
+func ParseTemplateParams(text string) TemplateParams {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	var out TemplateParams
+	for _, part := range strings.Split(text, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name := part
+		bound := Type{}
+		if idx := strings.Index(part, "="); idx >= 0 {
+			name = strings.TrimSpace(part[:idx])
+			bound = ParseCanonicalType(strings.TrimSpace(part[idx+1:]))
+		}
+		if name == "" {
+			continue
+		}
+		out = append(out, TemplateParam{Name: name, Bound: bound})
+	}
+	return out
+}
+
+// isTemplateRef reports whether m is a bare, single-member template name.
+func isTemplateRef(m NamedType) bool {
+	return !m.Builtin && m.Name != "" && len(m.Args) == 0
+}
+
+// Substitute replaces template references in t using b. Unbound parameters
+// become unknown; recursion is bounded by MaxTemplateDepth. A template name is
+// never returned.
+func (t Type) Substitute(b TemplateBindings) Type {
+	return t.substitute(b, make(map[string]bool), 0)
+}
+
+func (t Type) substitute(b TemplateBindings, visited map[string]bool, depth int) Type {
+	if len(b) == 0 || depth > MaxTemplateDepth {
+		return stripTemplates(t, b)
+	}
+	var out Type
+	for _, conjunct := range t.Union {
+		branches := []Conjunct{{}}
+		for _, member := range conjunct.Members {
+			if isTemplateRef(member) {
+				if bound, declared := b[member.Name]; declared {
+					if bound.IsUnknown() || visited[member.Name] {
+						// Drop the member; a single-member branch disappears.
+						continue
+					}
+					nextVisited := make(map[string]bool, len(visited)+1)
+					for k := range visited {
+						nextVisited[k] = true
+					}
+					nextVisited[member.Name] = true
+					bound = bound.substitute(b, nextVisited, depth+1)
+
+					var expanded []Conjunct
+					for _, branch := range branches {
+						for _, boundConjunct := range bound.Union {
+							merged := Conjunct{Members: append([]NamedType(nil), branch.Members...)}
+							merged.Members = append(merged.Members, boundConjunct.Members...)
+							expanded = append(expanded, merged)
+						}
+						if len(bound.Union) == 0 {
+							expanded = append(expanded, branch)
+						}
+					}
+					branches = expanded
+					continue
+				}
+			}
+			copied := member
+			if len(member.Args) > 0 {
+				copied.Args = make([]Type, len(member.Args))
+				known := false
+				for i, arg := range member.Args {
+					copied.Args[i] = arg.substitute(b, visited, depth+1)
+					if !copied.Args[i].IsUnknown() {
+						known = true
+					}
+				}
+				if !known {
+					copied.Args = nil
+				}
+			}
+			for i := range branches {
+				branches[i].Members = append(branches[i].Members, copied)
+			}
+		}
+		for _, branch := range branches {
+			if len(branch.Members) == 0 {
+				continue
+			}
+			out.Union = append(out.Union, branch)
+		}
+	}
+	return normalizeType(out)
+}
+
+// stripTemplates removes any template-looking member that is still declared
+// in b. Used past the depth limit.
+func stripTemplates(t Type, b TemplateBindings) Type {
+	var out Type
+	for _, conjunct := range t.Union {
+		var members []NamedType
+		for _, member := range conjunct.Members {
+			if isTemplateRef(member) {
+				if _, declared := b[member.Name]; declared {
+					continue
+				}
+			}
+			members = append(members, member)
+		}
+		if len(members) > 0 {
+			out.Union = append(out.Union, Conjunct{Members: members})
+		}
+	}
+	return normalizeType(out)
+}
+
 // ElementType returns the value type produced by iterating or indexing t.
 // Class generics yield an element only through ElementTypeWith, which can
 // check whether the class is Traversable.
@@ -236,7 +389,13 @@ func ParseCanonicalType(text string) Type {
 // ParseTypeExpr parses a PHP type expression (native hint or PHPDoc) and
 // resolves names against ns. selfClass resolves self, static, and $this.
 func ParseTypeExpr(text string, ns *NamespaceInfo, selfClass string) Type {
-	p := &typeParser{src: text, ns: ns, selfClass: selfClass}
+	return ParseTypeExprWithTemplates(text, ns, selfClass, nil)
+}
+
+// ParseTypeExprWithTemplates is ParseTypeExpr with declared template names
+// preserved instead of namespace-resolved.
+func ParseTypeExprWithTemplates(text string, ns *NamespaceInfo, selfClass string, templates map[string]bool) Type {
+	p := &typeParser{src: text, ns: ns, selfClass: selfClass, templates: templates}
 	t, _ := p.parseUnion()
 	return normalizeType(t)
 }
@@ -272,6 +431,7 @@ type typeParser struct {
 	src       string
 	pos       int
 	ns        *NamespaceInfo
+	templates map[string]bool
 	selfClass string
 }
 
@@ -483,6 +643,10 @@ func (p *typeParser) resolveName(raw string) NamedType {
 
 	if _, ok := builtinTypes[lower]; ok {
 		return NamedType{Name: lower, Builtin: true}
+	}
+
+	if p.templates[raw] {
+		return NamedType{Name: raw}
 	}
 
 	return NamedType{Name: resolveQualifiedName(raw, p.ns)}

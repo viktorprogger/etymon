@@ -109,6 +109,79 @@ type PhpDocEdit struct {
 	Text  string
 }
 
+var templateTags = []string{
+	"@template", "@template-covariant", "@template-contravariant",
+	"@phpstan-template", "@psalm-template",
+}
+
+// ExtractTemplateParams parses @template declarations from a docblock.
+// Variance modifiers are accepted and ignored; bounds written with "of" or
+// "as" are kept in the declared order.
+func ExtractTemplateParams(comment string) TemplateParams {
+	type entry struct {
+		name  string
+		bound string
+	}
+	var entries []entry
+	declared := make(map[string]bool)
+
+	for _, line := range strings.Split(comment, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "/**")
+		line = strings.TrimSuffix(line, "*/")
+		line = strings.TrimSpace(strings.TrimPrefix(line, "*"))
+		for _, tag := range templateTags {
+			if !strings.HasPrefix(line, tag) {
+				continue
+			}
+			rest := line[len(tag):]
+			if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+				continue
+			}
+			rest = strings.TrimSpace(rest)
+			if rest == "" {
+				break
+			}
+			namesPart := rest
+			bound := ""
+			if idx := strings.Index(rest, " of "); idx >= 0 {
+				namesPart = strings.TrimSpace(rest[:idx])
+				bound = strings.TrimSpace(rest[idx+len(" of "):])
+			} else if idx := strings.Index(rest, " as "); idx >= 0 {
+				namesPart = strings.TrimSpace(rest[:idx])
+				bound = strings.TrimSpace(rest[idx+len(" as "):])
+			} else if idx := strings.IndexAny(rest, " \t"); idx >= 0 {
+				namesPart = strings.TrimSpace(rest[:idx])
+			}
+			for _, name := range strings.Split(namesPart, ",") {
+				name = strings.TrimSpace(name)
+				if name == "" {
+					continue
+				}
+				entries = append(entries, entry{name: name, bound: bound})
+				declared[name] = true
+			}
+			break
+		}
+	}
+
+	byName := make(map[string]int)
+	out := make(TemplateParams, 0, len(entries))
+	for _, e := range entries {
+		param := TemplateParam{Name: e.name}
+		if e.bound != "" {
+			param.Bound = ParseTypeExprWithTemplates(e.bound, nil, "", declared)
+		}
+		if idx, ok := byName[e.name]; ok {
+			out[idx] = param
+			continue
+		}
+		byName[e.name] = len(out)
+		out = append(out, param)
+	}
+	return out
+}
+
 func FindPhpDocEditsForSymbol(content []byte, oldFullName, newFullName string) []PhpDocEdit {
 	oldFullName = strings.TrimPrefix(strings.TrimSpace(oldFullName), "\\")
 	newFullName = strings.TrimPrefix(strings.TrimSpace(newFullName), "\\")

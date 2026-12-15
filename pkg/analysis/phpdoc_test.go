@@ -184,3 +184,27 @@ function f() {}
 		}
 	}
 }
+
+func TestExtractTemplateParams(t *testing.T) {
+	cases := []struct {
+		comment string
+		want    string
+	}{
+		{"/** @template T */", "T"},
+		{"/** @template T of Foo */", "T=Foo"},
+		{"/** @template T of array<int,Foo> */", "T=array<int,Foo>"},
+		{"/** @template-covariant T */", "T"},
+		{"/** @phpstan-template T */", "T"},
+		{"/** @psalm-template U */", "U"},
+		{"/** @template T,U */", "T;U"},
+		{"/** @template T of Foo\n * @template T of Bar */", "T=Bar"},
+		{"/** @template */", ""},
+		{"/** @template U of T\n * @template T */", "U=T;T"},
+		{"/** no templates */", ""},
+	}
+	for _, tc := range cases {
+		if got := ExtractTemplateParams(tc.comment).String(); got != tc.want {
+			t.Errorf("ExtractTemplateParams(%q) = %q, want %q", tc.comment, got, tc.want)
+		}
+	}
+}

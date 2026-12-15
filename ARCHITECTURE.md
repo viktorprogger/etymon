@@ -124,6 +124,13 @@ SQLite-based persistent storage for symbols and relationships.
 - A usage becomes `FQCN::member` only when the receiver resolves to exactly one
   candidate class and the member exists there. Ambiguous or unknown receivers
   keep the bare name, so no usage is bound to an unrelated symbol.
+- Template declarations from `@template` (and the phpstan/psalm/covariant forms) are stored
+  canonically in `symbols.template_params` (`T;U=array<int,Foo>`). Substitution replaces
+  template references with concrete arguments, drops unbound or recursive references to
+  unknown, and is bounded by a depth limit so a template name is never returned.
+- Receiver generic arguments bind a class's template parameters before a member return type
+  is substituted (`Collection<Foo>` makes `first(): T` return `Foo`). `class-string<T>`
+  receivers resolve `new $cls()` and `$cls::member()` to exactly `T`, never its descendants.
 - Generic arguments are interpreted for containers: `array`, `list`, `iterable`, and
   `class-string` expose element and key types; `foreach` targets and array access bind
   through them. A single-argument class generic yields an element only when the class

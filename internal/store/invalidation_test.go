@@ -239,3 +239,25 @@ func TestFileStateOriginAndStubLifecycle(t *testing.T) {
 		t.Fatalf("stub rows survived ClearStubsNotUnder: %+v", symbols)
 	}
 }
+
+func TestTemplateParamsRoundTrip(t *testing.T) {
+	storage, err := NewStorage(filepath.Join(t.TempDir(), "templates.db"))
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	sym := testSymbol("App\\Collection", analysis.SymbolKindClass, "", 0)
+	sym.TemplateParams = analysis.ParseTemplateParams("T;U=array<int,App\\Foo>")
+	if err := storage.ReindexFiles([]FileSymbols{{FilePath: "/test.php", MtimeNs: 1, Size: 1, Symbols: []analysis.Symbol{sym}}}); err != nil {
+		t.Fatalf("ReindexFiles failed: %v", err)
+	}
+
+	info, err := storage.FindSymbolByName("App\\Collection")
+	if err != nil {
+		t.Fatalf("FindSymbolByName failed: %v", err)
+	}
+	if info.TemplateParams != "T;U=array<int,App\\Foo>" {
+		t.Fatalf("TemplateParams = %q", info.TemplateParams)
+	}
+}

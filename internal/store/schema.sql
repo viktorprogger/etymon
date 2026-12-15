@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS symbols (
     parent_name TEXT,         -- For methods and properties
     return_type TEXT NOT NULL DEFAULT '',
     declared_type TEXT NOT NULL DEFAULT '',
+    template_params TEXT NOT NULL DEFAULT '',
     UNIQUE(name, kind, file_path, line, col)
 );
 

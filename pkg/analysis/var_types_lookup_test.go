@@ -8,11 +8,12 @@ import (
 )
 
 type fakeLookup struct {
-	methods   map[string]Type     // lowercase "class::member"
-	props     map[string]Type     // lowercase class + "::" + exact property
-	funcs     map[string]Type     // lowercase function
-	parents   map[string]string   // lowercase class -> parent
-	ancestors map[string][]string // lowercase class -> ancestors
+	methods   map[string]Type           // lowercase "class::member"
+	props     map[string]Type           // lowercase class + "::" + exact property
+	funcs     map[string]Type           // lowercase function
+	parents   map[string]string         // lowercase class -> parent
+	ancestors map[string][]string       // lowercase class -> ancestors
+	templates map[string]TemplateParams // lowercase symbol name -> templates
 }
 
 func (f *fakeLookup) MethodReturnType(class, member string) (Type, bool) {
@@ -43,6 +44,10 @@ func (f *fakeLookup) HasProperty(class, property string) bool {
 func (f *fakeLookup) ParentClass(class string) (string, bool) {
 	parent, ok := f.parents[strings.ToLower(class)]
 	return parent, ok
+}
+
+func (f *fakeLookup) TemplateParamsOf(symbolName string) TemplateParams {
+	return f.templates[strings.ToLower(symbolName)]
 }
 
 func (f *fakeLookup) Ancestors(class string) ([]string, bool) {
@@ -221,5 +226,108 @@ function run(Holder $holder) {
 	}
 	if !reflect.DeepEqual(gotBare, []string{"m"}) {
 		t.Fatalf("bare usages = %v, resolved = %v, want one bare m from the non-iterable class", gotBare, gotResolved)
+	}
+}
+
+func TestResolveUsageTypesReceiverTemplateArguments(t *testing.T) {
+	lookup := &fakeLookup{
+		methods: map[string]Type{
+			"app\\collection::first": ParseCanonicalType("T"),
+			"app\\foo::m":            namedClassType("void"),
+		},
+		templates: map[string]TemplateParams{
+			"app\\collection": {{Name: "T"}},
+		},
+		ancestors: map[string][]string{
+			"app\\collection": {"App\\Collection", "App\\Traversable"},
+		},
+	}
+
+	src := []byte(`<?php
+namespace App;
+
+class Holder {
+    /** @return Collection<Foo> */
+    public function items() {}
+}
+
+function run(Holder $holder) {
+    $collection = $holder->items();
+    $first = $collection->first();
+    $first->m();
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "templates.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	resolved := ResolveUsageTypes(doc, symbols, lookup)
+	gotResolved, _ := classifyUsages(resolved)
+
+	found := false
+	for _, name := range gotResolved {
+		if name == "App\\Foo::m" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("template return type not substituted: %v", gotResolved)
+	}
+}
+
+func TestResolveUsageTypesClassStringReceiver(t *testing.T) {
+	lookup := &fakeLookup{
+		methods: map[string]Type{
+			"app\\foo::m":    namedClassType("void"),
+			"app\\foo::make": namedClassType("void"),
+		},
+	}
+
+	src := []byte(`<?php
+namespace App;
+
+class Holder {
+    /** @return class-string<Foo> */
+    public function cls() {}
+}
+
+function run(Holder $holder) {
+    $cls = $holder->cls();
+    $obj = new $cls();
+    $obj->m();
+    $cls::make();
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "classstring.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	resolved := ResolveUsageTypes(doc, symbols, lookup)
+	gotResolved, _ := classifyUsages(resolved)
+
+	want := map[string]bool{"App\\Foo::m": false, "App\\Foo::make": false}
+	for _, name := range gotResolved {
+		if _, ok := want[name]; ok {
+			want[name] = true
+		}
+	}
+	for name, found := range want {
+		if !found {
+			t.Errorf("class-string receiver did not resolve %s; resolved = %v", name, gotResolved)
+		}
 	}
 }

@@ -45,6 +45,10 @@ type Symbol struct {
 	ReturnType   Type
 	DeclaredType Type
 
+	// TemplateParams holds @template declarations attached to a class-like,
+	// function, or method symbol.
+	TemplateParams TemplateParams
+
 	// Trait adaptation metadata, used by SymbolKindTraitAlias.
 	MethodName string
 	AliasName  string
@@ -1401,6 +1405,28 @@ func splitTraitMethod(text string) (string, string) {
 }
 
 func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
+	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo)
+	if symbol == nil {
+		return nil
+	}
+	switch symbol.Kind {
+	case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
+		if decl := enclosingDeclaration(&c.Node, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); decl != nil {
+			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+		}
+	case SymbolKindFunction:
+		if decl := enclosingDeclaration(&c.Node, "function_definition"); decl != nil {
+			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+		}
+	case SymbolKindMethod:
+		if decl := enclosingDeclaration(&c.Node, "method_declaration"); decl != nil {
+			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+		}
+	}
+	return symbol
+}
+
+func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
 	content := nodeText(&c.Node, doc.Content)
 	localNS := enclosingNamespace(&c.Node, doc)
 
