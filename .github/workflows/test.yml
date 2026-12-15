@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        go-version: ['1.27.x']
+        go-version: ['1.26.x']
     
     steps:
     - name: Checkout code
@@ -27,6 +27,7 @@ jobs:
       uses: actions/setup-go@v5
       with:
         go-version: ${{ matrix.go-version }}
+        check-latest: true
         cache: true
 
     - name: Install SQLite dev headers (Windows)
@@ -76,7 +77,8 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.27.x'
+        go-version: '1.26.x'
+        check-latest: true
         cache: true
 
     - name: Download dependencies
@@ -112,7 +114,8 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.27.x'
+        go-version: '1.26.x'
+        check-latest: true
         cache: true
 
     - name: Download dependencies
