@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 16
+const IndexFormatVersion = 17
 
 //go:embed schema.sql
 var schemaSQL string
@@ -315,6 +315,12 @@ func (s *Storage) DropIndexes() error {
 		"idx_symbols_name", "idx_symbols_kind", "idx_symbols_file",
 		"idx_parent", "idx_child", "idx_implementations_interface", "idx_implementations_class",
 		"idx_usages_symbol", "idx_usages_file", "idx_usages_position", "idx_file_state_path",
+		"idx_file_state_origin", "idx_file_deps_fqcn", "idx_trait_uses_trait", "idx_trait_aliases_method",
+		"idx_symbols_kind_parent_lower", "idx_symbols_kind_name_lower", "idx_usages_symbol_lower",
+		"idx_inheritance_child_lower", "idx_inheritance_parent_lower",
+		"idx_implementations_class_lower", "idx_implementations_interface_lower",
+		"idx_trait_uses_class_lower", "idx_trait_uses_trait_lower",
+		"idx_trait_aliases_class_lower", "idx_file_deps_fqcn_lower",
 	}
 	for _, idx := range indexes {
 		if _, err := s.db.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
@@ -615,6 +621,17 @@ func (s *Storage) CreateIndexes() error {
 		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn)",
 		"CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name)",
 		"CREATE INDEX IF NOT EXISTS idx_trait_aliases_method ON trait_aliases(class_name, alias_name)",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_kind_parent_lower ON symbols(kind, lower(parent_name))",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_kind_name_lower ON symbols(kind, lower(name))",
+		"CREATE INDEX IF NOT EXISTS idx_usages_symbol_lower ON usages(lower(symbol_name))",
+		"CREATE INDEX IF NOT EXISTS idx_inheritance_child_lower ON inheritance(lower(child_name))",
+		"CREATE INDEX IF NOT EXISTS idx_inheritance_parent_lower ON inheritance(lower(parent_name))",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_class_lower ON implementations(lower(class_name))",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_interface_lower ON implementations(lower(interface_name))",
+		"CREATE INDEX IF NOT EXISTS idx_trait_uses_class_lower ON trait_uses(lower(class_name))",
+		"CREATE INDEX IF NOT EXISTS idx_trait_uses_trait_lower ON trait_uses(lower(trait_name))",
+		"CREATE INDEX IF NOT EXISTS idx_trait_aliases_class_lower ON trait_aliases(lower(class_name))",
+		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn_lower ON file_deps(lower(dep_fqcn))",
 	}
 	for _, stmt := range indexes {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -798,10 +815,11 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		traitUseArgs = traitUseArgs[:0]
 		traitAliasArgs = traitAliasArgs[:0]
 		fileDepArgs = fileDepArgs[:0]
-		// Clear the sets for the next batch
-		for k := range usageKeySet {
-			delete(usageKeySet, k)
-		}
+		// file_deps deduplication is per-batch safe because the table has a
+		// unique (file_path, dep_fqcn) constraint. Usage deduplication must stay
+		// effective for the whole call: the unique idx_usages_position index may
+		// not exist yet during bulk indexing, so duplicates across chunks would
+		// accumulate and break CreateIndexes.
 		for k := range fileDepKeySet {
 			delete(fileDepKeySet, k)
 		}
@@ -863,8 +881,10 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 			}
 
 		case analysis.SymbolKindUsage:
-			// Create unique key for deduplication
-			usageKey := fmt.Sprintf("%s:%d:%d:%d:%d",
+			// Create unique key matching the idx_usages_position invariant:
+			// (file_path, line, col, end_line, end_col, symbol_name).
+			usageKey := fmt.Sprintf("%s:%s:%d:%d:%d:%d",
+				symbol.Name,
 				symbol.FilePath,
 				symbol.Range.StartPoint.Row+1,
 				symbol.Range.StartPoint.Column,

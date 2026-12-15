@@ -45,21 +45,33 @@ func (d *dependencyRecorder) ParentClass(class string) (string, bool) {
 	return "", false
 }
 
+// ResolveLocalUsageTypesWithDeps runs one local resolution pass and also
+// returns the dependency names that Pass 2 must wait for. The dependency
+// recorder never resolves lookups, so the rewritten symbols match
+// ResolveLocalUsageTypes while avoiding a second AST walk.
+func ResolveLocalUsageTypesWithDeps(doc *Document, symbols []Symbol) ([]Symbol, []string) {
+	recorder := &dependencyRecorder{deps: make(map[string]struct{})}
+	r, out := resolveUsageTypes(doc, symbols, recorder)
+	return out, collectTypeDependencies(r, recorder.deps, symbols)
+}
+
 // CollectTypeDependencies returns every name whose declaration can influence
 // Pass 2 for this file: receiver classes consulted during resolution, class
 // names from signature types (including generic arguments), and parent classes.
 // It deliberately over-approximates.
 func CollectTypeDependencies(doc *Document, symbols []Symbol) []string {
-	recorder := &dependencyRecorder{deps: make(map[string]struct{})}
-	r, _ := resolveUsageTypes(doc, symbols, recorder)
+	_, deps := ResolveLocalUsageTypesWithDeps(doc, symbols)
+	return deps
+}
 
+func collectTypeDependencies(r *localResolver, recorderDeps map[string]struct{}, symbols []Symbol) []string {
 	seen := make(map[string]struct{})
 	if r != nil {
 		for name := range r.deps {
 			seen[name] = struct{}{}
 		}
 	}
-	for name := range recorder.deps {
+	for name := range recorderDeps {
 		seen[name] = struct{}{}
 	}
 	for _, s := range symbols {

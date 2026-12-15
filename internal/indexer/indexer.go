@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -29,6 +30,7 @@ type Indexer struct {
 	wg                sync.WaitGroup
 	scanWg            sync.WaitGroup
 	checkWg           sync.WaitGroup
+	initWg            sync.WaitGroup
 	profile           bool
 	profileStats      profilingStats
 	batchMu           sync.Mutex
@@ -61,7 +63,7 @@ type Indexer struct {
 	filesToIndexChan  chan fileToIndex
 	indexingReady     chan struct{}
 	indexingReadyOnce sync.Once
-	indexesDropped    bool
+	indexesDropped    atomic.Bool
 
 	filesScanned  int64
 	filesUpToDate int64
@@ -349,6 +351,19 @@ func (i *Indexer) addToBatch(file store.FileSymbols) error {
 	return err
 }
 
+// recreateIndexesIfDropped restores secondary indexes after a bulk Pass 1.
+// It must run before Pass 2 queries rely on lookup indexes, and is safe to
+// call from both the startup finisher and Stop.
+func (i *Indexer) recreateIndexesIfDropped() {
+	if !i.indexesDropped.CompareAndSwap(true, false) {
+		return
+	}
+	if err := i.storage.CreateIndexes(); err != nil {
+		logger.Warn("failed to recreate indexes", "error", err)
+		i.indexesDropped.Store(true)
+	}
+}
+
 // Start launches the initial scan and indexing workers. It is non-blocking.
 // Concurrent calls and calls concurrent with Stop are serialized; a second
 // Start while already started is an idempotent no-op, and Start after Stop
@@ -372,7 +387,7 @@ func (i *Indexer) Start() error {
 	i.filesToIndexChan = make(chan fileToIndex, 1000)
 	i.indexingReady = make(chan struct{})
 	i.indexingReadyOnce = sync.Once{}
-	i.indexesDropped = false
+	i.indexesDropped.Store(false)
 
 	atomic.StoreInt64(&i.filesScanned, 0)
 	atomic.StoreInt64(&i.filesUpToDate, 0)
@@ -393,10 +408,13 @@ func (i *Indexer) Start() error {
 	i.scanWg.Add(1)
 	go i.scanProject()
 
+	i.initWg.Add(1)
 	go func() {
+		defer i.initWg.Done()
 		i.scanWg.Wait()
 		i.checkWg.Wait()
 		i.wg.Wait()
+		i.recreateIndexesIfDropped()
 		i.scheduler.sealPass1()
 		<-i.initialIdle
 		logger.Info("initial indexing complete, releasing memory to OS")
@@ -542,6 +560,7 @@ func (i *Indexer) Stop() {
 		i.scheduler.close()
 	}
 	i.pass2Wg.Wait()
+	i.initWg.Wait()
 
 	// Flush any remaining batch symbols
 	if err := i.flushBatch(); err != nil {
@@ -551,11 +570,7 @@ func (i *Indexer) Stop() {
 	i.batchMu.Lock()
 	i.batchFiles = nil
 	i.batchMu.Unlock()
-	if i.indexesDropped {
-		if err := i.storage.CreateIndexes(); err != nil {
-			logger.Warn("failed to recreate indexes", "error", err)
-		}
-	}
+	i.recreateIndexesIfDropped()
 	// Force final WAL checkpoint to prevent WAL growth
 	if _, err := i.storage.DB().Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		logger.Warn("failed to checkpoint WAL in Stop()", "error", err)
@@ -630,7 +645,7 @@ func (i *Indexer) checkFilesUpToDate() {
 					if err := i.storage.DropIndexes(); err != nil {
 						logger.Warn("failed to drop indexes", "error", err)
 					}
-					i.indexesDropped = true
+					i.indexesDropped.Store(true)
 					close(i.indexingReady)
 				})
 			}
@@ -909,19 +924,21 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract symbols: %w", err)
 	}
-	symbols = analysis.ResolveLocalUsageTypes(doc, symbols)
-	deps := analysis.CollectTypeDependencies(doc, symbols)
+	symbols, deps := analysis.ResolveLocalUsageTypesWithDeps(doc, symbols)
 	declared := analysis.DeclaredDependencyNames(symbols)
-	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
-		s.FilePath = filePath
-		symbols = append(symbols, s)
+	phpdocSymbols := analysis.ExtractPhpDocUsageSymbols(doc)
+	for idx := range phpdocSymbols {
+		phpdocSymbols[idx].FilePath = filePath
 	}
+	batchSymbols := make([]analysis.Symbol, 0, len(symbols)+len(phpdocSymbols))
+	batchSymbols = append(batchSymbols, symbols...)
+	batchSymbols = append(batchSymbols, phpdocSymbols...)
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
 	}
 
 	dbStart := time.Now()
-	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: symbols, Deps: deps, Origin: f.origin, OriginRoot: f.originRoot}); err != nil {
+	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: batchSymbols, Deps: deps, Origin: f.origin, OriginRoot: f.originRoot}); err != nil {
 		return nil, fmt.Errorf("failed to add symbols to batch: %w", err)
 	}
 	if i.profile {
@@ -935,7 +952,14 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 		logger.Debug("indexed file", "path", filePath, "symbols", len(symbols), "deps", len(deps))
 	}
 
-	i.pass1Cache.put(filePath, pass1CacheEntry{mtimeNs: mtimeNs, size: size})
+	entry := pass1CacheEntry{mtimeNs: mtimeNs, size: size}
+	if f.origin != "stub" {
+		entry.content = content
+		entry.symbols = symbols
+		entry.phpdocSymbols = phpdocSymbols
+		entry.hasPayload = true
+	}
+	i.pass1Cache.put(filePath, entry)
 	return &pass1Outcome{declared: declared, deps: deps, mtimeNs: mtimeNs, size: size}, nil
 }
 
@@ -1013,14 +1037,29 @@ func (i *Indexer) ReindexFileContent(filePath string, content []byte) error {
 }
 
 // resolveFileUsages runs Pass 2 for one file against the current index
-// snapshot: extract usages again, resolve receivers across files, and replace
-// the file's usage rows transactionally. A failure leaves the old rows intact.
+// snapshot: reuse the content and extracted symbols captured during Pass 1
+// when they still match, resolve receivers across files, and replace the
+// file's usage rows transactionally. A failure leaves the old rows intact.
 func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent bool) error {
 	if i.ignoreFilePath(filePath) {
 		return nil
 	}
 
-	if !hasContent {
+	entry, cacheOK := i.pass1Cache.get(filePath)
+	useCached := cacheOK && entry.hasPayload
+	if useCached {
+		if hasContent {
+			useCached = bytes.Equal(entry.content, content)
+		} else if info, err := os.Stat(filePath); err != nil ||
+			info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size {
+			useCached = false
+		}
+	}
+
+	if useCached && !hasContent {
+		content = entry.content
+	}
+	if !useCached && !hasContent {
 		var err error
 		if i.fileContentReader != nil {
 			content, err = i.fileContentReader(filePath)
@@ -1040,17 +1079,27 @@ func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent 
 		defer doc.Tree.Close()
 	}
 
-	symbols, err := analysis.ExtractSymbols(doc)
-	if err != nil {
-		return fmt.Errorf("failed to extract symbols for pass 2: %w", err)
+	var symbols []analysis.Symbol
+	var phpdocSymbols []analysis.Symbol
+	if useCached {
+		symbols = entry.symbols
+		phpdocSymbols = entry.phpdocSymbols
+	} else {
+		symbols, err = analysis.ExtractSymbols(doc)
+		if err != nil {
+			return fmt.Errorf("failed to extract symbols for pass 2: %w", err)
+		}
+		phpdocSymbols = analysis.ExtractPhpDocUsageSymbols(doc)
 	}
 	symbols = analysis.ResolveUsageTypes(doc, symbols, store.NewLookup(i.storage))
-	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
+	allSymbols := make([]analysis.Symbol, 0, len(symbols)+len(phpdocSymbols))
+	allSymbols = append(allSymbols, symbols...)
+	for _, s := range phpdocSymbols {
 		s.FilePath = filePath
-		symbols = append(symbols, s)
+		allSymbols = append(allSymbols, s)
 	}
 
-	if err := i.storage.ReplaceFileUsages(filePath, symbols); err != nil {
+	if err := i.storage.ReplaceFileUsages(filePath, allSymbols); err != nil {
 		return fmt.Errorf("failed to replace usages: %w", err)
 	}
 	return nil
@@ -1461,8 +1510,12 @@ type pass1Outcome struct {
 }
 
 type pass1CacheEntry struct {
-	mtimeNs int64
-	size    int64
+	mtimeNs       int64
+	size          int64
+	hasPayload    bool
+	content       []byte
+	symbols       []analysis.Symbol
+	phpdocSymbols []analysis.Symbol
 }
 
 // pass1ResultCache is a bounded FIFO of Pass 1 file states. Eviction only
@@ -1500,6 +1553,20 @@ func (c *pass1ResultCache) get(path string) (pass1CacheEntry, bool) {
 	defer c.mu.Unlock()
 	entry, ok := c.entries[path]
 	return entry, ok
+}
+
+func (c *pass1ResultCache) clearPayload(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[path]
+	if !ok || !entry.hasPayload {
+		return
+	}
+	entry.hasPayload = false
+	entry.content = nil
+	entry.symbols = nil
+	entry.phpdocSymbols = nil
+	c.entries[path] = entry
 }
 
 func (c *pass1ResultCache) remove(path string) {
@@ -1568,6 +1635,7 @@ func (i *Indexer) schedulePass2(filePath string, outcome *pass1Outcome, content 
 	if !i.hasStarted() {
 		// Without an initial scan there is no Pass 1 stream to wait on, so
 		// resolving directly preserves single-file ReindexFile semantics.
+		defer i.pass1Cache.clearPayload(filePath)
 		return i.resolveFileUsages(filePath, content, hasContent)
 	}
 	done := i.ensureScheduler().register(filePath, outcome.declared, outcome.deps, content, hasContent)
@@ -1599,6 +1667,7 @@ func (i *Indexer) runPass2Task(task *pass2Task) {
 		atomic.AddInt64(&i.profileStats.pass2Ns, time.Since(passStart).Nanoseconds())
 		atomic.AddInt64(&i.profileStats.pass2Files, 1)
 	}()
+	defer i.pass1Cache.clearPayload(task.file)
 	defer i.scheduler.completePass2(task.file, task.generation)
 
 	if i.ignoreFilePath(task.file) {

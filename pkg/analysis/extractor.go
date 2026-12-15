@@ -699,6 +699,16 @@ func FindFullyQualifiedNameRanges(content []byte, fullName string) [][2]int {
 }
 
 func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
+	if doc == nil {
+		return &NamespaceInfo{Aliases: make(map[string]string)}
+	}
+	doc.nsOnce.Do(func() {
+		doc.nsInfo = scanNamespaceInfoFromDoc(doc)
+	})
+	return doc.nsInfo
+}
+
+func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 	info := &NamespaceInfo{Aliases: make(map[string]string)}
 	if doc == nil || doc.Tree == nil {
 		return info

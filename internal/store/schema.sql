@@ -88,3 +88,16 @@ CREATE TABLE IF NOT EXISTS trait_aliases (
 CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn);
 CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name);
 CREATE INDEX IF NOT EXISTS idx_trait_aliases_method ON trait_aliases(class_name, alias_name);
+
+-- Case-insensitive lookup indexes (PHP class-like, method, and function names are case-insensitive)
+CREATE INDEX IF NOT EXISTS idx_symbols_kind_parent_lower ON symbols(kind, lower(parent_name));
+CREATE INDEX IF NOT EXISTS idx_symbols_kind_name_lower ON symbols(kind, lower(name));
+CREATE INDEX IF NOT EXISTS idx_usages_symbol_lower ON usages(lower(symbol_name));
+CREATE INDEX IF NOT EXISTS idx_inheritance_child_lower ON inheritance(lower(child_name));
+CREATE INDEX IF NOT EXISTS idx_inheritance_parent_lower ON inheritance(lower(parent_name));
+CREATE INDEX IF NOT EXISTS idx_implementations_class_lower ON implementations(lower(class_name));
+CREATE INDEX IF NOT EXISTS idx_implementations_interface_lower ON implementations(lower(interface_name));
+CREATE INDEX IF NOT EXISTS idx_trait_uses_class_lower ON trait_uses(lower(class_name));
+CREATE INDEX IF NOT EXISTS idx_trait_uses_trait_lower ON trait_uses(lower(trait_name));
+CREATE INDEX IF NOT EXISTS idx_trait_aliases_class_lower ON trait_aliases(lower(class_name));
+CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn_lower ON file_deps(lower(dep_fqcn));
