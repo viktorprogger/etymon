@@ -868,7 +868,13 @@ func (i *Indexer) ReindexFile(filePath string) error {
 	if err := i.indexFile(filePath); err != nil {
 		return err
 	}
-	return i.flushBatch()
+	if err := i.flushBatch(); err != nil {
+		return err
+	}
+	if err := i.resolveFileUsages(filePath, nil, false); err != nil {
+		logger.Warn("pass 2 usage resolution failed", "path", filePath, "error", err)
+	}
+	return nil
 }
 
 // ReindexFileContent reindexes filePath from the supplied content instead of from disk. It is
@@ -896,7 +902,57 @@ func (i *Indexer) ReindexFileContent(filePath string, content []byte) error {
 	}); err != nil {
 		return err
 	}
-	return i.flushBatch()
+	if err := i.flushBatch(); err != nil {
+		return err
+	}
+	if err := i.resolveFileUsages(filePath, content, true); err != nil {
+		logger.Warn("pass 2 usage resolution failed", "path", filePath, "error", err)
+	}
+	return nil
+}
+
+// resolveFileUsages runs Pass 2 for one file against the current index
+// snapshot: extract usages again, resolve receivers across files, and replace
+// the file's usage rows transactionally. A failure leaves the old rows intact.
+func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent bool) error {
+	if i.ignoreFilePath(filePath) {
+		return nil
+	}
+
+	if !hasContent {
+		var err error
+		if i.fileContentReader != nil {
+			content, err = i.fileContentReader(filePath)
+		} else {
+			content, err = os.ReadFile(filePath)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read file for pass 2: %w", err)
+		}
+	}
+
+	doc, err := analysis.Parse(i.ctx, content, filePath)
+	if err != nil {
+		return fmt.Errorf("failed to parse file for pass 2: %w", err)
+	}
+	if doc.Tree != nil {
+		defer doc.Tree.Close()
+	}
+
+	symbols, err := analysis.ExtractSymbols(doc)
+	if err != nil {
+		return fmt.Errorf("failed to extract symbols for pass 2: %w", err)
+	}
+	symbols = analysis.ResolveUsageTypes(doc, symbols, store.NewLookup(i.storage))
+	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
+		s.FilePath = filePath
+		symbols = append(symbols, s)
+	}
+
+	if err := i.storage.ReplaceFileUsages(filePath, symbols); err != nil {
+		return fmt.Errorf("failed to replace usages: %w", err)
+	}
+	return nil
 }
 
 // RemoveFile clears all indexed state associated with filePath (symbols, usages, file state,

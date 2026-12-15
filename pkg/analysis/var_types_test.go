@@ -51,7 +51,7 @@ func TestResolveLocalUsageTypes(t *testing.T) {
 		{
 			name:     "property of this",
 			body:     `class D { private A $p; public function go(): void { $this->p->uniqueA(); } }`,
-			resolved: []string{"App\\A::uniqueA"},
+			resolved: []string{"App\\D::p", "App\\A::uniqueA"},
 		},
 		{
 			name:     "closure use",
@@ -69,9 +69,9 @@ func TestResolveLocalUsageTypes(t *testing.T) {
 			bare: []string{"uniqueA"},
 		},
 		{
-			name: "branch union stays bare",
-			body: `function branchCase(bool $c) { if ($c) { $z = new A(); } else { $z = new B(); } $z->uniqueA(); }`,
-			bare: []string{"uniqueA"},
+			name:     "union branch with the member resolves",
+			body:     `function branchCase(bool $c) { if ($c) { $z = new A(); } else { $z = new B(); } $z->uniqueA(); }`,
+			resolved: []string{"App\\A::uniqueA"},
 		},
 		{
 			name:     "same class in both branches resolves",
@@ -79,14 +79,14 @@ func TestResolveLocalUsageTypes(t *testing.T) {
 			resolved: []string{"App\\A::uniqueA"},
 		},
 		{
-			name: "match union stays bare",
-			body: `function matchCase(int $i) { $m = match ($i) { 1 => new A(), default => new B() }; $m->uniqueA(); }`,
-			bare: []string{"uniqueA"},
+			name:     "match union resolves its only matching branch",
+			body:     `function matchCase(int $i) { $m = match ($i) { 1 => new A(), default => new B() }; $m->uniqueA(); }`,
+			resolved: []string{"App\\A::uniqueA"},
 		},
 		{
-			name: "coalescing assignment widens",
-			body: `function coalesceCase() { $x = new A(); $x ??= new B(); $x->uniqueA(); }`,
-			bare: []string{"uniqueA"},
+			name:     "coalescing assignment widens to the matching branch",
+			body:     `function coalesceCase() { $x = new A(); $x ??= new B(); $x->uniqueA(); }`,
+			resolved: []string{"App\\A::uniqueA"},
 		},
 		{
 			name: "undeclared member stays bare",

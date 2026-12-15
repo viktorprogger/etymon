@@ -55,3 +55,19 @@ CREATE TABLE IF NOT EXISTS file_state (
 );
 
 CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path);
+
+-- File -> FQCN dependency edges (consumed by two-pass scheduling)
+CREATE TABLE IF NOT EXISTS file_deps (
+    file_path TEXT NOT NULL,
+    dep_fqcn  TEXT NOT NULL,
+    PRIMARY KEY (file_path, dep_fqcn)
+);
+
+-- Class/trait membership created by trait use declarations
+CREATE TABLE IF NOT EXISTS trait_uses (
+    class_name TEXT NOT NULL,
+    trait_name TEXT NOT NULL,
+    PRIMARY KEY (class_name, trait_name)
+);
+CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn);
+CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name);

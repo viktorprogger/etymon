@@ -6,6 +6,36 @@ import (
 	treesitter "github.com/tree-sitter/go-tree-sitter"
 )
 
+// TypeLookup resolves declarations that may live in other files. Implementations
+// are expected to be backed by the current index snapshot and to follow PHP name
+// semantics (class/method names case-insensitive, properties case-sensitive).
+type TypeLookup interface {
+	MethodReturnType(class, member string) (Type, bool)
+	PropertyType(class, property string) (Type, bool)
+	FunctionReturnType(function string) (Type, bool)
+	HasMethod(class, member string) bool
+	HasProperty(class, property string) bool
+}
+
+// parentLookup is an optional extension used to resolve `parent::` and the
+// `parent` type marker. It is kept separate so simple lookups stay small.
+type parentLookup interface {
+	ParentClass(class string) (string, bool)
+}
+
+// memberOwnerLookup is an optional extension that reports which class actually
+// declares a member, so usages point at the definition rather than the receiver.
+type memberOwnerLookup interface {
+	MethodOwner(class, member string) (string, bool)
+	PropertyOwner(class, property string) (string, bool)
+}
+
+type lookupResult struct {
+	typ  Type
+	name string
+	ok   bool
+}
+
 // ScopeTypes maps variable names (with "$") to their inferred type.
 type ScopeTypes map[string]Type
 
@@ -29,6 +59,8 @@ type localResolver struct {
 	properties map[string]Type              // exact "class::$prop"
 	functions  map[string]functionSignature // lowercase name
 	fixes      map[uint32]string            // usage start byte -> resolved name
+	lookup     TypeLookup
+	cache      map[string]lookupResult
 }
 
 // ResolveLocalUsageTypes rewrites usage symbol names that can be resolved from
@@ -39,6 +71,13 @@ type localResolver struct {
 // member is declared in the same document are rewritten; cross-file
 // validation is a later stage.
 func ResolveLocalUsageTypes(doc *Document, symbols []Symbol) []Symbol {
+	return ResolveUsageTypes(doc, symbols, nil)
+}
+
+// ResolveUsageTypes resolves usage receivers from local scope first and then
+// from lookup when a declaration is not in the current document. Unresolved or
+// ambiguous usages keep their existing name.
+func ResolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) []Symbol {
 	if doc == nil || doc.Tree == nil {
 		return symbols
 	}
@@ -51,6 +90,8 @@ func ResolveLocalUsageTypes(doc *Document, symbols []Symbol) []Symbol {
 		properties: make(map[string]Type),
 		functions:  make(map[string]functionSignature),
 		fixes:      make(map[uint32]string),
+		lookup:     lookup,
+		cache:      make(map[string]lookupResult),
 	}
 
 	for _, s := range symbols {
@@ -131,6 +172,12 @@ func (r *localResolver) walk(n *treesitter.Node) {
 		return
 	case "member_call_expression", "nullsafe_member_call_expression":
 		r.recordMethodCall(n)
+	case "member_access_expression", "nullsafe_member_access_expression":
+		r.recordPropertyAccess(n)
+	case "scoped_call_expression":
+		r.recordScopedCall(n)
+	case "scoped_property_access_expression":
+		r.recordScopedPropertyAccess(n)
 	}
 
 	r.walkChildren(n)
@@ -322,10 +369,18 @@ func (r *localResolver) walkSwitch(n *treesitter.Node) {
 	for i := uint(0); i < n.NamedChildCount(); i++ {
 		ch := n.NamedChild(i)
 		switch ch.Kind() {
-		case "case_statement", "default_statement", "match_arm", "match_default":
+		case "case_statement", "default_statement", "match_arm", "match_default",
+			"match_conditional_expression", "match_default_expression":
 			r.env = cloneEnv(entry)
 			r.walk(ch)
 			results = append(results, r.env)
+		case "match_block":
+			for j := uint(0); j < ch.NamedChildCount(); j++ {
+				arm := ch.NamedChild(j)
+				r.env = cloneEnv(entry)
+				r.walk(arm)
+				results = append(results, r.env)
+			}
 		}
 	}
 
@@ -371,16 +426,122 @@ func (r *localResolver) recordMethodCall(n *treesitter.Node) {
 	}
 
 	classes := r.exprType(obj).TopLevelClassNames()
-	if len(classes) != 1 {
+	if len(classes) == 0 {
 		return
 	}
 
 	method := nodeText(nameNode, r.doc.Content)
-	sig, ok := r.methods[strings.ToLower(classes[0]+"::"+method)]
-	if !ok {
+	var matches []string
+	for _, class := range classes {
+		if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
+			matches = append(matches, sig.Class+"::"+sig.Method)
+			continue
+		}
+		if r.hasMethod(class, method) {
+			owner := r.methodOwner(class, method)
+			if owner == "" {
+				owner = class
+			}
+			matches = append(matches, owner+"::"+method)
+		}
+	}
+
+	// Only a unique target is safe: two candidate branches would otherwise
+	// bind the usage to an arbitrary one of them.
+	matches = dedupeFold(matches)
+	if len(matches) == 1 {
+		r.fixes[uint32(nameNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+	}
+}
+
+func (r *localResolver) recordScopedCall(n *treesitter.Node) {
+	scope := n.ChildByFieldName("scope")
+	nameNode := n.ChildByFieldName("name")
+	if scope == nil || nameNode == nil {
 		return
 	}
-	r.fixes[uint32(nameNode.Range().StartByte)] = sig.Class + "::" + sig.Method //nolint:gosec // tree-sitter positions are non-negative
+	class := r.scopeClass(scope)
+	if class == "" {
+		return
+	}
+
+	method := nodeText(nameNode, r.doc.Content)
+	var matches []string
+	if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
+		matches = append(matches, sig.Class+"::"+sig.Method)
+	} else if r.hasMethod(class, method) {
+		owner := r.methodOwner(class, method)
+		if owner == "" {
+			owner = class
+		}
+		matches = append(matches, owner+"::"+method)
+	}
+
+	matches = dedupeFold(matches)
+	if len(matches) == 1 {
+		r.fixes[uint32(nameNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+	}
+}
+
+func (r *localResolver) recordScopedPropertyAccess(n *treesitter.Node) {
+	scope := n.ChildByFieldName("scope")
+	propNode := n.ChildByFieldName("name")
+	if scope == nil || propNode == nil {
+		return
+	}
+	class := r.scopeClass(scope)
+	if class == "" {
+		return
+	}
+
+	prop := strings.TrimPrefix(nodeText(propNode, r.doc.Content), "$")
+	var matches []string
+	if _, ok := r.properties[class+"::"+prop]; ok {
+		matches = append(matches, class+"::"+prop)
+	} else if r.hasProperty(class, prop) {
+		owner := r.propertyOwner(class, prop)
+		if owner == "" {
+			owner = class
+		}
+		matches = append(matches, owner+"::"+prop)
+	}
+	matches = dedupeExact(matches)
+	if len(matches) == 1 {
+		r.fixes[uint32(propNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+	}
+}
+
+func (r *localResolver) recordPropertyAccess(n *treesitter.Node) {
+	obj := n.ChildByFieldName("object")
+	nameNode := n.ChildByFieldName("name")
+	if obj == nil || nameNode == nil {
+		return
+	}
+
+	prop := strings.TrimPrefix(nodeText(nameNode, r.doc.Content), "$")
+	if prop == "" {
+		return
+	}
+
+	var matches []string
+	for _, class := range r.exprType(obj).TopLevelClassNames() {
+		if _, ok := r.properties[class+"::"+prop]; ok {
+			matches = append(matches, class+"::"+prop)
+			continue
+		}
+		if r.hasProperty(class, prop) {
+			owner := r.propertyOwner(class, prop)
+			if owner == "" {
+				owner = class
+			}
+			matches = append(matches, owner+"::"+prop)
+		}
+	}
+
+	matches = dedupeExact(matches)
+	if len(matches) == 1 {
+		r.fixes[uint32(nameNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+	}
 }
 
 func (r *localResolver) exprType(n *treesitter.Node) Type {
@@ -420,8 +581,12 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 		if nameNode == nil {
 			return Type{}
 		}
-		if sig, ok := r.functions[strings.ToLower(nodeText(nameNode, r.doc.Content))]; ok {
-			return sig.Return
+		fnName := nodeText(nameNode, r.doc.Content)
+		if sig, ok := r.functions[strings.ToLower(fnName)]; ok {
+			return r.resolveMarkers(sig.Return, sig.Name)
+		}
+		if typ, ok := r.functionReturn(fnName); ok {
+			return typ
 		}
 		return Type{}
 	case "clone_expression":
@@ -432,19 +597,28 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 		}
 		return Type{}
 	case "conditional_expression":
-		return unionTypes(r.exprType(n.ChildByFieldName("consequence")), r.exprType(n.ChildByFieldName("alternative")))
+		body := n.ChildByFieldName("body")
+		if body == nil {
+			body = n.ChildByFieldName("consequence")
+		}
+		return unionTypes(r.exprType(body), r.exprType(n.ChildByFieldName("alternative")))
 	case "match_expression":
 		var out Type
-		for i := uint(0); i < n.NamedChildCount(); i++ {
-			ch := n.NamedChild(i)
-			if ch.Kind() == "match_arm" || ch.Kind() == "match_default" {
-				if body := ch.ChildByFieldName("body"); body != nil {
-					out = unionTypes(out, r.exprType(body))
-				} else if ch.NamedChildCount() > 0 {
-					out = unionTypes(out, r.exprType(ch.NamedChild(ch.NamedChildCount()-1)))
+		var collect func(n *treesitter.Node)
+		collect = func(n *treesitter.Node) {
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				ch := n.NamedChild(i)
+				switch ch.Kind() {
+				case "match_conditional_expression", "match_default_expression":
+					if body := ch.ChildByFieldName("return_expression"); body != nil {
+						out = unionTypes(out, r.exprType(body))
+					}
+				case "match_block":
+					collect(ch)
 				}
 			}
 		}
+		collect(n)
 		return out
 	case "assignment_expression":
 		return r.exprType(n.ChildByFieldName("right"))
@@ -472,7 +646,11 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 	var out Type
 	for _, class := range r.exprType(obj).TopLevelClassNames() {
 		if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
-			out = unionTypes(out, sig.Return)
+			out = unionTypes(out, r.resolveMarkers(sig.Return, sig.Class))
+			continue
+		}
+		if typ, ok := r.methodReturn(class, method); ok {
+			out = unionTypes(out, typ)
 		}
 	}
 	return out
@@ -489,6 +667,10 @@ func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
 	var out Type
 	for _, class := range r.exprType(obj).TopLevelClassNames() {
 		if typ, ok := r.properties[class+"::"+prop]; ok {
+			out = unionTypes(out, r.resolveMarkers(typ, class))
+			continue
+		}
+		if typ, ok := r.propertyType(class, prop); ok {
 			out = unionTypes(out, typ)
 		}
 	}
@@ -505,8 +687,12 @@ func (r *localResolver) scopedCallType(n *treesitter.Node) Type {
 	if class == "" {
 		return Type{}
 	}
-	if sig, ok := r.methods[strings.ToLower(class+"::"+nodeText(nameNode, r.doc.Content))]; ok {
-		return sig.Return
+	method := nodeText(nameNode, r.doc.Content)
+	if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
+		return r.resolveMarkers(sig.Return, sig.Class)
+	}
+	if typ, ok := r.methodReturn(class, method); ok {
+		return typ
 	}
 	return Type{}
 }
@@ -530,9 +716,190 @@ func (r *localResolver) scopeClass(scope *treesitter.Node) string {
 	case "self", "static":
 		return r.class
 	case "parent":
-		return "parent"
+		return r.parentClass()
 	}
 	return resolveQualifiedName(text, r.ns)
+}
+
+func dedupeFold(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func dedupeExact(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func (r *localResolver) cached(key string, load func() lookupResult) lookupResult {
+	if res, ok := r.cache[key]; ok {
+		return res
+	}
+	res := load()
+	r.cache[key] = res
+	return res
+}
+
+func (r *localResolver) methodOwner(class, member string) string {
+	if r.lookup == nil {
+		return ""
+	}
+	res := r.cached("mo|"+strings.ToLower(class)+"|"+strings.ToLower(member), func() lookupResult {
+		if ml, ok := r.lookup.(memberOwnerLookup); ok {
+			if owner, found := ml.MethodOwner(class, member); found {
+				return lookupResult{name: owner, ok: true}
+			}
+		}
+		return lookupResult{}
+	})
+	return res.name
+}
+
+func (r *localResolver) propertyOwner(class, property string) string {
+	if r.lookup == nil {
+		return ""
+	}
+	res := r.cached("po|"+strings.ToLower(class)+"|"+property, func() lookupResult {
+		if ml, ok := r.lookup.(memberOwnerLookup); ok {
+			if owner, found := ml.PropertyOwner(class, property); found {
+				return lookupResult{name: owner, ok: true}
+			}
+		}
+		return lookupResult{}
+	})
+	return res.name
+}
+
+func (r *localResolver) hasMethod(class, member string) bool {
+	if r.lookup == nil {
+		return false
+	}
+	return r.cached("hm|"+strings.ToLower(class)+"|"+strings.ToLower(member), func() lookupResult {
+		return lookupResult{ok: r.lookup.HasMethod(class, member)}
+	}).ok
+}
+
+func (r *localResolver) hasProperty(class, property string) bool {
+	if r.lookup == nil {
+		return false
+	}
+	return r.cached("hp|"+strings.ToLower(class)+"|"+property, func() lookupResult {
+		return lookupResult{ok: r.lookup.HasProperty(class, property)}
+	}).ok
+}
+
+func (r *localResolver) methodReturn(class, member string) (Type, bool) {
+	if r.lookup == nil {
+		return Type{}, false
+	}
+	res := r.cached("mr|"+strings.ToLower(class)+"|"+strings.ToLower(member), func() lookupResult {
+		typ, ok := r.lookup.MethodReturnType(class, member)
+		return lookupResult{typ: typ, ok: ok}
+	})
+	if !res.ok {
+		return Type{}, false
+	}
+	return r.resolveMarkers(res.typ, class), true
+}
+
+func (r *localResolver) propertyType(class, property string) (Type, bool) {
+	if r.lookup == nil {
+		return Type{}, false
+	}
+	res := r.cached("pr|"+strings.ToLower(class)+"|"+property, func() lookupResult {
+		typ, ok := r.lookup.PropertyType(class, property)
+		return lookupResult{typ: typ, ok: ok}
+	})
+	if !res.ok {
+		return Type{}, false
+	}
+	return r.resolveMarkers(res.typ, class), true
+}
+
+func (r *localResolver) functionReturn(function string) (Type, bool) {
+	if r.lookup == nil {
+		return Type{}, false
+	}
+	res := r.cached("fr|"+strings.ToLower(function), func() lookupResult {
+		typ, ok := r.lookup.FunctionReturnType(function)
+		return lookupResult{typ: typ, ok: ok}
+	})
+	if !res.ok {
+		return Type{}, false
+	}
+	return r.resolveMarkers(res.typ, ""), true
+}
+
+func (r *localResolver) parentClass() string {
+	if r.class == "" || r.lookup == nil {
+		return ""
+	}
+	if pl, ok := r.lookup.(parentLookup); ok {
+		if parent, found := pl.ParentClass(r.class); found {
+			return parent
+		}
+	}
+	return ""
+}
+
+// resolveMarkers replaces self/static/parent markers relative to the class a
+// declaration belongs to.
+func (r *localResolver) resolveMarkers(t Type, owner string) Type {
+	if t.IsUnknown() {
+		return t
+	}
+	parent := ""
+	parentLoaded := false
+	out := Type{Union: make([]Conjunct, 0, len(t.Union))}
+	for _, c := range t.Union {
+		members := make([]NamedType, 0, len(c.Members))
+		for _, m := range c.Members {
+			switch m.Name {
+			case "self", "static":
+				if owner != "" {
+					m.Name = owner
+				}
+			case "parent":
+				if !parentLoaded {
+					parentLoaded = true
+					if owner != "" && r.lookup != nil {
+						if pl, ok := r.lookup.(parentLookup); ok {
+							parent, _ = pl.ParentClass(owner)
+						}
+					}
+				}
+				if parent != "" {
+					m.Name = parent
+				}
+			}
+			members = append(members, m)
+		}
+		out.Union = append(out.Union, Conjunct{Members: members})
+	}
+	return normalizeType(out)
 }
 
 func namedClassType(name string) Type {

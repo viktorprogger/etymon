@@ -83,7 +83,10 @@
 
 ; Dynamic property access, e.g. $obj->property or $this->property
 (member_access_expression
-  (variable_name) @usage)
+  name: (name) @usage)
+
+(nullsafe_member_access_expression
+  name: (name) @usage)
 
 ; Attributes/Annotations (PHP 8+)
 (attribute

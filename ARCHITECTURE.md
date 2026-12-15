@@ -98,15 +98,27 @@ PHP code analysis using tree-sitter for AST-based parsing.
 SQLite-based persistent storage for symbols and relationships.
 
 **Schema**:
-- `symbols`: Symbol definitions with positions
-- `usages`: Symbol references
+- `symbols`: Symbol definitions with positions, return types, and declared property types
+- `usages`: Symbol references (bare names or validated `FQCN::member` names)
 - `inheritance`: Class inheritance relationships
 - `implementations`: Interface implementations
+- `trait_uses`: Class/trait membership created by trait use declarations
+- `file_deps`: File-to-FQCN dependency edges for two-pass scheduling
+
+**Type resolution**:
+- Pass 1 parses, extracts, and stores declarations and usages.
+- Pass 2 (`ReindexFile` only until scheduling lands) re-extracts the file, resolves
+  receivers first from local scope and then through the index (ancestors over
+  inheritance, implementations, and trait use), and replaces the file's usage
+  rows in one transaction.
+- A usage becomes `FQCN::member` only when the receiver resolves to exactly one
+  candidate class and the member exists there. Ambiguous or unknown receivers
+  keep the bare name, so no usage is bound to an unrelated symbol.
 
 **Design Decisions**:
 - Single SQLite connection (no connection pool)
 - Indexed queries for fast lookups
-- Schema versioning for migrations
+- Schema versioning for migrations (`IndexFormatVersion`); a version change recreates the index
 - Transactional batch inserts
 
 ### 5. Configuration (`internal/config/`)

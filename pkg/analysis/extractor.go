@@ -26,6 +26,9 @@ const (
 	SymbolKindMethod    SymbolKind = "method"
 	SymbolKindProperty  SymbolKind = "property"
 	SymbolKindUsage     SymbolKind = "usage"
+	// SymbolKindTraitUse is an index edge, not a declaration: Name is the class
+	// using the trait and ParentName is the trait FQCN.
+	SymbolKindTraitUse SymbolKind = "trait_use"
 )
 
 type Symbol struct {
@@ -1244,7 +1247,47 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		}
 	}
 
+	symbols = append(symbols, extractTraitUseSymbols(doc, nsInfo)...)
 	return symbols, nil
+}
+
+// extractTraitUseSymbols records `use TraitName;` inside class-like bodies as
+// trait_use edges. Adaptations (`as`, `insteadof`) are handled in stage 03c.
+func extractTraitUseSymbols(doc *Document, nsInfo *NamespaceInfo) []Symbol {
+	var edges []Symbol
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "use_declaration" {
+			className := findEnclosingClassName(n, doc, nsInfo)
+			if className != "" {
+				for i := uint(0); i < n.NamedChildCount(); i++ {
+					ch := n.NamedChild(i)
+					switch ch.Kind() {
+					case "name", "qualified_name", "namespace_name":
+						traitName := resolveQualifiedName(nodeText(ch, doc.Content), nsInfo)
+						if traitName != "" {
+							edges = append(edges, Symbol{
+								Name:       className,
+								Kind:       SymbolKindTraitUse,
+								ParentName: traitName,
+								Range:      makeRangeFromNode(*ch),
+								FilePath:   doc.Path,
+							})
+						}
+					}
+				}
+			}
+			return
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(doc.Tree.RootNode())
+	return edges
 }
 
 func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
@@ -1304,11 +1347,27 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "interface_name":
+		interfaces := []string{}
+		if parentNode := c.Node.Parent(); parentNode != nil {
+			for i := uint(0); i < parentNode.ChildCount(); i++ {
+				child := parentNode.Child(i)
+				if child.KindId() != kindBaseClause {
+					continue
+				}
+				for j := uint(0); j < child.ChildCount(); j++ {
+					nameNode := child.Child(j)
+					if !nameNode.IsNamed() {
+						continue
+					}
+					interfaces = append(interfaces, resolveQualifiedName(nodeText(nameNode, doc.Content), nsInfo))
+				}
+			}
+		}
 		return &Symbol{
 			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindInterface,
 			ParentName: "",
-			Interfaces: []string{},
+			Interfaces: interfaces,
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
 		}
