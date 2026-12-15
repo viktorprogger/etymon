@@ -181,6 +181,14 @@ func (w *fileWatcher) handleEvent(event fsnotify.Event) {
 			delete(w.known, path)
 			w.emitLocked(path)
 		}
+	case event.Op == 0:
+		// fsnotify on Windows emits the old name of a rename with an empty mask for
+		// directory watches. Reconcile the path against disk: it is either gone or
+		// still present under a path that needs reindexing.
+		if isPHPFilePath(path) {
+			delete(w.known, path)
+			w.emitLocked(path)
+		}
 	}
 }
 
