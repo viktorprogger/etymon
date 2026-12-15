@@ -1254,6 +1254,11 @@ func (i *Indexer) FindMemberDefinition(class, member string) (*store.SymbolInfo,
 	return i.storage.FindMemberDefinition(class, member)
 }
 
+// MemberFamily returns declarations of a member across the type family.
+func (i *Indexer) MemberFamily(class, member string) ([]store.SymbolInfo, error) {
+	return i.storage.MemberFamily(class, member)
+}
+
 func (i *Indexer) FindImplementations(interfaceName string) ([]store.SymbolInfo, error) {
 	return i.storage.FindImplementations(interfaceName)
 }

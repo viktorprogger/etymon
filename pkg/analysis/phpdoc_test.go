@@ -159,3 +159,28 @@ func TestFindPhpDocEditsForSymbol_TokenBoundary_NoSubstringMatch(t *testing.T) {
 		t.Fatalf("expected no edits, got %d", len(edits))
 	}
 }
+
+func TestFindPhpDocEditsForMember(t *testing.T) {
+	src := []byte(`<?php
+/**
+ * @var Foo::bar
+ * @return \Foo::bar()
+ * @param $this->bar
+ * @var Other\Foo::bar
+ * @var \Other\Foo::bar
+ */
+function f() {}
+`)
+	edits := FindPhpDocEditsForMember(src, "Foo", "bar", "baz")
+	if len(edits) != 3 {
+		t.Fatalf("expected 3 member edits, got %d: %+v", len(edits), edits)
+	}
+	for _, edit := range edits {
+		if string(src[edit.Start:edit.End]) != "bar" {
+			t.Errorf("edit must cover only the member token, got %q", src[edit.Start:edit.End])
+		}
+		if edit.Text != "baz" {
+			t.Errorf("edit text = %q, want baz", edit.Text)
+		}
+	}
+}

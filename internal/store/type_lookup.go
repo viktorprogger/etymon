@@ -359,6 +359,80 @@ func traitMethodExcluded(adaptations []TraitAdaptation, trait, method string) bo
 	return false
 }
 
+// MemberFamily returns the declarations of member in class's type family:
+// ancestors first, then descendants. Visibility filtering is left to callers
+// because the index does not store member visibility.
+func (s *Storage) MemberFamily(class, member string) ([]SymbolInfo, error) {
+	member = strings.TrimPrefix(member, "$")
+	if class == "" || member == "" {
+		return nil, nil
+	}
+	types, err := s.memberTypeClosure(class)
+	if err != nil {
+		return nil, err
+	}
+	if len(types) == 0 {
+		return nil, nil
+	}
+
+	kind := analysis.SymbolKindMethod
+	caseInsensitive := true
+	if !s.isMethodSymbol(class + "::" + member) {
+		kind = analysis.SymbolKindProperty
+		caseInsensitive = false
+	}
+
+	args := make([]any, 0, len(types)+1)
+	args = append(args, string(kind))
+	placeholders := make([]string, 0, len(types))
+	for _, typ := range types {
+		args = append(args, strings.ToLower(typ))
+		placeholders = append(placeholders, "?")
+	}
+
+	rows, err := s.db.Query(
+		`SELECT `+symbolColumns("")+` FROM symbols WHERE kind = ? AND lower(parent_name) IN (`+strings.Join(placeholders, ",")+`)`, //nolint:gosec // placeholders are generated internally
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byType := make(map[string]SymbolInfo)
+	for rows.Next() {
+		info, err := scanSymbol(rows)
+		if err != nil {
+			return nil, err
+		}
+		short := shortSymbolMember(info.Name)
+		if kind == analysis.SymbolKindProperty {
+			short = strings.TrimPrefix(short, "$")
+		}
+		if caseInsensitive {
+			if !strings.EqualFold(short, member) {
+				continue
+			}
+		} else if short != member {
+			continue
+		}
+		key := strings.ToLower(info.ParentName)
+		if _, ok := byType[key]; !ok {
+			byType[key] = info
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]SymbolInfo, 0, len(types))
+	for _, typ := range types {
+		if info, ok := byType[strings.ToLower(typ)]; ok {
+			out = append(out, info)
+		}
+	}
+	return out, nil
+}
+
 func splitMemberName(name string) (string, string) {
 	if idx := strings.Index(name, "::"); idx >= 0 {
 		return name[:idx], name[idx+2:]

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,16 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 		}
 	}
 
+	if name, r, ok := s.variableAtPosition(filePath, int(params.Position.Line), int(params.Position.Character)); ok {
+		if !analysis.IsRenameableVariable(name) {
+			return nil, nil
+		}
+		return map[string]any{
+			"range":       r,
+			"placeholder": "$" + name,
+		}, nil
+	}
+
 	idx := s.GetIndexerForFile(filePath)
 	if idx != nil {
 		symbol, err := idx.GetSymbolAtPosition(
@@ -59,7 +70,8 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 			if symbol.Kind == string(analysis.SymbolKindClass) ||
 				symbol.Kind == string(analysis.SymbolKindInterface) ||
 				symbol.Kind == string(analysis.SymbolKindEnum) ||
-				symbol.Kind == string(analysis.SymbolKindTrait) {
+				symbol.Kind == string(analysis.SymbolKindTrait) ||
+				isMemberRenameKind(symbol.Kind) {
 				return buildPrepareRenameResponseForSymbol(symbol), nil
 			}
 		}
@@ -125,7 +137,13 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return wsEdit, nil
 	}
 
-	logger.Debug("not a namespace rename, checking for symbol rename")
+	logger.Debug("not a namespace rename, checking for variable/symbol rename")
+	if edit, err := s.renameVariableAtPosition(filePath, int(params.Position.Line), int(params.Position.Character), params.NewName); err == nil {
+		return edit, nil
+	} else if !errors.Is(err, analysis.ErrNoVariableAtPosition) {
+		return nil, err
+	}
+
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
@@ -138,6 +156,10 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 	)
 	if err != nil {
 		return nil, nil
+	}
+
+	if isMemberRenameKind(symbol.Kind) {
+		return s.handleMemberRename(ctx, idx, symbol, params.NewName)
 	}
 
 	if symbol.Kind != string(analysis.SymbolKindClass) &&

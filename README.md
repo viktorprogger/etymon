@@ -11,7 +11,7 @@ A production-ready Language Server Protocol (LSP) implementation for PHP written
 - ✅ **Code Lens** - Usage and inheritance lenses (usages, extends, implements)
 
 ### Refactoring
-- ✅ **Symbol Rename** - Rename classes, interfaces, traits, enums with automatic reference updates
+- ✅ **Symbol Rename** - Rename classes, interfaces, traits, enums, methods, properties, functions, and scoped variables with automatic reference updates
 - ✅ **PHPDoc Updates** - Automatic PHPDoc reference updates during refactoring
 
 ### Infrastructure

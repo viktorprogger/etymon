@@ -257,3 +257,43 @@ func TestFindMemberDefinitionPrefersNearest(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberFamilyStaysInsideTypeFamily(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	base := testSymbol("App\\Base", analysis.SymbolKindClass, "", 0)
+	base.Interfaces = []string{"App\\I"}
+	child := testSymbol("App\\Child", analysis.SymbolKindClass, "App\\Base", 1)
+	if err := storage.IndexSymbols([]analysis.Symbol{
+		testSymbol("App\\I", analysis.SymbolKindInterface, "", 0),
+		base,
+		child,
+		testSymbol("App\\Sibling", analysis.SymbolKindClass, "", 2),
+		testSymbol("App\\Trait", analysis.SymbolKindTrait, "", 3),
+		{Name: "App\\Base", Kind: analysis.SymbolKindTraitUse, ParentName: "App\\Trait", FilePath: "/base.php"},
+		{Name: "App\\I::save", Kind: analysis.SymbolKindMethod, ParentName: "App\\I", FilePath: "/i.php"},
+		{Name: "App\\Base::save", Kind: analysis.SymbolKindMethod, ParentName: "App\\Base", FilePath: "/base.php"},
+		{Name: "App\\Child::save", Kind: analysis.SymbolKindMethod, ParentName: "App\\Child", FilePath: "/child.php"},
+		{Name: "App\\Sibling::save", Kind: analysis.SymbolKindMethod, ParentName: "App\\Sibling", FilePath: "/sibling.php"},
+		{Name: "App\\Trait::save", Kind: analysis.SymbolKindMethod, ParentName: "App\\Trait", FilePath: "/trait.php"},
+	}); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+
+	family, err := storage.MemberFamily("App\\Base", "save")
+	if err != nil {
+		t.Fatalf("MemberFamily failed: %v", err)
+	}
+	names := map[string]bool{}
+	for _, info := range family {
+		names[info.ParentName] = true
+	}
+	for _, want := range []string{"App\\Base", "App\\Child", "App\\I", "App\\Trait"} {
+		if !names[want] {
+			t.Errorf("family missing %s: %+v", want, family)
+		}
+	}
+	if names["App\\Sibling"] {
+		t.Errorf("family includes unrelated sibling: %+v", family)
+	}
+}

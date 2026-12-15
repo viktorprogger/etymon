@@ -182,6 +182,95 @@ func FindPhpDocEditsForSymbol(content []byte, oldFullName, newFullName string) [
 	})
 }
 
+// FindPhpDocEditsForMember finds member references in PHPDoc: Class::old,
+// \Class::old, Class::old(), and $this->old. Only the member token is edited.
+func FindPhpDocEditsForMember(content []byte, oldClass, oldName, newName string) []PhpDocEdit {
+	oldClass = strings.TrimPrefix(strings.TrimSpace(oldClass), "\\")
+	oldName = strings.TrimSpace(oldName)
+	newName = strings.TrimSpace(newName)
+	if len(content) == 0 || oldClass == "" || oldName == "" || newName == "" {
+		return nil
+	}
+	shortClass := oldClass
+	if i := strings.LastIndex(oldClass, "\\"); i >= 0 {
+		shortClass = oldClass[i+1:]
+	}
+
+	classPrefixes := []string{oldClass, "\\" + oldClass}
+	if shortClass != oldClass {
+		classPrefixes = append(classPrefixes, shortClass, "\\"+shortClass)
+	}
+
+	isIdent := func(c byte) bool {
+		return c == '_' || c == '\\' ||
+			(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80
+	}
+
+	type localRange struct{ start, end int }
+	var ranges []localRange
+	seen := map[localRange]bool{}
+	addRange := func(start, end int) {
+		r := localRange{start, end}
+		if seen[r] {
+			return
+		}
+		seen[r] = true
+		ranges = append(ranges, r)
+	}
+
+	scanBlock := func(block []byte, blockStart int) {
+		findPattern := func(pattern string, memberOffset int) {
+			for idx := 0; ; {
+				found := bytes.Index(block[idx:], []byte(pattern))
+				if found < 0 {
+					return
+				}
+				found += idx
+				beforeOK := found == 0 || !isIdent(block[found-1])
+				after := found + len(pattern)
+				afterOK := after >= len(block) || !isIdent(block[after])
+				// For a short class prefix, a preceding backslash means this is
+				// part of a longer qualified name.
+				if strings.HasPrefix(pattern, shortClass+"::") || strings.HasPrefix(pattern, "$this->") {
+					beforeOK = found == 0 || (!isIdent(block[found-1]) && block[found-1] != '\\')
+				}
+				if beforeOK && afterOK {
+					start := blockStart + found + memberOffset
+					addRange(start, start+len(oldName))
+				}
+				idx = found + 1
+			}
+		}
+
+		for _, prefix := range classPrefixes {
+			findPattern(prefix+"::"+oldName, len(prefix)+2)
+		}
+		findPattern("$this->"+oldName, len("$this->"))
+	}
+
+	idx := 0
+	for {
+		start := bytes.Index(content[idx:], []byte("/**"))
+		if start < 0 {
+			break
+		}
+		start += idx
+		end := bytes.Index(content[start+3:], []byte("*/"))
+		if end < 0 {
+			break
+		}
+		end = start + 3 + end + 2
+		scanBlock(content[start:end], start)
+		idx = end
+	}
+
+	out := make([]PhpDocEdit, 0, len(ranges))
+	for _, r := range ranges {
+		out = append(out, PhpDocEdit{Start: r.start, End: r.end, Text: newName})
+	}
+	return out
+}
+
 func FindPhpDocEditsForNamespaceBase(content []byte, oldBase, newBase string) []PhpDocEdit {
 	oldBase = strings.TrimPrefix(strings.TrimSpace(oldBase), "\\")
 	newBase = strings.TrimPrefix(strings.TrimSpace(newBase), "\\")
