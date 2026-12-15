@@ -149,3 +149,93 @@ func TestFilesDependingOnAny(t *testing.T) {
 		t.Fatalf("FilesDependingOnAny(nil) = %v, %v", got, err)
 	}
 }
+
+func TestFileStateOriginAndStubLifecycle(t *testing.T) {
+	storage, err := NewStorage(filepath.Join(t.TempDir(), "origin.db"))
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	defer storage.Close()
+
+	stubClass := testSymbol("PDO", analysis.SymbolKindClass, "", 0)
+	stubClass.FilePath = "/stubs/PDO.php"
+	workspaceClass := testSymbol("PDO", analysis.SymbolKindClass, "", 0)
+	workspaceClass.FilePath = "/project/PDO.php"
+
+	if err := storage.ReindexFiles([]FileSymbols{
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/stubs", Symbols: []analysis.Symbol{stubClass}},
+	}); err != nil {
+		t.Fatalf("stub ReindexFiles failed: %v", err)
+	}
+
+	upToDate, err := storage.BatchCheckFilesUpToDate([]FileCheckInfo{
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/stubs"},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "workspace"},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/other"},
+	})
+	if err != nil {
+		t.Fatalf("BatchCheckFilesUpToDate failed: %v", err)
+	}
+	if !upToDate["/stubs/PDO.php"] {
+		t.Fatalf("expected the origin-matching entry to be up to date: %v", upToDate)
+	}
+	// The map is keyed by path, so check origin mismatches directly through a
+	// single-entry query each.
+	for _, info := range []FileCheckInfo{
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "workspace"},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/other"},
+	} {
+		res, err := storage.BatchCheckFilesUpToDate([]FileCheckInfo{info})
+		if err != nil {
+			t.Fatalf("BatchCheckFilesUpToDate failed: %v", err)
+		}
+		if res["/stubs/PDO.php"] {
+			t.Fatalf("origin mismatch must reindex: %+v", info)
+		}
+	}
+
+	// Workspace wins over a stub for the same FQCN.
+	if err := storage.ReindexFiles([]FileSymbols{
+		{FilePath: "/project/PDO.php", MtimeNs: 1, Size: 1, Symbols: []analysis.Symbol{workspaceClass}},
+	}); err != nil {
+		t.Fatalf("workspace ReindexFiles failed: %v", err)
+	}
+	def, err := storage.FindDefinition("PDO")
+	if err != nil {
+		t.Fatalf("FindDefinition failed: %v", err)
+	}
+	if def.FilePath != "/project/PDO.php" {
+		t.Fatalf("definition = %s, want the workspace file", def.FilePath)
+	}
+
+	// Stub usage positions are never returned by references.
+	if err := storage.ReplaceFileUsages("/stubs/PDO.php", []analysis.Symbol{usageSymbol("PDO::m", 0, 0, 0, 3)}); err != nil {
+		t.Fatalf("stub usages failed: %v", err)
+	}
+	if err := storage.ReplaceFileUsages("/project/caller.php", []analysis.Symbol{usageSymbol("PDO::m", 0, 0, 0, 3)}); err != nil {
+		t.Fatalf("workspace usages failed: %v", err)
+	}
+	refs, err := storage.FindReferences("PDO::m")
+	if err != nil {
+		t.Fatalf("FindReferences failed: %v", err)
+	}
+	if len(refs) != 1 || refs[0].FilePath != "/project/caller.php" {
+		t.Fatalf("references must filter stub files: %+v", refs)
+	}
+
+	// Removing the stub root drops its rows but keeps workspace files.
+	if err := storage.ClearStubsNotUnder([]string{"/elsewhere"}); err != nil {
+		t.Fatalf("ClearStubsNotUnder failed: %v", err)
+	}
+	if _, err := storage.FindSymbolByName("PDO"); err != nil {
+		// The stub class is gone; the workspace one remains.
+		t.Fatalf("workspace symbol removed with the stub: %v", err)
+	}
+	symbols, err := storage.GetSymbolsByFile("/stubs/PDO.php")
+	if err != nil {
+		t.Fatalf("GetSymbolsByFile failed: %v", err)
+	}
+	if len(symbols) != 0 {
+		t.Fatalf("stub rows survived ClearStubsNotUnder: %+v", symbols)
+	}
+}

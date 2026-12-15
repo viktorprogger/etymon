@@ -70,18 +70,23 @@ type Indexer struct {
 
 	maxFileSize     int64
 	skipPaths       []string
+	stubPaths       []string
 	perFileIndexLog bool
 }
 
 type fileWithStat struct {
-	path string
-	info os.FileInfo
+	path       string
+	info       os.FileInfo
+	origin     string
+	originRoot string
 }
 
 type fileToIndex struct {
-	path    string
-	mtimeNs int64
-	size    int64
+	path       string
+	mtimeNs    int64
+	size       int64
+	origin     string
+	originRoot string
 
 	// content, when hasContent is set, is indexed instead of reading the file from disk or
 	// through fileContentReader. It supports open editor buffers whose backing file is gone.
@@ -231,6 +236,7 @@ type IndexerConfig struct {
 	StartupProgressCallback ProgressCallback
 	FileContentReader       func(filePath string) ([]byte, error)
 	StorageFactory          func(dbPath string) (*store.Storage, error)
+	StubPaths               []string
 }
 
 func maxProcsFromRuntime() int {
@@ -296,6 +302,7 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		fileContentReader: config.FileContentReader,
 		maxFileSize:       parseMaxFileSizeBytes(),
 		skipPaths:         parseSkipPathSubstrings(),
+		stubPaths:         append([]string(nil), config.StubPaths...),
 		perFileIndexLog:   parsePerFileIndexLogEnabled(),
 		pass1Cache:        newPass1ResultCache(pass1CacheLimit),
 	}, nil
@@ -640,16 +647,16 @@ func (i *Indexer) checkFilesUpToDate() {
 		mtimeNs := st.info.ModTime().UnixNano()
 		size := st.info.Size()
 
-		if (i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(st.path) {
-			if err := i.addToBatch(store.FileSymbols{FilePath: st.path, MtimeNs: mtimeNs, Size: size, Symbols: nil}); err != nil {
+		if (st.origin != "stub" && i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(st.path) {
+			if err := i.addToBatch(store.FileSymbols{FilePath: st.path, MtimeNs: mtimeNs, Size: size, Symbols: nil, Origin: st.origin, OriginRoot: st.originRoot}); err != nil {
 				logger.Error("failed to batch clear ignored file symbols", "error", err)
 			}
 			i.reportStartupProgress(st.path)
 			continue
 		}
 
-		batch = append(batch, store.FileCheckInfo{FilePath: st.path, MtimeNs: mtimeNs, Size: size})
-		batchPaths = append(batchPaths, fileToIndex{path: st.path, mtimeNs: mtimeNs, size: size})
+		batch = append(batch, store.FileCheckInfo{FilePath: st.path, MtimeNs: mtimeNs, Size: size, Origin: st.origin, OriginRoot: st.originRoot})
+		batchPaths = append(batchPaths, fileToIndex{path: st.path, mtimeNs: mtimeNs, size: size, origin: st.origin, originRoot: st.originRoot})
 		if len(batch) >= 500 {
 			if err := flush(); err != nil {
 				logger.Error("failed to batch check file state", "error", err)
@@ -731,6 +738,9 @@ func (i *Indexer) scanProject() {
 				if i.shouldSkipDirectory(path) {
 					return filepath.SkipDir
 				}
+				if i.isUnderStubRoot(path) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 
@@ -746,7 +756,39 @@ func (i *Indexer) scanProject() {
 		}
 	}
 
-	logger.Info("project scanning completed", "files", len(files), "roots", len(validRoots))
+	seen := make(map[string]bool, len(files))
+	for _, f := range files {
+		seen[f.path] = true
+	}
+	for _, stubRoot := range i.stubPaths {
+		info, err := os.Stat(stubRoot)
+		if err != nil || !info.IsDir() {
+			logger.Warn("stub root is missing or unreadable", "path", stubRoot, "error", err)
+			continue
+		}
+		err = filepath.Walk(stubRoot, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if i.shouldSkipDirectory(path) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if seen[path] || !i.shouldIndexFile(path) {
+				return nil
+			}
+			seen[path] = true
+			files = append(files, fileWithStat{path: path, info: info, origin: "stub", originRoot: stubRoot})
+			return nil
+		})
+		if err != nil {
+			logger.Error("error scanning stub root", "root", stubRoot, "error", err)
+		}
+	}
+
+	logger.Info("project scanning completed", "files", len(files), "roots", len(validRoots), "stubRoots", len(i.stubPaths))
 
 	total := len(files)
 	atomic.StoreInt32(&i.startupTotal, int32(total)) //nolint:gosec // file count fits int32
@@ -791,6 +833,16 @@ func (i *Indexer) shouldIndexFile(path string) bool {
 	return ext == ".php"
 }
 
+// isUnderStubRoot reports whether path is a configured stub root or inside one.
+func (i *Indexer) isUnderStubRoot(path string) bool {
+	for _, root := range i.stubPaths {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *Indexer) indexFile(filePath string) (*pass1Outcome, error) {
 	statStart := time.Now()
 	stat, err := os.Stat(filePath)
@@ -810,8 +862,8 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	size := f.size
 	var err error
 
-	if (i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(filePath) {
-		if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: nil}); err != nil {
+	if (f.origin != "stub" && i.maxFileSize > 0 && size > i.maxFileSize) || i.ignoreFilePath(filePath) {
+		if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: nil, Origin: f.origin, OriginRoot: f.originRoot}); err != nil {
 			return nil, fmt.Errorf("failed to batch clear ignored file symbols: %w", err)
 		}
 		if i.profile {
@@ -869,7 +921,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	}
 
 	dbStart := time.Now()
-	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: symbols, Deps: deps}); err != nil {
+	if err := i.addToBatch(store.FileSymbols{FilePath: filePath, MtimeNs: mtimeNs, Size: size, Symbols: symbols, Deps: deps, Origin: f.origin, OriginRoot: f.originRoot}); err != nil {
 		return nil, fmt.Errorf("failed to add symbols to batch: %w", err)
 	}
 	if i.profile {
@@ -1297,6 +1349,11 @@ func (i *Indexer) FilesDependingOnAny(fqcns []string) ([]string, error) {
 	return i.storage.FilesDependingOnAny(fqcns)
 }
 
+// ClearStubsNotUnder drops stub-origin files from removed stub roots.
+func (i *Indexer) ClearStubsNotUnder(roots []string) error {
+	return i.storage.ClearStubsNotUnder(roots)
+}
+
 func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {
 	return i.storage.FindSymbolByName(symbolName)
 }
@@ -1480,6 +1537,12 @@ func (i *Indexer) indexPass1(f fileToIndex) {
 	}
 	if err := i.flushBatch(); err != nil {
 		logger.Error("failed to flush pass 1 batch", "path", f.path, "error", err)
+		return
+	}
+	if f.origin == "stub" {
+		// Stub usages are never resolved, but their declarations must release
+		// workspace files waiting on them.
+		i.ensureScheduler().registerStub(f.path, outcome.declared)
 		return
 	}
 	i.ensureScheduler().register(f.path, outcome.declared, outcome.deps, nil, false)

@@ -105,6 +105,7 @@ SQLite-based persistent storage for symbols and relationships.
 - `trait_uses`: Class/trait membership created by trait use declarations
 - `trait_aliases`: Trait method adaptations (`as` aliases, visibility changes, `insteadof` exclusions)
 - `file_deps`: File-to-FQCN dependency edges for two-pass scheduling
+- `file_state`: file mtime/size plus `origin` (`workspace` or `stub`) and `origin_root`; stub files are read-only, Pass 1 only, and never returned as user-facing reference positions
 
 **Type resolution**:
 - Pass 1 parses, extracts, and stores declarations and usages, records the

@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 11
+const IndexFormatVersion = 12
 
 //go:embed schema.sql
 var schemaSQL string
@@ -30,12 +30,24 @@ type FileSymbols struct {
 	Symbols  []analysis.Symbol
 	// Deps are the names whose declarations can influence Pass 2 for this file.
 	Deps []string
+	// Origin is "workspace" (default) or "stub"; OriginRoot is the stub root.
+	Origin     string
+	OriginRoot string
 }
 
 type FileCheckInfo struct {
-	FilePath string
-	MtimeNs  int64
-	Size     int64
+	FilePath   string
+	MtimeNs    int64
+	Size       int64
+	Origin     string
+	OriginRoot string
+}
+
+func normalizedOrigin(origin string) string {
+	if origin == "" {
+		return "workspace"
+	}
+	return origin
 }
 
 // DB returns the underlying database connection
@@ -209,8 +221,10 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 	}
 
 	type storedState struct {
-		mtimeNs int64
-		size    int64
+		mtimeNs    int64
+		size       int64
+		origin     string
+		originRoot string
 	}
 	stored := make(map[string]storedState, len(files))
 
@@ -222,7 +236,7 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 
 		chunk := files[start:end]
 		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
-		query := "SELECT file_path, mtime_ns, size FROM file_state WHERE file_path IN (" + placeholders + ")" //nolint:gosec // SQL uses internal constants, not user input
+		query := "SELECT file_path, mtime_ns, size, origin, origin_root FROM file_state WHERE file_path IN (" + placeholders + ")" //nolint:gosec // SQL uses internal constants, not user input
 
 		args := make([]any, 0, len(chunk))
 		for _, f := range chunk {
@@ -235,13 +249,12 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 		}
 		for rows.Next() {
 			var filePath string
-			var mtimeNs int64
-			var size int64
-			if err := rows.Scan(&filePath, &mtimeNs, &size); err != nil {
+			var st storedState
+			if err := rows.Scan(&filePath, &st.mtimeNs, &st.size, &st.origin, &st.originRoot); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
-			stored[filePath] = storedState{mtimeNs: mtimeNs, size: size}
+			stored[filePath] = st
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
@@ -257,7 +270,8 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 		if !ok {
 			continue
 		}
-		if st.mtimeNs == f.MtimeNs && st.size == f.Size {
+		if st.mtimeNs == f.MtimeNs && st.size == f.Size &&
+			st.origin == normalizedOrigin(f.Origin) && st.originRoot == f.OriginRoot {
 			result[f.FilePath] = true
 		}
 	}
@@ -537,13 +551,13 @@ func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, erro
 		valueArgs := make([]any, 0, len(files)*3)
 		depArgs := make([]any, 0, len(files)*2)
 		for _, f := range files {
-			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size)
+			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size, normalizedOrigin(f.Origin), f.OriginRoot)
 			for _, dep := range f.Deps {
 				depArgs = append(depArgs, f.FilePath, dep)
 			}
 		}
 
-		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size) VALUES `, 3, valueArgs); err != nil {
+		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size, origin, origin_root) VALUES `, 5, valueArgs); err != nil {
 			return nil, err
 		}
 		if len(depArgs) > 0 {
@@ -588,6 +602,7 @@ func (s *Storage) CreateIndexes() error {
 		"CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_usages_position ON usages(file_path, line, col, end_line, end_col, symbol_name)",
 		"CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path)",
+		"CREATE INDEX IF NOT EXISTS idx_file_state_origin ON file_state(origin, origin_root)",
 		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn)",
 		"CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name)",
 		"CREATE INDEX IF NOT EXISTS idx_trait_aliases_method ON trait_aliases(class_name, alias_name)",
@@ -894,6 +909,7 @@ func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ? AND kind IN ('class', 'interface', 'trait', 'enum')
+		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
 		LIMIT 1
 	`
 
@@ -914,6 +930,7 @@ func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ?
+		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
 		LIMIT 1
 	`
 
@@ -941,11 +958,11 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 		// bare usage in an unrelated class (FR-E7).
 		if s.isMethodSymbol(normalized) {
 			return s.queryReferences(
-				"lower(symbol_name) IN (lower(?), lower(?)) ORDER BY file_path, line, col",
+				"lower(symbol_name) IN (lower(?), lower(?))",
 				normalized, withLeading)
 		}
 		return s.queryReferences(
-			"symbol_name IN (?, ?) ORDER BY file_path, line, col",
+			"symbol_name IN (?, ?)",
 			normalized, withLeading)
 	}
 
@@ -956,7 +973,7 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 		shortName = normalized[lastBackslash+1:]
 	}
 	return s.queryReferences(
-		"lower(symbol_name) IN (lower(?), lower(?), lower(?)) ORDER BY file_path, line, col",
+		"lower(symbol_name) IN (lower(?), lower(?), lower(?))",
 		normalized, withLeading, shortName)
 }
 
@@ -964,7 +981,8 @@ func (s *Storage) queryReferences(where string, args ...any) ([]UsageInfo, error
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
-		WHERE ` + where
+		WHERE (` + where + `)
+		  AND file_path NOT IN (SELECT file_path FROM file_state WHERE origin = 'stub')`
 	rows, err := s.db.Query(query, args...) //nolint:gosec // where is an internal constant
 	if err != nil {
 		return nil, err
@@ -1444,6 +1462,132 @@ func (s *Storage) ClearFile(filePath string) error {
 	}
 
 	return tx.Commit()
+}
+
+// ClearStubsNotUnder removes stub-origin files whose root is no longer
+// configured, together with every row derived from them.
+func (s *Storage) ClearStubsNotUnder(roots []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	query := "SELECT file_path FROM file_state WHERE origin = 'stub'"
+	args := make([]any, 0, len(roots))
+	if len(roots) > 0 {
+		query += " AND origin_root NOT IN (" + strings.TrimSuffix(strings.Repeat("?,", len(roots)), ",") + ")"
+		for _, root := range roots {
+			args = append(args, root)
+		}
+	}
+	rows, err := tx.Query(query, args...) //nolint:gosec // placeholders are generated internally
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			rows.Close()
+			return err
+		}
+		paths = append(paths, path)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := deleteFilesTx(tx, paths); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteStubFile removes one stub-origin file and its derived rows.
+func (s *Storage) DeleteStubFile(filePath string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+	if err := deleteFilesTx(tx, []string{filePath}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const deleteChunk = 500
+
+// deleteFilesTx removes symbols, usages, file state, dependencies, and
+// class-owned graph rows for the given file paths.
+func deleteFilesTx(tx *sql.Tx, paths []string) error {
+	for start := 0; start < len(paths); start += deleteChunk {
+		end := start + deleteChunk
+		if end > len(paths) {
+			end = len(paths)
+		}
+		chunk := paths[start:end]
+		if len(chunk) == 0 {
+			continue
+		}
+		args := make([]any, len(chunk))
+		for i, path := range chunk {
+			args[i] = path
+		}
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+
+		classRows, err := tx.Query(
+			"SELECT name FROM symbols WHERE file_path IN ("+placeholders+") AND kind IN ('class', 'interface', 'trait', 'enum')", //nolint:gosec // placeholders are generated internally
+			args...)
+		if err != nil {
+			return err
+		}
+		var classNames []any
+		for classRows.Next() {
+			var name string
+			if err := classRows.Scan(&name); err != nil {
+				classRows.Close()
+				return err
+			}
+			classNames = append(classNames, name)
+		}
+		classRows.Close()
+		if err := classRows.Err(); err != nil {
+			return err
+		}
+
+		for startClass := 0; startClass < len(classNames); startClass += deleteChunk {
+			endClass := startClass + deleteChunk
+			if endClass > len(classNames) {
+				endClass = len(classNames)
+			}
+			classChunk := classNames[startClass:endClass]
+			classPlaceholders := strings.Repeat("?,", len(classChunk)-1) + "?"
+			for _, stmt := range []string{
+				"DELETE FROM inheritance WHERE child_name IN (" + classPlaceholders + ")",
+				"DELETE FROM implementations WHERE class_name IN (" + classPlaceholders + ")",
+				"DELETE FROM trait_uses WHERE class_name IN (" + classPlaceholders + ")",
+				"DELETE FROM trait_aliases WHERE class_name IN (" + classPlaceholders + ")",
+			} {
+				if _, err := tx.Exec(stmt, classChunk...); err != nil { //nolint:gosec // placeholders are generated internally
+					return err
+				}
+			}
+		}
+
+		for _, stmt := range []string{
+			"DELETE FROM symbols WHERE file_path IN (" + placeholders + ")",
+			"DELETE FROM usages WHERE file_path IN (" + placeholders + ")",
+			"DELETE FROM file_state WHERE file_path IN (" + placeholders + ")",
+			"DELETE FROM file_deps WHERE file_path IN (" + placeholders + ")",
+		} {
+			if _, err := tx.Exec(stmt, args...); err != nil { //nolint:gosec // placeholders are generated internally
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Storage) ClearAll() error {

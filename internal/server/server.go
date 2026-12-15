@@ -26,6 +26,7 @@ package server
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -106,6 +107,19 @@ func (s *Server) GetIndexerManager() *indexer.Manager {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.indexerManager
+}
+
+// isStubPath reports whether path belongs to a configured read-only stub root.
+func (s *Server) isStubPath(path string) bool {
+	if s.config == nil {
+		return false
+	}
+	for _, root := range s.config.StubPaths {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) GetIndexerForFile(filePath string) *indexer.Indexer {
@@ -233,7 +247,7 @@ func (s *Server) flushChangedFiles(paths []string) {
 
 	seen := make(map[string]struct{}, len(paths))
 	for _, filePath := range paths {
-		if filePath == "" {
+		if filePath == "" || s.isStubPath(filePath) {
 			continue
 		}
 		if _, dup := seen[filePath]; dup {
@@ -404,6 +418,7 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 		DBPath:            cfg.DBPath,
 		FileContentReader: s.getFileContent,
 		ProgressCallback:  progressCallback,
+		StubPaths:         cfg.StubPaths,
 	}
 
 	mgr, err := indexer.NewManager(mgrConfig)
@@ -419,6 +434,14 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 	// abort LSP initialization entirely.
 	if err := s.startFileWatcher(); err != nil {
 		logger.Warn("failed to start file watcher; continuing without filesystem watching", "error", err)
+	}
+
+	if len(cfg.StubPaths) > 0 {
+		for _, idx := range mgr.GetAllIndexers() {
+			if err := idx.ClearStubsNotUnder(cfg.StubPaths); err != nil {
+				logger.Warn("failed to clear stale stub files", "error", err)
+			}
+		}
 	}
 
 	return mgr.Start()

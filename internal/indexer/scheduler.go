@@ -231,6 +231,22 @@ func (s *passScheduler) register(file string, declared, deps []string, content [
 	return f.done
 }
 
+// registerStub records a stub file's declarations as Pass 1 complete without
+// enqueueing Pass 2: stub usages are never resolved, but workspace files may
+// wait on the declarations.
+func (s *passScheduler) registerStub(file string, declared []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	closure := setOf(declared)
+	for name := range closure {
+		s.completeLocked(name, closure)
+	}
+	s.updateIdleLocked()
+}
+
 // completeLocked marks name as Pass 1 complete and releases its waiters,
 // merging the declaring file's transitive dependencies into them.
 func (s *passScheduler) completeLocked(name string, closure map[string]struct{}) {

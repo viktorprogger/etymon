@@ -391,7 +391,8 @@ func (s *Storage) MemberFamily(class, member string) ([]SymbolInfo, error) {
 	}
 
 	rows, err := s.db.Query(
-		`SELECT `+symbolColumns("")+` FROM symbols WHERE kind = ? AND lower(parent_name) IN (`+strings.Join(placeholders, ",")+`)`, //nolint:gosec // placeholders are generated internally
+		`SELECT `+symbolColumns("")+` FROM symbols WHERE kind = ? AND lower(parent_name) IN (`+strings.Join(placeholders, ",")+`)
+		 ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col`, //nolint:gosec // placeholders are generated internally
 		args...)
 	if err != nil {
 		return nil, err
@@ -512,6 +513,7 @@ func (s *Storage) FindAllReferences(name string) ([]UsageInfo, error) {
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
 		WHERE ` + where + `
+		  AND file_path NOT IN (SELECT file_path FROM file_state WHERE origin = 'stub')
 		ORDER BY file_path, line, col, end_line, end_col, symbol_name
 	`
 	rows, err := s.db.Query(query, args...) //nolint:gosec // placeholders are generated internally
@@ -593,6 +595,7 @@ func (s *Storage) lookupMember(class, member string, kind analysis.SymbolKind, c
 		SELECT ` + symbolColumns("") + `
 		FROM symbols
 		WHERE kind = ? AND lower(parent_name) IN (` + placeholders + `)
+		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
 	`
 	rows, err := s.db.Query(query, args...) //nolint:gosec // placeholders are generated internally
 	if err != nil {

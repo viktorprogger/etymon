@@ -49,12 +49,15 @@ CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_usages_position ON usages(file_path, line, col, end_line, end_col, symbol_name);
 
 CREATE TABLE IF NOT EXISTS file_state (
-    file_path TEXT PRIMARY KEY,
-    mtime_ns INTEGER NOT NULL,
-    size INTEGER NOT NULL
+    file_path   TEXT PRIMARY KEY,
+    mtime_ns    INTEGER NOT NULL,
+    size        INTEGER NOT NULL,
+    origin      TEXT NOT NULL DEFAULT 'workspace', -- 'workspace' | 'stub'
+    origin_root TEXT NOT NULL DEFAULT ''            -- stub root, empty for workspace
 );
 
 CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path);
+CREATE INDEX IF NOT EXISTS idx_file_state_origin ON file_state(origin, origin_root);
 
 -- File -> FQCN dependency edges (consumed by two-pass scheduling)
 CREATE TABLE IF NOT EXISTS file_deps (
