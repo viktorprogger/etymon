@@ -15,7 +15,7 @@ func main() {
 
 	cfg := &config.Config{
 		ServerName:    "php-etymon",
-		ServerVersion: "0.3.0",
+		ServerVersion: "0.3.1",
 	}
 
 	srv := internalserver.New(cfg)
