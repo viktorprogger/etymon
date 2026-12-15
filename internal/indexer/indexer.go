@@ -1272,6 +1272,16 @@ func (i *Indexer) FindUsagesByFile(filePath string) ([]store.UsageInfo, error) {
 	return i.storage.FindUsagesByFile(filePath)
 }
 
+// FileDependencies returns the FQCNs the file's declarations depend on.
+func (i *Indexer) FileDependencies(filePath string) ([]string, error) {
+	return i.storage.FileDependencies(filePath)
+}
+
+// FilesDependingOnAny returns files whose dependency set contains any FQCN.
+func (i *Indexer) FilesDependingOnAny(fqcns []string) ([]string, error) {
+	return i.storage.FilesDependingOnAny(fqcns)
+}
+
 func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {
 	return i.storage.FindSymbolByName(symbolName)
 }

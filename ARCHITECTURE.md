@@ -198,6 +198,23 @@ Indexer.Start (background indexing)
 Server → Initialize Response (capabilities)
 ```
 
+### Incremental invalidation
+
+- `Storage.ReindexFilesWithDeltas` captures a file's old declaration signatures and
+  dependency set inside the transaction that replaces them, and returns a `FileDelta`
+  (old/new signatures, old dependencies, body-only flag).
+- `file_deps` doubles as a reverse index: `FilesDependingOnAny` finds the files that
+  must be re-resolved when a class signature changes or disappears.
+- The server's invalidator coalesces reindex requests per file with generation
+  counters and fans a changed owner class out to its dependents. Cascades terminate
+  because a dependent whose signatures did not change schedules nothing further.
+- On-demand handlers flush the change throttle and wait only for the request's
+  paths (`reindexQueue.WaitFor`) instead of the whole workspace. Priority marking
+  orders the flushed batch, but the existing goroutine-per-file queue gives
+  best-effort, not strict, execution order.
+- Workspace-root removal and shutdown drain queued reindex and Pass 2 work before
+  an indexer and its database are closed.
+
 ### 2. Document Synchronization
 
 ```

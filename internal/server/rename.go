@@ -22,7 +22,7 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
 	namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Position.Line), int(params.Position.Character))
 	if err == nil && namespace != "" {
@@ -91,7 +91,7 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
 	namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Position.Line), int(params.Position.Character))
 	logger.Debug("GetNamespaceAtPosition result", "namespace", namespace, "error", err)

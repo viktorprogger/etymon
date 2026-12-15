@@ -26,6 +26,7 @@ package server
 
 import (
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +65,7 @@ type Server struct {
 	psr4Cache      *fileops.PSR4Cache
 	codeLensCache  *codeLensCache
 	reindexQueue   *reindexQueue
+	invalidator    *invalidator
 	changeThrottle *changeThrottle
 	fileWatcher    *fileWatcher
 	stopped        bool
@@ -77,6 +79,7 @@ func New(cfg *config.Config) *Server {
 		codeLensCache: newCodeLensCache(),
 		reindexQueue:  newReindexQueue(),
 	}
+	s.invalidator = newInvalidator(s)
 	s.changeThrottle = newChangeThrottle(150*time.Millisecond, s.flushChangedFiles)
 	return s
 }
@@ -165,16 +168,56 @@ func (s *Server) isStopped() bool {
 //
 // It must only be called from on-demand request handlers: never from reindexQueue work or from a
 // changeThrottle flush callback, and never while holding a lock those paths need.
-func (s *Server) syncPendingChanges() {
+func (s *Server) syncPendingChanges(paths ...string) {
 	if s.isStopped() {
 		return
+	}
+	if s.invalidator != nil && len(paths) > 0 {
+		s.invalidator.Prioritize(paths...)
 	}
 	if s.changeThrottle != nil {
 		s.changeThrottle.FlushNow()
 	}
-	if s.reindexQueue != nil {
-		s.reindexQueue.Wait()
+	if s.reindexQueue == nil {
+		return
 	}
+	if len(paths) == 0 {
+		s.reindexQueue.Wait()
+		return
+	}
+	s.reindexQueue.WaitFor(paths)
+}
+
+// waitForDependents blocks until queued reindex work for files depending on
+// owners is done. It complements per-request waiting: the request document may
+// be clean while a dependent file has pending edits that change the answer.
+func (s *Server) waitForDependents(idx *indexer.Indexer, owners []string) {
+	if s.reindexQueue == nil || idx == nil || len(owners) == 0 {
+		return
+	}
+	paths, err := idx.FilesDependingOnAny(owners)
+	if err != nil {
+		return
+	}
+	s.reindexQueue.WaitFor(paths)
+}
+
+// waitForDependentsOfSymbol waits for dependents of the class owning symbolName.
+func (s *Server) waitForDependentsOfSymbol(idx *indexer.Indexer, symbolName string) {
+	owner := symbolName
+	if i := strings.Index(owner, "::"); i >= 0 {
+		owner = owner[:i]
+	}
+	s.waitForDependents(idx, []string{owner})
+}
+
+// waitForDependentsOfFile waits for dependents of every class declared in filePath.
+func (s *Server) waitForDependentsOfFile(idx *indexer.Indexer, filePath string) {
+	symbols, err := idx.FindSymbolsByFile(filePath)
+	if err != nil {
+		return
+	}
+	s.waitForDependents(idx, symbolOwnerClasses(symbols))
 }
 
 // flushChangedFiles runs on the unified change throttle after OS watcher and LSP document
@@ -182,6 +225,10 @@ func (s *Server) syncPendingChanges() {
 func (s *Server) flushChangedFiles(paths []string) {
 	if s.isStopped() {
 		return
+	}
+
+	if s.invalidator != nil {
+		paths = s.invalidator.Prioritized(paths)
 	}
 
 	seen := make(map[string]struct{}, len(paths))
@@ -196,6 +243,10 @@ func (s *Server) flushChangedFiles(paths []string) {
 
 		idx := s.GetIndexerForFile(filePath)
 		if idx == nil {
+			continue
+		}
+		if s.invalidator != nil {
+			s.invalidator.Schedule(filePath, false)
 			continue
 		}
 		s.reindexQueue.Submit(filePath, func() {
@@ -257,6 +308,11 @@ func (s *Server) Shutdown() error {
 	s.stopFileWatcher()
 	if s.changeThrottle != nil {
 		s.changeThrottle.Stop()
+	}
+	// Drain queued reindex and Pass 2 work before stopping the indexers, so no
+	// task writes to storage after it closes.
+	if s.reindexQueue != nil {
+		s.reindexQueue.Wait()
 	}
 	if mgr := s.GetIndexerManager(); mgr != nil {
 		mgr.Stop()
