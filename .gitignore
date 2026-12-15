@@ -27,3 +27,9 @@ php-lsp-server
 
 # CTX generated context documents
 .context/
+
+# Agent planning artifacts
+.pi/
+
+# Implementation issues log
+implementation-issues.md
