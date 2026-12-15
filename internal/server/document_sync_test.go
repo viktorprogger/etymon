@@ -97,7 +97,7 @@ func TestHandleDidChange_WholeDocumentReplacesContentAndReindexes(t *testing.T) 
 	assert.Equal(t, newContent, string(content), "whole-document change must replace document manager content")
 
 	// Always wait for the throttled reindex so its timer fires before test cleanup closes the indexer.
-	waitForWatchCondition(t, watchTestTimeout, "index to contain WholeNew and drop WholeOld after whole-document change", func() bool {
+	waitForWatchCondition(t, "index to contain WholeNew and drop WholeOld after whole-document change", func() bool {
 		return indexHasSymbol(idx, `App\WholeNew`) && !indexHasSymbol(idx, `App\WholeOld`)
 	})
 }
@@ -118,7 +118,7 @@ func TestOpenBufferSurvivesExternalDeletionUntilClose(t *testing.T) {
 
 	ts := initializeWatchTestServer(t, root)
 	idx := waitForInitialSymbol(t, ts, sentinelPath, `App\DeletedSentinel`)
-	waitForWatchCondition(t, watchTestTimeout, "initial on-disk symbol to be indexed", func() bool {
+	waitForWatchCondition(t, "initial on-disk symbol to be indexed", func() bool {
 		return indexHasSymbol(idx, `App\DeletedOnDisk`)
 	})
 
@@ -131,7 +131,7 @@ func TestOpenBufferSurvivesExternalDeletionUntilClose(t *testing.T) {
 			Text:       bufferV1,
 		},
 	}))
-	waitForWatchCondition(t, watchTestTimeout, "open buffer content to be indexed", func() bool {
+	waitForWatchCondition(t, "open buffer content to be indexed", func() bool {
 		return indexHasSymbol(idx, `App\BufferV1`) && !indexHasSymbol(idx, `App\DeletedOnDisk`)
 	})
 
@@ -148,7 +148,7 @@ func TestOpenBufferSurvivesExternalDeletionUntilClose(t *testing.T) {
 		},
 	}))
 
-	waitForWatchCondition(t, watchTestTimeout, "open buffer to stay indexed after external deletion", func() bool {
+	waitForWatchCondition(t, "open buffer to stay indexed after external deletion", func() bool {
 		return indexHasSymbol(idx, `App\BufferV2`) && !indexHasSymbol(idx, `App\BufferV1`)
 	})
 
@@ -157,7 +157,7 @@ func TestOpenBufferSurvivesExternalDeletionUntilClose(t *testing.T) {
 		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
 	}))
 
-	waitForWatchCondition(t, watchTestTimeout, "closed buffer of a deleted file to be removed", func() bool {
+	waitForWatchCondition(t, "closed buffer of a deleted file to be removed", func() bool {
 		return !indexHasSymbol(idx, `App\BufferV2`)
 	})
 }
@@ -181,7 +181,7 @@ func TestHandleDidSave_TextUpdatesIndexWithoutDidChange(t *testing.T) {
 		Text:         &savedText,
 	}))
 
-	waitForWatchCondition(t, watchTestTimeout, "index to reflect saved text (SavedNew present, SavedOld removed)", func() bool {
+	waitForWatchCondition(t, "index to reflect saved text (SavedNew present, SavedOld removed)", func() bool {
 		return indexHasSymbol(idx, `App\SavedNew`) && !indexHasSymbol(idx, `App\SavedOld`)
 	})
 }
@@ -200,7 +200,7 @@ func TestOpenBufferPrecedenceAndCloseReconciliation(t *testing.T) {
 	ts := initializeWatchTestServer(t, root)
 	idx := waitForInitialSymbol(t, ts, sentinelPath, `App\BufferSentinel`)
 	// Ensure the pre-existing disk file was also part of the finished initial scan.
-	waitForWatchCondition(t, watchTestTimeout, "initial DiskBefore symbol to be indexed", func() bool {
+	waitForWatchCondition(t, "initial DiskBefore symbol to be indexed", func() bool {
 		return indexHasSymbol(idx, `App\DiskBefore`)
 	})
 
@@ -213,7 +213,7 @@ func TestOpenBufferPrecedenceAndCloseReconciliation(t *testing.T) {
 			Text:       bufferContent,
 		},
 	}))
-	waitForWatchCondition(t, watchTestTimeout, "open buffer content BufferVersion to be indexed", func() bool {
+	waitForWatchCondition(t, "open buffer content BufferVersion to be indexed", func() bool {
 		return indexHasSymbol(idx, `App\BufferVersion`) && !indexHasSymbol(idx, `App\DiskBefore`)
 	})
 
@@ -231,7 +231,7 @@ func TestOpenBufferPrecedenceAndCloseReconciliation(t *testing.T) {
 		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
 	}))
 
-	waitForWatchCondition(t, watchTestTimeout, "index to reconcile to DifferentDiskVersion after close", func() bool {
+	waitForWatchCondition(t, "index to reconcile to DifferentDiskVersion after close", func() bool {
 		return indexHasSymbol(idx, `App\DifferentDiskVersion`) && !indexHasSymbol(idx, `App\BufferVersion`)
 	})
 }

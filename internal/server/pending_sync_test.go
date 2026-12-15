@@ -136,7 +136,7 @@ func waitForInitialTargetUsage(t *testing.T, ts *TestServer, fx pendingSyncFixtu
 	idx := waitForInitialSymbol(t, ts, fx.defPath, `App\Target`)
 	initialRange := targetUsageRange(t, pendingSyncInitialUse)
 
-	waitForWatchCondition(t, watchTestTimeout, "initial App\\Target usage from Use.php to be indexed", func() bool {
+	waitForWatchCondition(t, "initial App\\Target usage from Use.php to be indexed", func() bool {
 		_ = idx.Flush()
 		refs, err := idx.FindReferences(`App\Target`)
 		if err != nil || len(refs) != 1 {

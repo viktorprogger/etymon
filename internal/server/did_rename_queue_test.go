@@ -42,10 +42,10 @@ func TestHandleDidRenameFiles_FileRenameIsQueued(t *testing.T) {
 	ts.changeThrottle.FlushNow()
 	ts.reindexQueue.Wait()
 
-	waitForWatchCondition(t, watchTestTimeout, "renamed file indexed", func() bool {
+	waitForWatchCondition(t, "renamed file indexed", func() bool {
 		return fileHasSymbol(idx, newPath, `App\RenamedThing`)
 	})
-	waitForWatchCondition(t, watchTestTimeout, "old file removed from index", func() bool {
+	waitForWatchCondition(t, "old file removed from index", func() bool {
 		return !fileHasSymbol(idx, oldPath, `App\RenamedThing`)
 	})
 }
@@ -77,7 +77,7 @@ func TestHandleDidRenameFiles_DirectoryRenameIsQueued(t *testing.T) {
 	ts.changeThrottle.FlushNow()
 	ts.reindexQueue.Wait()
 
-	waitForWatchCondition(t, watchTestTimeout, "renamed directory file indexed", func() bool {
+	waitForWatchCondition(t, "renamed directory file indexed", func() bool {
 		return fileHasSymbol(idx, newPath, `App\DirThing`)
 	})
 }

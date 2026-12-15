@@ -53,16 +53,16 @@ func initializeWatchTestServer(t *testing.T, root string) *TestServer {
 	return ts
 }
 
-func waitForWatchCondition(t *testing.T, timeout time.Duration, description string, condition func() bool) {
+func waitForWatchCondition(t *testing.T, description string, condition func() bool) {
 	t.Helper()
 
-	deadline := time.Now().Add(timeout)
+	deadline := time.Now().Add(watchTestTimeout)
 	for {
 		if condition() {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s", timeout, description)
+			t.Fatalf("timed out after %s waiting for %s", watchTestTimeout, description)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -75,7 +75,7 @@ func waitForInitialSymbol(t *testing.T, ts *TestServer, filePath, symbolName str
 	t.Helper()
 
 	var idx *indexer.Indexer
-	waitForWatchCondition(t, watchTestTimeout, fmt.Sprintf("initial symbol %q from %s", symbolName, filePath), func() bool {
+	waitForWatchCondition(t, fmt.Sprintf("initial symbol %q from %s", symbolName, filePath), func() bool {
 		idx = ts.GetIndexerForFile(filePath)
 		if idx == nil {
 			return false
@@ -123,7 +123,7 @@ func TestOSFileWatcher_ExternalDiskChanges(t *testing.T) {
 		// Non-PHP files created next to watched PHP files must be ignored without disrupting watching.
 		writeFile(t, filepath.Join(root, "ignored.txt"), "not php")
 
-		waitForWatchCondition(t, watchTestTimeout, "new file symbol App\\ExternallyCreated to be indexed", func() bool {
+		waitForWatchCondition(t, "new file symbol App\\ExternallyCreated to be indexed", func() bool {
 			return indexHasSymbol(idx, `App\ExternallyCreated`)
 		})
 	})
@@ -131,12 +131,12 @@ func TestOSFileWatcher_ExternalDiskChanges(t *testing.T) {
 	t.Run("modify existing php file updates symbols", func(t *testing.T) {
 		path := filepath.Join(root, "Modified.php")
 		writeFile(t, path, "<?php\nnamespace App;\nclass ModifyOld {}\n")
-		waitForWatchCondition(t, watchTestTimeout, "ModifyOld to be indexed before modification", func() bool {
+		waitForWatchCondition(t, "ModifyOld to be indexed before modification", func() bool {
 			return indexHasSymbol(idx, `App\ModifyOld`)
 		})
 
 		writeFile(t, path, "<?php\nnamespace App;\nclass ModifyNew {}\n")
-		waitForWatchCondition(t, watchTestTimeout, "index to replace ModifyOld with ModifyNew", func() bool {
+		waitForWatchCondition(t, "index to replace ModifyOld with ModifyNew", func() bool {
 			return indexHasSymbol(idx, `App\ModifyNew`) && !indexHasSymbol(idx, `App\ModifyOld`)
 		})
 	})
@@ -144,12 +144,12 @@ func TestOSFileWatcher_ExternalDiskChanges(t *testing.T) {
 	t.Run("delete indexed php file removes symbols", func(t *testing.T) {
 		path := filepath.Join(root, "Deleted.php")
 		writeFile(t, path, "<?php\nnamespace App;\nclass DeleteMe {}\n")
-		waitForWatchCondition(t, watchTestTimeout, "DeleteMe to be indexed before deletion", func() bool {
+		waitForWatchCondition(t, "DeleteMe to be indexed before deletion", func() bool {
 			return indexHasSymbol(idx, `App\DeleteMe`)
 		})
 
 		require.NoError(t, os.Remove(path))
-		waitForWatchCondition(t, watchTestTimeout, "deleted file symbol App\\DeleteMe to be removed", func() bool {
+		waitForWatchCondition(t, "deleted file symbol App\\DeleteMe to be removed", func() bool {
 			return !indexHasSymbol(idx, `App\DeleteMe`)
 		})
 	})
@@ -159,14 +159,14 @@ func TestOSFileWatcher_ExternalDiskChanges(t *testing.T) {
 		newDir := filepath.Join(root, "moved")
 		newPath := filepath.Join(newDir, "RenameNew.php")
 		writeFile(t, oldPath, "<?php\nnamespace App;\nclass RenameTarget {}\n")
-		waitForWatchCondition(t, watchTestTimeout, "RenameTarget to be indexed at old path", func() bool {
+		waitForWatchCondition(t, "RenameTarget to be indexed at old path", func() bool {
 			return indexHasSymbol(idx, `App\RenameTarget`)
 		})
 
 		require.NoError(t, os.MkdirAll(newDir, 0o755))
 		require.NoError(t, os.Rename(oldPath, newPath))
 
-		waitForWatchCondition(t, watchTestTimeout, "RenameTarget to be indexed at new path and removed from old path", func() bool {
+		waitForWatchCondition(t, "RenameTarget to be indexed at new path and removed from old path", func() bool {
 			if !fileHasSymbol(idx, newPath, `App\RenameTarget`) {
 				return false
 			}
@@ -181,7 +181,7 @@ func TestOSFileWatcher_ExternalDiskChanges(t *testing.T) {
 		require.NoError(t, os.MkdirAll(nestedDir, 0o755))
 		writeFile(t, path, "<?php\nnamespace App;\nclass NestedCreated {}\n")
 
-		waitForWatchCondition(t, watchTestTimeout, "nested file symbol App\\NestedCreated to be indexed", func() bool {
+		waitForWatchCondition(t, "nested file symbol App\\NestedCreated to be indexed", func() bool {
 			return indexHasSymbol(idx, `App\NestedCreated`)
 		})
 	})
@@ -213,7 +213,7 @@ func TestOSFileWatcher_AddedWorkspaceFolderWatchesNewRoot(t *testing.T) {
 	createdPath := filepath.Join(root2, "CreatedInNewRoot.php")
 	writeFile(t, createdPath, "<?php\nnamespace App;\nclass RootTwoExternal {}\n")
 
-	waitForWatchCondition(t, watchTestTimeout, "new file symbol App\\RootTwoExternal to be indexed in added workspace root", func() bool {
+	waitForWatchCondition(t, "new file symbol App\\RootTwoExternal to be indexed in added workspace root", func() bool {
 		return indexHasSymbol(idx2, `App\RootTwoExternal`)
 	})
 }
@@ -231,7 +231,7 @@ func TestOSFileWatcher_CodeLensCacheInvalidatedOnExternalUsageChange(t *testing.
 	ts := initializeWatchTestServer(t, root)
 	idx := waitForInitialSymbol(t, ts, sentinelPath, `App\LensSentinel`)
 
-	waitForWatchCondition(t, watchTestTimeout, "initial indexing of Greeter class and two usages", func() bool {
+	waitForWatchCondition(t, "initial indexing of Greeter class and two usages", func() bool {
 		if !indexHasSymbol(idx, `App\Greeter`) {
 			return false
 		}
@@ -255,14 +255,14 @@ func TestOSFileWatcher_CodeLensCacheInvalidatedOnExternalUsageChange(t *testing.
 	require.True(t, ok, "expected a usage code lens for Greeter, got: %v", lenses)
 	require.Equal(t, "2 usages", initialTitle)
 	require.Len(t, initialLocs, 2)
-	require.Equal(t, protocol.DocumentUri(util.PathToURI(usagePath)), initialLocs[0].URI)
+	require.Equal(t, util.PathToURI(usagePath), initialLocs[0].URI)
 	require.Equal(t, uint32(initialUsageLine-1), initialLocs[0].Range.Start.Line)
 
 	// Externally rewrite the usage file: move the single remaining usage to line 7 (1-based).
 	const newUsageLine = 7
 	writeFile(t, usagePath, "<?php\nnamespace App;\n\n\n\nfunction run(): void {\n    $a = new Greeter();\n}\n")
 
-	waitForWatchCondition(t, watchTestTimeout, "index to reflect single usage moved to line 7", func() bool {
+	waitForWatchCondition(t, "index to reflect single usage moved to line 7", func() bool {
 		refs, err := idx.FindReferences(`App\Greeter`)
 		return err == nil && len(refs) == 1 && refs[0].Line == newUsageLine
 	})
@@ -271,7 +271,7 @@ func TestOSFileWatcher_CodeLensCacheInvalidatedOnExternalUsageChange(t *testing.
 	// externally changed usage file is reindexed.
 	var updatedTitle string
 	var updatedLocs []protocol.Location
-	waitForWatchCondition(t, watchTestTimeout, "code lens for Greeter to reflect 1 usage at line 7", func() bool {
+	waitForWatchCondition(t, "code lens for Greeter to reflect 1 usage at line 7", func() bool {
 		current, err := ts.HandleCodeLens(ctx, params)
 		if err != nil {
 			return false

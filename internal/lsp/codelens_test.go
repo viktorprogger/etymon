@@ -349,7 +349,7 @@ func assertDefaultLensCommandShape(t *testing.T, l protocol.CodeLens) {
 		t.Fatalf("lens %q: expected argument[2] to be []protocol.Location, got %T", l.Command.Title, l.Command.Arguments[2])
 	}
 	for i, loc := range locations {
-		if !strings.HasPrefix(string(loc.URI), "file://") {
+		if !strings.HasPrefix(loc.URI, "file://") {
 			t.Fatalf("lens %q: location[%d] has non-file URI %q", l.Command.Title, i, loc.URI)
 		}
 	}

@@ -124,7 +124,9 @@ func (w *fileWatcher) RemoveRoot(root string) {
 		if w.containedByAnotherRootLocked(dir) {
 			continue
 		}
-		_ = w.fw.Remove(dir)
+		if err := w.fw.Remove(dir); err != nil {
+			logger.Warn("failed to remove filesystem watch", "path", dir, "error", err)
+		}
 		delete(w.watched, dir)
 	}
 	for file := range w.known {
@@ -155,7 +157,9 @@ func (w *fileWatcher) handleEvent(event fsnotify.Event) {
 	case event.Op.Has(fsnotify.Create):
 		if info, err := os.Stat(path); err == nil && info.IsDir() {
 			if !indexer.ShouldSkipDirectory(path) {
-				_ = w.addDirLocked(path, true)
+				if err := w.addDirLocked(path, true); err != nil {
+					logger.Warn("failed to watch new directory", "path", path, "error", err)
+				}
 			}
 			return
 		}
@@ -246,7 +250,9 @@ func (w *fileWatcher) removeDirLocked(dir string) {
 		if !pathWithin(watchedDir, dir) {
 			continue
 		}
-		_ = w.fw.Remove(watchedDir)
+		if err := w.fw.Remove(watchedDir); err != nil {
+			logger.Warn("failed to remove filesystem watch", "path", watchedDir, "error", err)
+		}
 		delete(w.watched, watchedDir)
 	}
 	for file := range w.known {

@@ -242,16 +242,6 @@ func applyTextEditsToFile(t *testing.T, filePath string, edits []protocol.TextEd
 	}
 }
 
-func mustConfig(t *testing.T) *config.Config {
-	t.Helper()
-	root := t.TempDir()
-	cfg, err := config.New(root, map[string]any{"dbPath": root + "/test.db"})
-	if err != nil {
-		t.Fatalf("failed to create config: %v", err)
-	}
-	return cfg
-}
-
 func renameNamespaceAndApply(t *testing.T, ts *TestServer, filePath string, line, ch float64, newNS string) *protocol.WorkspaceEdit {
 	t.Helper()
 	params := &protocol.ExecuteCommandParams{
