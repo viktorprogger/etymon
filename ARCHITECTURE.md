@@ -124,6 +124,10 @@ SQLite-based persistent storage for symbols and relationships.
 - A usage becomes `FQCN::member` only when the receiver resolves to exactly one
   candidate class and the member exists there. Ambiguous or unknown receivers
   keep the bare name, so no usage is bound to an unrelated symbol.
+- Generic arguments are interpreted for containers: `array`, `list`, `iterable`, and
+  `class-string` expose element and key types; `foreach` targets and array access bind
+  through them. A single-argument class generic yields an element only when the class
+  reaches `Traversable`, `Iterator`, or `IteratorAggregate` in the ancestor graph.
 - Trait method lookup applies adaptations: an alias name resolves to the
   aliased trait method, `insteadof` excludes the losing trait for the original
   name, and a private alias is not visible from a descendant. Alias chains are

@@ -173,6 +173,10 @@ func (s *Server) declarationIsPrivate(decl store.SymbolInfo) bool {
 // its references. The override family is only edited when the client chooses it.
 func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, symbol *store.SymbolInfo, newName string) (*protocol.WorkspaceEdit, error) {
 	newName = strings.TrimSpace(newName)
+	isProperty := symbol.Kind == string(analysis.SymbolKindProperty)
+	if isProperty {
+		newName = strings.TrimPrefix(newName, "$")
+	}
 	if !analysis.IsValidPHPIdentifier(newName) {
 		return nil, fmt.Errorf("invalid member name %q", newName)
 	}
@@ -228,11 +232,15 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 		}
 		declSeen[key] = true
 		start, end := symbolNameRange(&decl)
+		text := newName
+		if isProperty && strings.HasPrefix(memberShortName(decl.Name), "$") {
+			text = "$" + newName
+		}
 		occurrences = append(occurrences, renameOccurrence{
 			path:  decl.FilePath,
 			start: start,
 			end:   end,
-			text:  newName,
+			text:  text,
 		})
 	}
 
@@ -284,7 +292,7 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 			}
 			continue
 		}
-		for _, edit := range analysis.FindPhpDocEditsForMember(content, symbol.ParentName, member, newName) {
+		for _, edit := range analysis.FindPhpDocEditsForMember(content, symbol.ParentName, strings.TrimPrefix(member, "$"), newName) {
 			occurrences = append(occurrences, renameOccurrence{
 				path:  path,
 				start: positionAt(content, edit.Start),

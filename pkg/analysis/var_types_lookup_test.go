@@ -8,10 +8,11 @@ import (
 )
 
 type fakeLookup struct {
-	methods map[string]Type   // lowercase "class::member"
-	props   map[string]Type   // lowercase class + "::" + exact property
-	funcs   map[string]Type   // lowercase function
-	parents map[string]string // lowercase class -> parent
+	methods   map[string]Type     // lowercase "class::member"
+	props     map[string]Type     // lowercase class + "::" + exact property
+	funcs     map[string]Type     // lowercase function
+	parents   map[string]string   // lowercase class -> parent
+	ancestors map[string][]string // lowercase class -> ancestors
 }
 
 func (f *fakeLookup) MethodReturnType(class, member string) (Type, bool) {
@@ -42,6 +43,14 @@ func (f *fakeLookup) HasProperty(class, property string) bool {
 func (f *fakeLookup) ParentClass(class string) (string, bool) {
 	parent, ok := f.parents[strings.ToLower(class)]
 	return parent, ok
+}
+
+func (f *fakeLookup) Ancestors(class string) ([]string, bool) {
+	ancestors, ok := f.ancestors[strings.ToLower(class)]
+	if !ok {
+		return []string{class}, true
+	}
+	return ancestors, true
 }
 
 func TestResolveUsageTypesWithLookup(t *testing.T) {
@@ -145,5 +154,72 @@ class Local {
 	}
 	if !reflect.DeepEqual(gotBare, []string{"first"}) {
 		t.Fatalf("bare usages = %v, want [first]", gotBare)
+	}
+}
+
+func TestResolveUsageTypesGenericContainers(t *testing.T) {
+	lookup := &fakeLookup{
+		methods: map[string]Type{
+			"app\\foo::m": namedClassType("void"),
+		},
+		ancestors: map[string][]string{
+			"app\\collection":  {"App\\Collection", "App\\Traversable"},
+			"app\\notiterable": {"App\\NotIterable"},
+			"app\\traversable": {"App\\Traversable"},
+		},
+	}
+
+	src := []byte(`<?php
+namespace App;
+
+class Holder {
+    /** @return Collection<Foo> */
+    public function getItems() {}
+    /** @return NotIterable<Foo> */
+    public function getBad() {}
+    /** @return array<string,Foo> */
+    public function getMap() {}
+}
+
+function run(Holder $holder) {
+    foreach ($holder->getItems() as $item) { $item->m(); }
+    foreach ($holder->getItems() as $k => $v) { $v->m(); }
+    foreach ($holder->getBad() as $b) { $b->m(); }
+    $first = $holder->getItems()[0];
+    $first->m();
+    $mapped = $holder->getMap()['k'];
+    $mapped->m();
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "generic.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	resolved := ResolveUsageTypes(doc, symbols, lookup)
+	gotResolved, gotBare := classifyUsages(resolved)
+
+	wantResolved := []string{
+		"App\\Holder::getItems",
+		"App\\Foo::m",
+		"App\\Holder::getItems",
+		"App\\Foo::m",
+		"App\\Holder::getBad",
+		"App\\Holder::getItems",
+		"App\\Foo::m",
+		"App\\Holder::getMap",
+		"App\\Foo::m",
+	}
+	if !reflect.DeepEqual(gotResolved, wantResolved) {
+		t.Fatalf("resolved usages = %v, want %v", gotResolved, wantResolved)
+	}
+	if !reflect.DeepEqual(gotBare, []string{"m"}) {
+		t.Fatalf("bare usages = %v, resolved = %v, want one bare m from the non-iterable class", gotBare, gotResolved)
 	}
 }

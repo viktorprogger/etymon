@@ -947,7 +947,7 @@ func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 }
 
 func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
-	normalized := strings.TrimPrefix(strings.TrimSpace(symbolName), "\\")
+	normalized := normalizeMemberUsageName(strings.TrimPrefix(strings.TrimSpace(symbolName), "\\"))
 	if normalized == "" {
 		return nil, nil
 	}

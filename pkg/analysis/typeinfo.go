@@ -108,9 +108,108 @@ func (t Type) AllClassNames() []string {
 }
 
 // ElementType returns the value type produced by iterating or indexing t.
-// It is implemented in stage 08a; before that it returns unknown.
+// Class generics yield an element only through ElementTypeWith, which can
+// check whether the class is Traversable.
 func (t Type) ElementType() Type {
-	return Type{}
+	return t.ElementTypeWith(nil)
+}
+
+// ElementTypeWith is ElementType with a Traversable check for single-argument
+// class generics such as Collection<T>. A non-iterable class, a missing
+// argument, or any unknown union branch yields unknown.
+func (t Type) ElementTypeWith(isTraversable func(string) bool) Type {
+	var out Type
+	for _, c := range t.Union {
+		if len(c.Members) != 1 {
+			return Type{}
+		}
+		m := c.Members[0]
+		var elem Type
+		if m.Builtin {
+			switch m.Name {
+			case "array":
+				switch {
+				case len(m.Args) == 1:
+					elem = m.Args[0]
+				case len(m.Args) >= 2:
+					elem = m.Args[1]
+				default:
+					return Type{}
+				}
+			case "list":
+				if len(m.Args) < 1 {
+					return Type{}
+				}
+				elem = m.Args[0]
+			case "iterable":
+				switch {
+				case len(m.Args) == 1:
+					elem = m.Args[0]
+				case len(m.Args) >= 2:
+					elem = m.Args[1]
+				default:
+					return Type{}
+				}
+			case "class-string":
+				if len(m.Args) != 1 {
+					return Type{}
+				}
+				// Propagated as a type, never consumed by foreach.
+				elem = m.Args[0]
+			default:
+				return Type{}
+			}
+		} else {
+			if len(m.Args) != 1 || isTraversable == nil || !isTraversable(m.Name) {
+				return Type{}
+			}
+			elem = m.Args[0]
+		}
+		out = unionTypes(out, elem)
+	}
+	return out
+}
+
+// KeyType returns the key type produced by iterating or indexing t.
+func (t Type) KeyType() Type {
+	var out Type
+	for _, c := range t.Union {
+		if len(c.Members) != 1 {
+			return Type{}
+		}
+		m := c.Members[0]
+		var key Type
+		if m.Builtin {
+			switch m.Name {
+			case "array":
+				switch {
+				case len(m.Args) == 1:
+					key = Type{Union: []Conjunct{{Members: []NamedType{{Name: "int", Builtin: true}}}}}
+				case len(m.Args) >= 2:
+					key = m.Args[0]
+				default:
+					return Type{}
+				}
+			case "list":
+				if len(m.Args) < 1 {
+					return Type{}
+				}
+				key = Type{Union: []Conjunct{{Members: []NamedType{{Name: "int", Builtin: true}}}}}
+			case "iterable":
+				if len(m.Args) >= 2 {
+					key = m.Args[0]
+				} else {
+					return Type{}
+				}
+			default:
+				return Type{}
+			}
+		} else {
+			return Type{}
+		}
+		out = unionTypes(out, key)
+	}
+	return out
 }
 
 func isTypeMarker(name string) bool {

@@ -269,3 +269,47 @@ function f() {
 		t.Fatal("expected a prepare-rename result for a normal variable")
 	}
 }
+
+func TestHandleRenamePropertyUsesCanonicalNames(t *testing.T) {
+	ts := NewTestServer(t)
+	path := filepath.Join(ts.tmpDir, "P.php")
+	src := `<?php
+namespace App;
+class P {
+    public int $value = 0;
+    public function run(): void {
+        $this->value = 1;
+        echo $this->value;
+    }
+}
+`
+	writeFile(t, path, src)
+
+	idx := ts.InitIndexer()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	idx.WaitForReady()
+	t.Cleanup(func() { idx.Stop() })
+
+	symbol, err := idx.FindMemberDefinition("App\\P", "value")
+	if err != nil || symbol == nil {
+		t.Fatalf("FindMemberDefinition failed: %v, %+v", err, symbol)
+	}
+
+	edit, err := ts.handleMemberRename(nil, idx, symbol, "renamed")
+	if err != nil {
+		t.Fatalf("handleMemberRename failed: %v", err)
+	}
+	edits := collectRenameEdits(t, edit)[path]
+	if len(edits) != 3 {
+		t.Fatalf("expected declaration and two usages renamed, got %+v", edits)
+	}
+	counts := map[string]int{}
+	for _, e := range edits {
+		counts[e.NewText]++
+	}
+	if counts["$renamed"] != 1 || counts["renamed"] != 2 {
+		t.Fatalf("unexpected replacements: %+v", counts)
+	}
+}

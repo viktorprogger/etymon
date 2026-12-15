@@ -25,6 +25,12 @@ type parentLookup interface {
 
 // memberOwnerLookup is an optional extension that reports which class actually
 // declares a member, so usages point at the definition rather than the receiver.
+// ancestorLookup is an optional extension used to decide whether a generic
+// class is Traversable.
+type ancestorLookup interface {
+	Ancestors(class string) ([]string, bool)
+}
+
 type memberOwnerLookup interface {
 	MethodOwner(class, member string) (owner, declared string, ok bool)
 	PropertyOwner(class, property string) (string, bool)
@@ -343,17 +349,44 @@ func (r *localResolver) walkLoop(n *treesitter.Node) {
 	entry := cloneEnv(r.env)
 
 	if n.Kind() == "foreach_statement" {
-		// Element types are a later stage; bind loop variables to unknown so an
-		// outer variable of the same name cannot leak into the body.
+		var collection *treesitter.Node
+		var keyNode, valueNode *treesitter.Node
+		body := loopBody(n)
+		seenAs := false
 		for i := uint(0); i < n.NamedChildCount(); i++ {
 			ch := n.NamedChild(i)
-			if ch.Kind() == "variable_name" && ch != n.ChildByFieldName("collection") {
-				r.env[nodeText(ch, r.doc.Content)] = Type{}
+			if (body != nil && ch.Id() == body.Id()) || ch.Kind() == "colon_block" {
+				continue
 			}
+			if ch.Kind() == "pair" {
+				seenAs = true
+				if ch.NamedChildCount() >= 2 {
+					keyNode = ch.NamedChild(0)
+					valueNode = ch.NamedChild(1)
+				}
+				continue
+			}
+			if !seenAs {
+				collection = ch
+				seenAs = true
+				continue
+			}
+			valueNode = ch
+		}
+
+		collectionType := Type{}
+		if collection != nil {
+			collectionType = r.exprType(collection)
+		}
+		if keyNode != nil {
+			r.bindPattern(keyNode, r.keyType(collectionType))
+		}
+		if valueNode != nil {
+			r.bindPattern(valueNode, r.elementType(collectionType))
 		}
 	}
 
-	if body := n.ChildByFieldName("body"); body != nil {
+	if body := loopBody(n); body != nil {
 		r.walk(body)
 	}
 	r.walkChildrenExceptBody(n)
@@ -361,11 +394,24 @@ func (r *localResolver) walkLoop(n *treesitter.Node) {
 	r.env = mergeBranchEnvs(entry, r.env, nil)
 }
 
+// loopBody returns the body statement of a loop, falling back to the last
+// named child because the PHP grammar does not expose a body field for
+// foreach.
+func loopBody(n *treesitter.Node) *treesitter.Node {
+	if body := n.ChildByFieldName("body"); body != nil {
+		return body
+	}
+	if n.NamedChildCount() == 0 {
+		return nil
+	}
+	return n.NamedChild(n.NamedChildCount() - 1)
+}
+
 func (r *localResolver) walkChildrenExceptBody(n *treesitter.Node) {
-	body := n.ChildByFieldName("body")
+	body := loopBody(n)
 	for i := uint(0); i < n.NamedChildCount(); i++ {
 		ch := n.NamedChild(i)
-		if ch == body {
+		if body != nil && ch.Id() == body.Id() {
 			continue
 		}
 		r.walk(ch)
@@ -592,6 +638,11 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 		return Type{}
 	case "member_call_expression", "nullsafe_member_call_expression":
 		return r.memberCallType(n)
+	case "subscript_expression":
+		if n.NamedChildCount() == 0 {
+			return Type{}
+		}
+		return r.elementType(r.exprType(n.NamedChild(0)))
 	case "member_access_expression", "nullsafe_member_access_expression":
 		return r.memberAccessType(n)
 	case "scoped_call_expression":
@@ -833,6 +884,67 @@ func (r *localResolver) propertyOwner(class, property string) string {
 		return lookupResult{}
 	})
 	return res.name
+}
+
+// bindPattern assigns typ to the variable names in a foreach target.
+// Destructuring patterns bind unknown: element-wise destructuring is out of
+// scope, but outer names must not leak into the body.
+func (r *localResolver) bindPattern(n *treesitter.Node, typ Type) {
+	if n == nil {
+		return
+	}
+	switch n.Kind() {
+	case "variable_name":
+		r.env[nodeText(n, r.doc.Content)] = typ
+	case "by_ref":
+		if n.NamedChildCount() > 0 {
+			r.bindPattern(n.NamedChild(0), typ)
+		}
+	case "list_literal":
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			r.bindPattern(n.NamedChild(i), Type{})
+		}
+	}
+}
+
+// elementType interprets generic arguments of a container.
+func (r *localResolver) elementType(t Type) Type {
+	return t.ElementTypeWith(r.isTraversable)
+}
+
+// keyType interprets generic key arguments of a container.
+func (r *localResolver) keyType(t Type) Type {
+	return t.KeyType()
+}
+
+// isTraversable reports whether class reaches Traversable, Iterator, or
+// IteratorAggregate through the indexed ancestor graph.
+func (r *localResolver) isTraversable(class string) bool {
+	if r.lookup == nil {
+		return false
+	}
+	al, ok := r.lookup.(ancestorLookup)
+	if !ok {
+		return false
+	}
+	r.recordDep(class)
+	return r.cached("tr|"+strings.ToLower(class), func() lookupResult {
+		ancestors, ok := al.Ancestors(class)
+		if !ok {
+			return lookupResult{}
+		}
+		for _, ancestor := range ancestors {
+			short := ancestor
+			if idx := strings.LastIndex(short, "\\"); idx >= 0 {
+				short = short[idx+1:]
+			}
+			switch strings.ToLower(short) {
+			case "traversable", "iterator", "iteratoraggregate":
+				return lookupResult{ok: true}
+			}
+		}
+		return lookupResult{}
+	}).ok
 }
 
 func (r *localResolver) hasMethod(class, member string) bool {

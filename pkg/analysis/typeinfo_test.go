@@ -153,3 +153,37 @@ func TestTypeClassNames(t *testing.T) {
 		})
 	}
 }
+
+func TestElementAndKeyType(t *testing.T) {
+	traversable := func(class string) bool {
+		return class == "App\\Collection"
+	}
+
+	cases := []struct {
+		in      string
+		element string
+		key     string
+	}{
+		{"array<App\\Foo>", "App\\Foo", "int"},
+		{"array<string,App\\Foo>", "App\\Foo", "string"},
+		{"list<App\\Foo>", "App\\Foo", "int"},
+		{"iterable<App\\Foo>", "App\\Foo", ""},
+		{"iterable<string,App\\Foo>", "App\\Foo", "string"},
+		{"class-string<App\\Foo>", "App\\Foo", ""},
+		{"array<int,list<App\\Foo>>", "list<App\\Foo>", "int"},
+		{"App\\Collection<App\\Foo>", "App\\Foo", ""},
+		{"App\\NotIterable<App\\Foo>", "", ""},
+		{"App\\Collection", "", ""},
+		{"string", "", ""},
+		{"array<App\\Foo>|string", "", ""},
+	}
+	for _, tc := range cases {
+		typ := ParseCanonicalType(tc.in)
+		if got := typ.ElementTypeWith(traversable).String(); got != tc.element {
+			t.Errorf("ElementType(%s) = %q, want %q", tc.in, got, tc.element)
+		}
+		if got := typ.KeyType().String(); got != tc.key {
+			t.Errorf("KeyType(%s) = %q, want %q", tc.in, got, tc.key)
+		}
+	}
+}

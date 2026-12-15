@@ -92,6 +92,17 @@ func (l *Lookup) MethodOwner(class, member string) (string, string, bool) {
 	return info.ParentName, shortSymbolMember(info.Name), true
 }
 
+// Ancestors returns class and every ancestor through inheritance,
+// implementations, and trait use. It adapts the optional analysis interface
+// used for generic Traversable checks.
+func (l *Lookup) Ancestors(class string) ([]string, bool) {
+	ancestors, err := l.storage.FindAncestors(class)
+	if err != nil {
+		return nil, false
+	}
+	return ancestors, true
+}
+
 // PropertyOwner returns the class that declares the resolved property.
 func (l *Lookup) PropertyOwner(class, property string) (string, bool) {
 	info, ok, err := l.storage.lookupMember(class, property, analysis.SymbolKindProperty, false)
@@ -434,6 +445,21 @@ func (s *Storage) MemberFamily(class, member string) ([]SymbolInfo, error) {
 	return out, nil
 }
 
+// normalizeMemberUsageName strips "$" from a property member so a declaration
+// name (Class::$prop) matches usage rows (Class::prop). Method names are
+// unchanged.
+func normalizeMemberUsageName(name string) string {
+	idx := strings.Index(name, "::")
+	if idx < 0 {
+		return name
+	}
+	member := name[idx+2:]
+	if strings.HasPrefix(member, "$") {
+		return name[:idx+2] + member[1:]
+	}
+	return name
+}
+
 func splitMemberName(name string) (string, string) {
 	if idx := strings.Index(name, "::"); idx >= 0 {
 		return name[:idx], name[idx+2:]
@@ -475,7 +501,7 @@ func (s *Storage) memberTypeClosure(class string) ([]string, error) {
 // expand across ancestors and descendants so an override or a parent call is
 // counted once; class-like names keep FindReferences behavior.
 func (s *Storage) FindAllReferences(name string) ([]UsageInfo, error) {
-	normalized := strings.TrimPrefix(strings.TrimSpace(name), "\\")
+	normalized := normalizeMemberUsageName(strings.TrimPrefix(strings.TrimSpace(name), "\\"))
 	if !strings.Contains(normalized, "::") {
 		return s.FindReferences(normalized)
 	}
