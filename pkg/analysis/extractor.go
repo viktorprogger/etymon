@@ -5,6 +5,7 @@ import (
 	"embed"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"unsafe"
@@ -26,15 +27,38 @@ const (
 	SymbolKindMethod    SymbolKind = "method"
 	SymbolKindProperty  SymbolKind = "property"
 	SymbolKindUsage     SymbolKind = "usage"
+	// SymbolKindTraitUse is an index edge, not a declaration: Name is the class
+	// using the trait and ParentName is the trait FQCN.
+	SymbolKindTraitUse SymbolKind = "trait_use"
+	// SymbolKindTraitAlias records one trait adaptation row: Name is the class
+	// containing the use statement, ParentName the trait, MethodName the
+	// original method, and AliasName/Visibility/Excluded the adaptation.
+	SymbolKindTraitAlias SymbolKind = "trait_alias"
 )
 
 type Symbol struct {
-	Name       string
-	Kind       SymbolKind
-	ParentName string
-	Interfaces []string
-	Range      Range
-	FilePath   string
+	Name         string
+	Kind         SymbolKind
+	ParentName   string
+	Interfaces   []string
+	Range        Range
+	FilePath     string
+	ReturnType   Type
+	DeclaredType Type
+
+	// TemplateParams holds @template declarations attached to a class-like,
+	// function, or method symbol. TemplateArgs holds canonical
+	// @extends/@implements parent types for class-like symbols.
+	TemplateParams TemplateParams
+	TemplateArgs   string
+	// ParamTypes encodes formal parameters as "$name=Type;...".
+	ParamTypes string
+
+	// Trait adaptation metadata, used by SymbolKindTraitAlias.
+	MethodName string
+	AliasName  string
+	Visibility string
+	Excluded   bool
 }
 
 func IsOffsetInsideUseDeclaration(content []byte, offset int) bool {
@@ -675,7 +699,26 @@ func FindFullyQualifiedNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
+// CachedNamespaceInfo returns the namespace info already computed for doc, if
+// any, without scanning the tree. Callers must treat the result as read-only.
+func CachedNamespaceInfo(doc *Document) *NamespaceInfo {
+	if doc == nil {
+		return nil
+	}
+	return doc.nsInfo
+}
+
 func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
+	if doc == nil {
+		return &NamespaceInfo{Aliases: make(map[string]string)}
+	}
+	doc.nsOnce.Do(func() {
+		doc.nsInfo = scanNamespaceInfoFromDoc(doc)
+	})
+	return doc.nsInfo
+}
+
+func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 	info := &NamespaceInfo{Aliases: make(map[string]string)}
 	if doc == nil || doc.Tree == nil {
 		return info
@@ -1210,6 +1253,14 @@ func nodeText(node *treesitter.Node, content []byte) string {
 	return bytesToString(content[start:end])
 }
 
+// pendingQueryCapture is a query capture that must be processed after the
+// namespace/alias controls from the same query walk have been collected. The
+// node is a value copy, which is safe for as long as the document tree lives.
+type pendingQueryCapture struct {
+	name string
+	node treesitter.Node
+}
+
 func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	if err := initQueries(); err != nil {
 		return nil, err
@@ -1219,14 +1270,16 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		return nil, fmt.Errorf("document tree is nil")
 	}
 
-	nsInfo := buildNamespaceInfoFromDoc(doc)
 	qc, qcOk := queryCursorPool.Get().(*treesitter.QueryCursor)
 	if !qcOk || qc == nil {
 		return nil, fmt.Errorf("failed to get query cursor from pool")
 	}
 	defer queryCursorPool.Put(qc)
 
-	var symbols []Symbol
+	var pending []pendingQueryCapture
+	var namespaceDefs []treesitter.Node
+	var namespaceUses []treesitter.Node
+	var traitUses []treesitter.Node
 	matches := qc.Matches(cachedQuery, doc.Tree.RootNode(), doc.Content)
 	captureNames := cachedCaptureNames
 
@@ -1235,19 +1288,219 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 			if int(c.Index) >= len(captureNames) {
 				continue
 			}
-			name := captureNames[c.Index]
-			if s := createSymbolFromCapture(name, c, doc, nsInfo); s != nil {
-				symbols = append(symbols, *s)
+			switch name := captureNames[c.Index]; name {
+			case "namespace_control":
+				namespaceDefs = append(namespaceDefs, c.Node)
+			case "namespace_use_control":
+				namespaceUses = append(namespaceUses, c.Node)
+			case "trait_use_control":
+				traitUses = append(traitUses, c.Node)
+			default:
+				pending = append(pending, pendingQueryCapture{name: name, node: c.Node})
 			}
 		}
 	}
 
+	nsInfo := namespaceInfoFromControls(namespaceDefs, namespaceUses, doc.Content)
+	doc.nsOnce.Do(func() {
+		doc.nsInfo = nsInfo
+	})
+	nsIndex := buildNamespaceRangeIndex(namespaceDefs, doc.Content)
+
+	symbols := make([]Symbol, 0, len(pending))
+	for i := range pending {
+		pc := &pending[i]
+		localNS := nsIndex.enclosing(&pc.node)
+		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, nsInfo, localNS); s != nil {
+			symbols = append(symbols, *s)
+		}
+	}
+
+	// Trait edges are appended after every query-emitted symbol, in tree
+	// preorder, matching the old separate traversal.
+	for i := range traitUses {
+		symbols = append(symbols, extractTraitUseSymbolsFromDeclaration(&traitUses[i], doc, nsInfo)...)
+	}
 	return symbols, nil
 }
 
-func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
+// namespaceInfoFromControls builds the same NamespaceInfo as the old full-tree
+// scan: the first non-empty namespace definition wins, and aliases are applied
+// in tree preorder so a later duplicate alias overwrites an earlier one.
+func namespaceInfoFromControls(namespaceDefs, namespaceUses []treesitter.Node, content []byte) *NamespaceInfo {
+	info := &NamespaceInfo{Aliases: make(map[string]string)}
+	for i := range namespaceDefs {
+		if info.Namespace != "" {
+			break
+		}
+		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		if nameNode != nil {
+			info.Namespace = strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+		}
+	}
+	for i := range namespaceUses {
+		extractUseAliasesFromUseDeclaration(&namespaceUses[i], content, info.Aliases)
+	}
+	return info
+}
+
+// extractTraitUseSymbolsFromDeclaration records `use TraitName;` inside a
+// class-like body as trait_use edges. Adaptations (`as`, `insteadof`) are
+// handled in stage 03c. Anonymous-class uses intentionally produce no edges.
+func extractTraitUseSymbolsFromDeclaration(n *treesitter.Node, doc *Document, nsInfo *NamespaceInfo) []Symbol {
+	var edges []Symbol
+	if n == nil {
+		return edges
+	}
+	className := findEnclosingClassName(n, doc, nsInfo)
+	if className == "" {
+		return edges
+	}
+	for i := uint(0); i < n.NamedChildCount(); i++ {
+		ch := n.NamedChild(i)
+		switch ch.Kind() {
+		case "name", "qualified_name", "namespace_name":
+			traitName := resolveQualifiedName(nodeText(ch, doc.Content), nsInfo)
+			if traitName != "" {
+				edges = append(edges, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitUse,
+					ParentName: traitName,
+					Range:      makeRangeFromNode(*ch),
+					FilePath:   doc.Path,
+				})
+			}
+		case "use_list":
+			edges = append(edges, extractTraitAdaptations(ch, className, doc, nsInfo)...)
+		}
+	}
+	return edges
+}
+
+// extractTraitAdaptations parses `{ ... }` trait adaptation clauses into alias
+// rows. Malformed clauses are skipped: the index must never fail on them.
+func extractTraitAdaptations(useList *treesitter.Node, className string, doc *Document, nsInfo *NamespaceInfo) []Symbol {
+	var out []Symbol
+	for i := uint(0); i < useList.NamedChildCount(); i++ {
+		clause := useList.NamedChild(i)
+		if clause == nil {
+			continue
+		}
+		switch clause.Kind() {
+		case "use_instead_of_clause":
+			var target, excludedTrait string
+			for j := uint(0); j < clause.NamedChildCount(); j++ {
+				ch := clause.NamedChild(j)
+				switch ch.Kind() {
+				case "class_constant_access_expression":
+					target = nodeText(ch, doc.Content)
+				case "name", "qualified_name", "namespace_name":
+					excludedTrait = nodeText(ch, doc.Content)
+				}
+			}
+			traitName, methodName := splitTraitMethod(target)
+			traitName = resolveQualifiedName(traitName, nsInfo)
+			if methodName == "" {
+				continue
+			}
+			if traitName != "" {
+				out = append(out, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitAlias,
+					ParentName: traitName,
+					MethodName: methodName,
+					Range:      makeRangeFromNode(*clause),
+					FilePath:   doc.Path,
+				})
+			}
+			if excludedTrait != "" {
+				out = append(out, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitAlias,
+					ParentName: resolveQualifiedName(excludedTrait, nsInfo),
+					MethodName: methodName,
+					Excluded:   true,
+					Range:      makeRangeFromNode(*clause),
+					FilePath:   doc.Path,
+				})
+			}
+		case "use_as_clause":
+			var target, aliasName, visibility string
+			seenTarget := false
+			for j := uint(0); j < clause.NamedChildCount(); j++ {
+				ch := clause.NamedChild(j)
+				switch ch.Kind() {
+				case "class_constant_access_expression":
+					if !seenTarget {
+						target = nodeText(ch, doc.Content)
+						seenTarget = true
+					}
+				case "name", "qualified_name", "namespace_name":
+					if !seenTarget {
+						target = nodeText(ch, doc.Content)
+						seenTarget = true
+					} else {
+						aliasName = nodeText(ch, doc.Content)
+					}
+				case "visibility_modifier":
+					visibility = strings.ToLower(nodeText(ch, doc.Content))
+				}
+			}
+			traitName, methodName := splitTraitMethod(target)
+			if methodName == "" {
+				continue
+			}
+			out = append(out, Symbol{
+				Name:       className,
+				Kind:       SymbolKindTraitAlias,
+				ParentName: resolveQualifiedName(traitName, nsInfo),
+				MethodName: methodName,
+				AliasName:  aliasName,
+				Visibility: visibility,
+				Range:      makeRangeFromNode(*clause),
+				FilePath:   doc.Path,
+			})
+		}
+	}
+	return out
+}
+
+// splitTraitMethod splits `Trait::method` into its parts. A bare method name
+// yields an empty trait.
+func splitTraitMethod(text string) (string, string) {
+	text = strings.TrimSpace(text)
+	if idx := strings.LastIndex(text, "::"); idx >= 0 {
+		return strings.TrimSpace(text[:idx]), strings.TrimSpace(text[idx+2:])
+	}
+	return "", text
+}
+
+func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
+	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo, localNS)
+	if symbol == nil {
+		return nil
+	}
+	switch symbol.Kind {
+	case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
+		if decl := enclosingDeclaration(&c.Node, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); decl != nil {
+			comment := precedingDocComment(decl, doc)
+			symbol.TemplateParams = ExtractTemplateParams(comment)
+			symbol.TemplateArgs = ExtractTemplateArgs(comment, nsInfo, symbol.Name)
+		}
+	case SymbolKindFunction:
+		if decl := enclosingDeclaration(&c.Node, "function_definition"); decl != nil {
+			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+		}
+	case SymbolKindMethod:
+		if decl := enclosingDeclaration(&c.Node, "method_declaration"); decl != nil {
+			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+		}
+	}
+	return symbol
+}
+
+func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
 	content := nodeText(&c.Node, doc.Content)
-	localNS := enclosingNamespace(&c.Node, doc)
 
 	switch captureName {
 	case "function_name":
@@ -1258,6 +1511,10 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			ReturnType: signatureReturnType(
+				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
+			ParamTypes: signatureParamTypes(
+				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
 		}
 
 	case "class_name":
@@ -1300,11 +1557,27 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "interface_name":
+		interfaces := []string{}
+		if parentNode := c.Node.Parent(); parentNode != nil {
+			for i := uint(0); i < parentNode.ChildCount(); i++ {
+				child := parentNode.Child(i)
+				if child.KindId() != kindBaseClause {
+					continue
+				}
+				for j := uint(0); j < child.ChildCount(); j++ {
+					nameNode := child.Child(j)
+					if !nameNode.IsNamed() {
+						continue
+					}
+					interfaces = append(interfaces, resolveQualifiedName(nodeText(nameNode, doc.Content), nsInfo))
+				}
+			}
+		}
 		return &Symbol{
 			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindInterface,
 			ParentName: "",
-			Interfaces: []string{},
+			Interfaces: interfaces,
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
 		}
@@ -1331,7 +1604,17 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "method_name":
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
+		if className == "" {
+			// Methods inside anonymous classes have no stable owner class.
+			return nil
+		}
 		fullName := className + "::" + content
+
+		returnType := signatureReturnType(
+			enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className)
+		if returnType.IsUnknown() && content == "__construct" && className != "" {
+			returnType = Type{Union: []Conjunct{{Members: []NamedType{{Name: className}}}}}
+		}
 
 		return &Symbol{
 			Name:       fullName,
@@ -1340,10 +1623,16 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			ReturnType: returnType,
+			ParamTypes: signatureParamTypes(
+				enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className),
 		}
 
 	case "property_name":
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
+		if className == "" {
+			return nil
+		}
 		fullName := className + "::" + content
 
 		return &Symbol{
@@ -1353,6 +1642,9 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			DeclaredType: signatureDeclaredType(
+				enclosingDeclaration(&c.Node, "property_declaration", "property_promotion_parameter"),
+				doc, nsInfo, className),
 		}
 
 	case "usage":
@@ -1414,17 +1706,25 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "const_usage":
+		// Class constants: the class/qualifier is the first named child of
+		// class_constant_access_expression; the grammar has no "class" field.
+		if strings.EqualFold(content, "class") {
+			// Foo::class is a magic class-name constant, not a declared member.
+			return nil
+		}
 		className := ""
-		if p := c.Node.Parent(); p != nil {
-			if p.Kind() == "class_constant_access_expression" {
-				classNode := p.ChildByFieldName("class")
-				if classNode != nil {
-					className = resolveQualifiedNameWithNamespace(nodeText(classNode, doc.Content), nsInfo, localNS)
+		if p := c.Node.Parent(); p != nil && p.Kind() == "class_constant_access_expression" {
+			for i := uint(0); i < p.NamedChildCount(); i++ {
+				ch := p.NamedChild(i)
+				if ch == nil || ch.Id() == c.Node.Id() {
+					continue
 				}
+				className = resolveQualifiedNameWithNamespace(nodeText(ch, doc.Content), nsInfo, localNS)
+				break
 			}
 		}
 		if className == "" {
-			className = resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
+			return nil
 		}
 		return &Symbol{
 			Name:       className + "::" + content,
@@ -1476,6 +1776,66 @@ func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, names
 	return name
 }
 
+// namespaceRangeEntry records one named namespace definition's byte range.
+// Entries are kept sorted outer-to-inner so a containment scan reproduces the
+// ancestor walk order without touching parent links per capture.
+type namespaceRangeEntry struct {
+	start uint
+	end   uint
+	name  string
+}
+
+type namespaceRangeIndex []namespaceRangeEntry
+
+// buildNamespaceRangeIndex converts the namespace_control captures collected
+// during the query walk into a bounded per-document lookup. Unnamed (global)
+// namespace definitions are omitted: they never contribute a name segment.
+func buildNamespaceRangeIndex(namespaceDefs []treesitter.Node, content []byte) namespaceRangeIndex {
+	index := make(namespaceRangeIndex, 0, len(namespaceDefs))
+	for i := range namespaceDefs {
+		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+		if name == "" {
+			continue
+		}
+		r := namespaceDefs[i].Range()
+		index = append(index, namespaceRangeEntry{
+			start: r.StartByte,
+			end:   r.EndByte,
+			name:  name,
+		})
+	}
+	sort.Slice(index, func(i, j int) bool {
+		if index[i].start != index[j].start {
+			return index[i].start < index[j].start
+		}
+		return index[i].end > index[j].end
+	})
+	return index
+}
+
+// enclosing returns the concatenated outer-to-inner namespace of every
+// containing definition, matching enclosingNamespace's ancestor walk.
+func (index namespaceRangeIndex) enclosing(node *treesitter.Node) string {
+	if node == nil || len(index) == 0 {
+		return ""
+	}
+	r := node.Range()
+	var parts []string
+	for i := range index {
+		if index[i].start <= r.StartByte && r.EndByte <= index[i].end {
+			parts = append(parts, index[i].name)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\\")
+}
+
 func enclosingNamespace(node *treesitter.Node, doc *Document) string {
 	if node == nil || doc == nil || len(doc.Content) == 0 {
 		return ""
@@ -1512,6 +1872,10 @@ func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *Namesp
 	parent := node.Parent()
 	for parent != nil {
 		kindID := parent.KindId()
+		if parent.Kind() == "anonymous_class" {
+			// Do not attribute anonymous-class members or $this to an outer class.
+			return ""
+		}
 		if kindID == kindClassDeclaration || kindID == kindInterfaceDeclaration || kindID == kindTraitDeclaration || kindID == kindEnumDeclaration {
 			for i := uint(0); i < parent.ChildCount(); i++ {
 				child := parent.Child(i)

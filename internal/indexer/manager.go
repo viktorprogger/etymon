@@ -28,6 +28,7 @@ type Manager struct {
 	mu                sync.RWMutex
 	workers           int
 	fileContentReader func(filePath string) ([]byte, error)
+	stubPaths         []string
 	ctx               context.Context
 	cancel            context.CancelFunc
 }
@@ -39,6 +40,7 @@ type ManagerConfig struct {
 	DBPath            string
 	FileContentReader func(filePath string) ([]byte, error)
 	ProgressCallback  ProgressCallback
+	StubPaths         []string
 }
 
 // wrapMultiRootCallback splits one combined callback into n per-root callbacks.
@@ -96,6 +98,7 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 		indexers:          make(map[string]*Indexer),
 		workers:           workers,
 		fileContentReader: config.FileContentReader,
+		stubPaths:         config.StubPaths,
 		ctx:               ctx,
 		cancel:            cancel,
 	}
@@ -112,6 +115,7 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 			DBPath:                  dbPath,
 			StartupProgressCallback: config.ProgressCallback,
 			FileContentReader:       config.FileContentReader,
+			StubPaths:               config.StubPaths,
 		}
 
 		idx, err := NewIndexer(idxConfig)
@@ -132,6 +136,7 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 				DBPath:                  dbPath,
 				StartupProgressCallback: callbacks[i],
 				FileContentReader:       config.FileContentReader,
+				StubPaths:               config.StubPaths,
 			}
 
 			idx, err := NewIndexer(idxConfig)
@@ -427,6 +432,7 @@ func (m *Manager) AddRoot(root string, fileContentReader func(string) ([]byte, e
 		WorkspaceRoots:    []string{root},
 		DBPath:            getDefaultDBPath(root),
 		FileContentReader: fileContentReader,
+		StubPaths:         m.stubPaths,
 	}
 
 	idx, err := NewIndexer(idxConfig)

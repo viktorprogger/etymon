@@ -78,12 +78,13 @@ func (s *Server) HandleCodeLens(ctx *glsp.Context, params *protocol.CodeLensPara
 
 	// Reconcile pending document/watcher changes before serving (or repopulating) the code lens
 	// cache so a stale cached lens can never be returned.
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
+	s.waitForDependentsOfFile(idx, filePath)
 
 	content, err := s.docMgr.GetContent(params.TextDocument.URI, filePath)
 	if err != nil {
@@ -110,7 +111,7 @@ func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.Definition
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
@@ -126,6 +127,7 @@ func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.Definition
 		logger.Debug("failed to get symbol at position", "error", err)
 		return nil, nil
 	}
+	s.waitForDependentsOfSymbol(idx, symbol.Name)
 
 	location := protocol.Location{
 		URI: util.PathToURI(symbol.FilePath),
@@ -150,7 +152,7 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
@@ -166,8 +168,9 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 		logger.Debug("failed to get symbol at position", "error", err)
 		return nil, nil
 	}
+	s.waitForDependentsOfSymbol(idx, symbol.Name)
 
-	references, err := idx.FindReferences(symbol.Name)
+	references, err := idx.FindAllReferences(symbol.Name)
 	if err != nil {
 		logger.Debug("failed to find references", "error", err)
 		return nil, nil
@@ -200,7 +203,7 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
@@ -216,6 +219,7 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 		logger.Debug("failed to get symbol at position", "error", err)
 		return nil, nil
 	}
+	s.waitForDependentsOfSymbol(idx, symbol.Name)
 
 	implementations, err := idx.FindImplementations(symbol.Name)
 	if err != nil {

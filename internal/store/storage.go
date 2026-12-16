@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 7
+const IndexFormatVersion = 17
 
 //go:embed schema.sql
 var schemaSQL string
@@ -28,12 +28,31 @@ type FileSymbols struct {
 	MtimeNs  int64
 	Size     int64
 	Symbols  []analysis.Symbol
+	// Deps are the names whose declarations can influence Pass 2 for this file.
+	Deps []string
+	// Origin is "workspace" (default) or "stub"; OriginRoot is the stub root.
+	Origin     string
+	OriginRoot string
+}
+
+type FileUsages struct {
+	FilePath string
+	Symbols  []analysis.Symbol
 }
 
 type FileCheckInfo struct {
-	FilePath string
-	MtimeNs  int64
-	Size     int64
+	FilePath   string
+	MtimeNs    int64
+	Size       int64
+	Origin     string
+	OriginRoot string
+}
+
+func normalizedOrigin(origin string) string {
+	if origin == "" {
+		return "workspace"
+	}
+	return origin
 }
 
 // DB returns the underlying database connection
@@ -42,15 +61,20 @@ func (s *Storage) DB() *sql.DB {
 }
 
 type SymbolInfo struct {
-	ID         int
-	Name       string
-	Kind       string
-	FilePath   string
-	Line       int
-	Col        int
-	EndLine    int
-	EndCol     int
-	ParentName string
+	ID             int
+	Name           string
+	Kind           string
+	FilePath       string
+	Line           int
+	Col            int
+	EndLine        int
+	EndCol         int
+	ParentName     string
+	ReturnType     string
+	DeclaredType   string
+	TemplateParams string
+	TemplateArgs   string
+	ParamTypes     string
 }
 
 type InheritanceInfo struct {
@@ -70,6 +94,36 @@ type UsageInfo struct {
 	Col        int
 	EndLine    int
 	EndCol     int
+}
+
+// symbolColumnList is the single source of truth for symbol column order. Every
+// SELECT and scan uses it through symbolColumns and scanSymbol so a schema change
+// cannot drift across queries.
+const symbolColumnList = "id, name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type, template_params, template_args, param_types"
+
+func symbolColumns(prefix string) string {
+	if prefix == "" {
+		return symbolColumnList
+	}
+	parts := strings.Split(symbolColumnList, ", ")
+	for i := range parts {
+		parts[i] = prefix + parts[i]
+	}
+	return strings.Join(parts, ", ")
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSymbol(sc rowScanner) (SymbolInfo, error) {
+	var info SymbolInfo
+	err := sc.Scan(
+		&info.ID, &info.Name, &info.Kind, &info.FilePath,
+		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
+		&info.ReturnType, &info.DeclaredType, &info.TemplateParams, &info.TemplateArgs, &info.ParamTypes,
+	)
+	return info, err
 }
 
 func NewStorage(dbPath string) (*Storage, error) {
@@ -175,8 +229,10 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 	}
 
 	type storedState struct {
-		mtimeNs int64
-		size    int64
+		mtimeNs    int64
+		size       int64
+		origin     string
+		originRoot string
 	}
 	stored := make(map[string]storedState, len(files))
 
@@ -188,7 +244,7 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 
 		chunk := files[start:end]
 		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
-		query := "SELECT file_path, mtime_ns, size FROM file_state WHERE file_path IN (" + placeholders + ")" //nolint:gosec // SQL uses internal constants, not user input
+		query := "SELECT file_path, mtime_ns, size, origin, origin_root FROM file_state WHERE file_path IN (" + placeholders + ")" //nolint:gosec // SQL uses internal constants, not user input
 
 		args := make([]any, 0, len(chunk))
 		for _, f := range chunk {
@@ -201,13 +257,12 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 		}
 		for rows.Next() {
 			var filePath string
-			var mtimeNs int64
-			var size int64
-			if err := rows.Scan(&filePath, &mtimeNs, &size); err != nil {
+			var st storedState
+			if err := rows.Scan(&filePath, &st.mtimeNs, &st.size, &st.origin, &st.originRoot); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
-			stored[filePath] = storedState{mtimeNs: mtimeNs, size: size}
+			stored[filePath] = st
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
@@ -223,7 +278,8 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 		if !ok {
 			continue
 		}
-		if st.mtimeNs == f.MtimeNs && st.size == f.Size {
+		if st.mtimeNs == f.MtimeNs && st.size == f.Size &&
+			st.origin == normalizedOrigin(f.Origin) && st.originRoot == f.OriginRoot {
 			result[f.FilePath] = true
 		}
 	}
@@ -263,7 +319,13 @@ func (s *Storage) DropIndexes() error {
 	indexes := []string{
 		"idx_symbols_name", "idx_symbols_kind", "idx_symbols_file",
 		"idx_parent", "idx_child", "idx_implementations_interface", "idx_implementations_class",
-		"idx_usages_symbol", "idx_usages_file", "idx_usages_file_pos", "idx_file_state_path",
+		"idx_usages_symbol", "idx_usages_file", "idx_usages_position", "idx_file_state_path",
+		"idx_file_state_origin", "idx_file_deps_fqcn", "idx_trait_uses_trait", "idx_trait_aliases_method",
+		"idx_symbols_kind_parent_lower", "idx_symbols_kind_name_lower", "idx_usages_symbol_lower",
+		"idx_inheritance_child_lower", "idx_inheritance_parent_lower",
+		"idx_implementations_class_lower", "idx_implementations_interface_lower",
+		"idx_trait_uses_class_lower", "idx_trait_uses_trait_lower",
+		"idx_trait_aliases_class_lower", "idx_file_deps_fqcn_lower",
 	}
 	for _, idx := range indexes {
 		if _, err := s.db.Exec("DROP INDEX IF EXISTS " + idx); err != nil {
@@ -277,18 +339,109 @@ func (s *Storage) DropIndexes() error {
 	return nil
 }
 
+// Signature is one declaration's identity and type shape, used to classify
+// what changed when a file is reindexed.
+type Signature struct {
+	Name           string
+	Kind           string
+	ReturnType     string
+	DeclaredType   string
+	TemplateParams string
+	TemplateArgs   string
+	ParamTypes     string
+}
+
+// FileDelta describes the declaration-level change of one reindexed file.
+type FileDelta struct {
+	FilePath      string
+	OldSignatures map[string]Signature
+	NewSignatures map[string]Signature
+	OldDeps       []string
+	// BodyChanged is true when an already indexed file was reindexed without
+	// any declaration-level signature change.
+	BodyChanged bool
+}
+
+func signatureKey(sig Signature) string {
+	return sig.Name + "\x00" + sig.Kind
+}
+
+func isDeclarationKind(kind analysis.SymbolKind) bool {
+	switch kind {
+	case analysis.SymbolKindClass, analysis.SymbolKindInterface, analysis.SymbolKindTrait,
+		analysis.SymbolKindEnum, analysis.SymbolKindFunction, analysis.SymbolKindMethod,
+		analysis.SymbolKindProperty:
+		return true
+	}
+	return false
+}
+
+func signaturesFromSymbols(symbols []analysis.Symbol) map[string]Signature {
+	out := make(map[string]Signature)
+	for _, sym := range symbols {
+		if !isDeclarationKind(sym.Kind) {
+			continue
+		}
+		sig := Signature{
+			Name:           sym.Name,
+			Kind:           string(sym.Kind),
+			ReturnType:     sym.ReturnType.String(),
+			DeclaredType:   sym.DeclaredType.String(),
+			TemplateParams: sym.TemplateParams.String(),
+			TemplateArgs:   sym.TemplateArgs,
+			ParamTypes:     sym.ParamTypes,
+		}
+		out[signatureKey(sig)] = sig
+	}
+	return out
+}
+
+func signaturesEqual(a, b map[string]Signature) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, sig := range a {
+		other, ok := b[key]
+		if !ok || other != sig {
+			return false
+		}
+	}
+	return true
+}
+
+// ReindexFiles replaces the stored state of the given files.
 func (s *Storage) ReindexFiles(files []FileSymbols) error {
+	_, err := s.reindexFiles(files, false)
+	return err
+}
+
+// ReindexFilesWithDeltas replaces the stored state of the given files and
+// returns the declaration-level delta of each one, computed inside the same
+// transaction as the replacement.
+func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, error) {
+	return s.reindexFiles(files, true)
+}
+
+// reindexFiles replaces the stored state of files in one transaction. Old
+// signature/dependency state is read, and old rows are deleted, only for paths
+// that already have a file_state row: the transactional invariant is that no
+// other rows exist for a path without file_state. withDeltas controls the
+// old-signature computation needed for FileDelta.
+func (s *Storage) reindexFiles(files []FileSymbols, withDeltas bool) ([]FileDelta, error) {
 	if len(files) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
 	allSymbols := make([]analysis.Symbol, 0, 1024)
+	oldSignatures := make(map[string]map[string]Signature, len(files))
+	oldDeps := make(map[string][]string, len(files))
+	existed := make(map[string]bool, len(files))
 	if len(files) > 0 {
 		filePaths := make([]string, len(files))
 		for i, f := range files {
@@ -300,66 +453,199 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 		for i, path := range filePaths {
 			args[i] = path
 		}
+		placeholders := strings.Repeat("?,", len(filePaths)-1) + "?"
 
-		// Query class/interface names before deleting symbols, so we can clean
-		// inheritance and implementations tables (which have no file_path column).
-		classRows, err := tx.Query(
-			"SELECT name FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?) AND kind IN ('class', 'interface')", //nolint:gosec // SQL uses internal constants, not user input
+		// Determine which input paths already have stored state. Everything
+		// below that touches old rows is restricted to those paths.
+		stateRows, err := tx.Query(
+			"SELECT file_path FROM file_state WHERE file_path IN ("+placeholders+")", //nolint:gosec // SQL uses internal constants, not user input
 			args...)
 		if err != nil {
-			return fmt.Errorf("failed to query class names for reindex: %w", err)
+			return nil, fmt.Errorf("failed to query old file state: %w", err)
 		}
-		var classNames []any
-		for classRows.Next() {
-			var name string
-			if err := classRows.Scan(&name); err != nil {
-				classRows.Close()
-				return fmt.Errorf("failed to scan class name: %w", err)
+		for stateRows.Next() {
+			var path string
+			if err := stateRows.Scan(&path); err != nil {
+				stateRows.Close()
+				return nil, fmt.Errorf("failed to scan old file state: %w", err)
 			}
-			classNames = append(classNames, name)
+			existed[path] = true
 		}
-		classRows.Close()
-		if err := classRows.Err(); err != nil {
-			return fmt.Errorf("error iterating class names: %w", err)
+		stateRows.Close()
+		if err := stateRows.Err(); err != nil {
+			return nil, fmt.Errorf("error iterating old file state: %w", err)
 		}
 
-		if len(classNames) > 0 {
-			if _, err := tx.Exec(
-				"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
-				classNames...); err != nil {
-				return fmt.Errorf("failed to delete from inheritance: %w", err)
+		existingPaths := make([]string, 0, len(existed))
+		seenPaths := make(map[string]struct{}, len(existed))
+		for _, path := range filePaths {
+			if !existed[path] {
+				continue
 			}
-			if _, err := tx.Exec(
-				"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
-				classNames...); err != nil {
-				return fmt.Errorf("failed to delete from implementations: %w", err)
+			if _, ok := seenPaths[path]; ok {
+				continue
+			}
+			seenPaths[path] = struct{}{}
+			existingPaths = append(existingPaths, path)
+		}
+		existingArgs := make([]any, len(existingPaths))
+		for i, path := range existingPaths {
+			existingArgs[i] = path
+		}
+		existingPlaceholders := ""
+		if len(existingPaths) > 0 {
+			existingPlaceholders = strings.Repeat("?,", len(existingPaths)-1) + "?"
+		}
+
+		if withDeltas && len(existingPaths) > 0 {
+			sigRows, err := tx.Query(
+				"SELECT file_path, name, kind, return_type, declared_type, template_params, template_args, param_types FROM symbols WHERE file_path IN ("+existingPlaceholders+")", //nolint:gosec // SQL uses internal constants, not user input
+				existingArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to query old signatures: %w", err)
+			}
+			for sigRows.Next() {
+				var path string
+				var sig Signature
+				if err := sigRows.Scan(&path, &sig.Name, &sig.Kind, &sig.ReturnType, &sig.DeclaredType, &sig.TemplateParams, &sig.TemplateArgs, &sig.ParamTypes); err != nil {
+					sigRows.Close()
+					return nil, fmt.Errorf("failed to scan old signature: %w", err)
+				}
+				if oldSignatures[path] == nil {
+					oldSignatures[path] = make(map[string]Signature)
+				}
+				oldSignatures[path][signatureKey(sig)] = sig
+			}
+			sigRows.Close()
+			if err := sigRows.Err(); err != nil {
+				return nil, fmt.Errorf("error iterating old signatures: %w", err)
+			}
+
+			depRows, err := tx.Query(
+				"SELECT file_path, dep_fqcn FROM file_deps WHERE file_path IN ("+existingPlaceholders+")", //nolint:gosec // SQL uses internal constants, not user input
+				existingArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to query old dependencies: %w", err)
+			}
+			for depRows.Next() {
+				var path, dep string
+				if err := depRows.Scan(&path, &dep); err != nil {
+					depRows.Close()
+					return nil, fmt.Errorf("failed to scan old dependency: %w", err)
+				}
+				oldDeps[path] = append(oldDeps[path], dep)
+			}
+			depRows.Close()
+			if err := depRows.Err(); err != nil {
+				return nil, fmt.Errorf("error iterating old dependencies: %w", err)
 			}
 		}
 
-		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-			return err
-		}
-		if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-			return err
+		if len(existingPaths) > 0 {
+			// Query class/interface names before deleting symbols, so we can clean
+			// inheritance and implementations tables (which have no file_path column).
+			classRows, err := tx.Query(
+				"SELECT name FROM symbols WHERE file_path IN ("+existingPlaceholders+") AND kind IN ('class', 'interface', 'trait', 'enum')", //nolint:gosec // SQL uses internal constants, not user input
+				existingArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to query class names for reindex: %w", err)
+			}
+			var classNames []any
+			for classRows.Next() {
+				var name string
+				if err := classRows.Scan(&name); err != nil {
+					classRows.Close()
+					return nil, fmt.Errorf("failed to scan class name: %w", err)
+				}
+				classNames = append(classNames, name)
+			}
+			classRows.Close()
+			if err := classRows.Err(); err != nil {
+				return nil, fmt.Errorf("error iterating class names: %w", err)
+			}
+
+			if len(classNames) > 0 {
+				if _, err := tx.Exec(
+					"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from inheritance: %w", err)
+				}
+				if _, err := tx.Exec(
+					"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from implementations: %w", err)
+				}
+				if _, err := tx.Exec(
+					"DELETE FROM trait_uses WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from trait_uses: %w", err)
+				}
+				if _, err := tx.Exec(
+					"DELETE FROM trait_aliases WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from trait_aliases: %w", err)
+				}
+			}
+
+			if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+				return nil, err
+			}
+			if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+				return nil, err
+			}
+			if _, err := tx.Exec("DELETE FROM file_deps WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+				return nil, err
+			}
 		}
 	}
 
 	if err := indexSymbolsTx(tx, allSymbols); err != nil {
-		return err
+		return nil, err
 	}
 
 	if len(files) > 0 {
-		valueArgs := make([]any, 0, len(files)*3)
+		valueArgs := make([]any, 0, len(files)*5)
+		depArgs := make([]any, 0, len(files)*2)
 		for _, f := range files {
-			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size)
+			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size, normalizedOrigin(f.Origin), f.OriginRoot)
+			for _, dep := range f.Deps {
+				depArgs = append(depArgs, f.FilePath, dep)
+			}
 		}
 
-		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size) VALUES `, 3, valueArgs); err != nil {
-			return err
+		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size, origin, origin_root) VALUES `, 5, valueArgs); err != nil {
+			return nil, err
+		}
+		if len(depArgs) > 0 {
+			if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_deps (file_path, dep_fqcn) VALUES `, 2, depArgs); err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	return tx.Commit()
+	var deltas []FileDelta
+	if withDeltas {
+		deltas = make([]FileDelta, 0, len(files))
+		for _, f := range files {
+			old := oldSignatures[f.FilePath]
+			if old == nil {
+				old = map[string]Signature{}
+			}
+			newSigs := signaturesFromSymbols(f.Symbols)
+			deltas = append(deltas, FileDelta{
+				FilePath:      f.FilePath,
+				OldSignatures: old,
+				NewSignatures: newSigs,
+				OldDeps:       oldDeps[f.FilePath],
+				BodyChanged:   existed[f.FilePath] && signaturesEqual(old, newSigs),
+			})
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return deltas, nil
 }
 
 func (s *Storage) CreateIndexes() error {
@@ -373,8 +659,23 @@ func (s *Storage) CreateIndexes() error {
 		"CREATE INDEX IF NOT EXISTS idx_implementations_class ON implementations(class_name)",
 		"CREATE INDEX IF NOT EXISTS idx_usages_symbol ON usages(symbol_name)",
 		"CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)",
-		"CREATE INDEX IF NOT EXISTS idx_usages_file_pos ON usages(file_path, line, col, end_line, end_col)",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_usages_position ON usages(file_path, line, col, end_line, end_col, symbol_name)",
 		"CREATE INDEX IF NOT EXISTS idx_file_state_path ON file_state(file_path)",
+		"CREATE INDEX IF NOT EXISTS idx_file_state_origin ON file_state(origin, origin_root)",
+		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn ON file_deps(dep_fqcn)",
+		"CREATE INDEX IF NOT EXISTS idx_trait_uses_trait ON trait_uses(trait_name)",
+		"CREATE INDEX IF NOT EXISTS idx_trait_aliases_method ON trait_aliases(class_name, alias_name)",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_kind_parent_lower ON symbols(kind, lower(parent_name))",
+		"CREATE INDEX IF NOT EXISTS idx_symbols_kind_name_lower ON symbols(kind, lower(name))",
+		"CREATE INDEX IF NOT EXISTS idx_usages_symbol_lower ON usages(lower(symbol_name))",
+		"CREATE INDEX IF NOT EXISTS idx_inheritance_child_lower ON inheritance(lower(child_name))",
+		"CREATE INDEX IF NOT EXISTS idx_inheritance_parent_lower ON inheritance(lower(parent_name))",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_class_lower ON implementations(lower(class_name))",
+		"CREATE INDEX IF NOT EXISTS idx_implementations_interface_lower ON implementations(lower(interface_name))",
+		"CREATE INDEX IF NOT EXISTS idx_trait_uses_class_lower ON trait_uses(lower(class_name))",
+		"CREATE INDEX IF NOT EXISTS idx_trait_uses_trait_lower ON trait_uses(lower(trait_name))",
+		"CREATE INDEX IF NOT EXISTS idx_trait_aliases_class_lower ON trait_aliases(lower(class_name))",
+		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn_lower ON file_deps(lower(dep_fqcn))",
 	}
 	for _, stmt := range indexes {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -384,6 +685,16 @@ func (s *Storage) CreateIndexes() error {
 	// Force WAL checkpoint after creating indexes to prevent WAL growth
 	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		logger.Warn("failed to checkpoint WAL after creating indexes", "error", err)
+	}
+	return nil
+}
+
+// CreateUsageFileIndex creates the usage-file lookup index required during the
+// initial bulk Pass 2. It creates only that index and is idempotent. Any storage
+// error is returned.
+func (s *Storage) CreateUsageFileIndex() error {
+	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)"); err != nil {
+		return fmt.Errorf("failed to create idx_usages_file: %w", err)
 	}
 	return nil
 }
@@ -486,24 +797,47 @@ func execBatchedInsert(tx *sql.Tx, prefix string, cols int, args []any) error {
 
 func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 	const (
-		symbolCols      = 8
+		symbolCols      = 13
 		usageCols       = 6
 		inheritanceCols = 2
 		implCols        = 2
+		traitUseCols    = 2
+		traitAliasCols  = 6
+		fileDepCols     = 2
 	)
 
-	symbolInsertPrefix := "INSERT OR REPLACE INTO symbols (name, kind, file_path, line, col, end_line, end_col, parent_name) VALUES "
+	symbolInsertPrefix := "INSERT OR REPLACE INTO symbols (name, kind, file_path, line, col, end_line, end_col, parent_name, return_type, declared_type, template_params, template_args, param_types) VALUES "
 	usageInsertPrefix := "INSERT OR REPLACE INTO usages (symbol_name, file_path, line, col, end_line, end_col) VALUES "
 	inheritanceInsertPrefix := "INSERT OR REPLACE INTO inheritance (child_name, parent_name) VALUES "
 	implementationInsertPrefix := "INSERT OR REPLACE INTO implementations (class_name, interface_name) VALUES "
+	traitUseInsertPrefix := "INSERT OR REPLACE INTO trait_uses (class_name, trait_name) VALUES "
+	traitAliasInsertPrefix := "INSERT OR REPLACE INTO trait_aliases (class_name, trait_name, method_name, alias_name, visibility, excluded) VALUES "
+	fileDepInsertPrefix := "INSERT OR REPLACE INTO file_deps (file_path, dep_fqcn) VALUES "
 
 	var symbolArgs []any
 	var usageArgs []any
 	var inheritanceArgs []any
 	var implementationArgs []any
+	var traitUseArgs []any
+	var traitAliasArgs []any
+	var fileDepArgs []any
 
 	// Use a map for usage deduplication
 	usageKeySet := make(map[string]bool)
+	fileDepKeySet := make(map[string]bool)
+
+	addFileDep := func(filePath, dep string) {
+		dep = strings.TrimPrefix(strings.TrimSpace(dep), "\\")
+		if filePath == "" || dep == "" {
+			return
+		}
+		key := strings.ToLower(filePath) + "\x00" + strings.ToLower(dep)
+		if fileDepKeySet[key] {
+			return
+		}
+		fileDepKeySet[key] = true
+		fileDepArgs = append(fileDepArgs, filePath, dep)
+	}
 
 	flush := func() error {
 		if err := execBatchedInsert(tx, symbolInsertPrefix, symbolCols, symbolArgs); err != nil {
@@ -518,14 +852,30 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 		if err := execBatchedInsert(tx, implementationInsertPrefix, implCols, implementationArgs); err != nil {
 			return err
 		}
+		if err := execBatchedInsert(tx, traitUseInsertPrefix, traitUseCols, traitUseArgs); err != nil {
+			return err
+		}
+		if err := execBatchedInsert(tx, traitAliasInsertPrefix, traitAliasCols, traitAliasArgs); err != nil {
+			return err
+		}
+		if err := execBatchedInsert(tx, fileDepInsertPrefix, fileDepCols, fileDepArgs); err != nil {
+			return err
+		}
 
 		symbolArgs = symbolArgs[:0]
 		usageArgs = usageArgs[:0]
 		inheritanceArgs = inheritanceArgs[:0]
 		implementationArgs = implementationArgs[:0]
-		// Clear the set for the next batch
-		for k := range usageKeySet {
-			delete(usageKeySet, k)
+		traitUseArgs = traitUseArgs[:0]
+		traitAliasArgs = traitAliasArgs[:0]
+		fileDepArgs = fileDepArgs[:0]
+		// file_deps deduplication is per-batch safe because the table has a
+		// unique (file_path, dep_fqcn) constraint. Usage deduplication must stay
+		// effective for the whole call: the unique idx_usages_position index may
+		// not exist yet during bulk indexing, so duplicates across chunks would
+		// accumulate and break CreateIndexes.
+		for k := range fileDepKeySet {
+			delete(fileDepKeySet, k)
 		}
 		return nil
 	}
@@ -542,20 +892,53 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 				symbol.Range.EndPoint.Row+1,
 				symbol.Range.EndPoint.Column,
 				symbol.ParentName,
+				symbol.ReturnType.String(),
+				symbol.DeclaredType.String(),
+				symbol.TemplateParams.String(),
+				symbol.TemplateArgs,
+				symbol.ParamTypes,
 			)
 
 			if symbol.Kind == analysis.SymbolKindClass || symbol.Kind == analysis.SymbolKindInterface {
 				if symbol.ParentName != "" {
 					inheritanceArgs = append(inheritanceArgs, symbol.Name, symbol.ParentName)
+					addFileDep(symbol.FilePath, symbol.ParentName)
 				}
 				for _, iface := range symbol.Interfaces {
 					implementationArgs = append(implementationArgs, symbol.Name, iface)
+					addFileDep(symbol.FilePath, iface)
 				}
+			}
+			for _, name := range symbol.ReturnType.TopLevelClassNames() {
+				addFileDep(symbol.FilePath, name)
+			}
+			for _, name := range symbol.DeclaredType.TopLevelClassNames() {
+				addFileDep(symbol.FilePath, name)
+			}
+
+		case analysis.SymbolKindTraitUse:
+			if symbol.Name != "" && symbol.ParentName != "" {
+				traitUseArgs = append(traitUseArgs, symbol.Name, symbol.ParentName)
+				addFileDep(symbol.FilePath, symbol.ParentName)
+			}
+
+		case analysis.SymbolKindTraitAlias:
+			if symbol.Name != "" && symbol.MethodName != "" {
+				excluded := 0
+				if symbol.Excluded {
+					excluded = 1
+				}
+				traitAliasArgs = append(traitAliasArgs,
+					symbol.Name, symbol.ParentName, symbol.MethodName,
+					symbol.AliasName, symbol.Visibility, excluded)
+				addFileDep(symbol.FilePath, symbol.ParentName)
 			}
 
 		case analysis.SymbolKindUsage:
-			// Create unique key for deduplication
-			usageKey := fmt.Sprintf("%s:%d:%d:%d:%d",
+			// Create unique key matching the idx_usages_position invariant:
+			// (file_path, line, col, end_line, end_col, symbol_name).
+			usageKey := fmt.Sprintf("%s:%s:%d:%d:%d:%d",
+				symbol.Name,
 				symbol.FilePath,
 				symbol.Range.StartPoint.Row+1,
 				symbol.Range.StartPoint.Column,
@@ -573,12 +956,17 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 					symbol.Range.EndPoint.Column,
 				)
 			}
+			if idx := strings.Index(symbol.Name, "::"); idx > 0 {
+				addFileDep(symbol.FilePath, symbol.Name[:idx])
+			}
 		}
 
 		if len(symbolArgs)/symbolCols >= sqliteInsertBatchSize ||
 			len(usageArgs)/usageCols >= sqliteInsertBatchSize ||
 			len(inheritanceArgs)/inheritanceCols >= sqliteInsertBatchSize ||
-			len(implementationArgs)/implCols >= sqliteInsertBatchSize {
+			len(implementationArgs)/implCols >= sqliteInsertBatchSize ||
+			len(traitUseArgs)/traitUseCols >= sqliteInsertBatchSize ||
+			len(fileDepArgs)/fileDepCols >= sqliteInsertBatchSize {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -604,17 +992,14 @@ func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
 
 func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ? AND kind IN ('class', 'interface', 'trait', 'enum')
+		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
 		LIMIT 1
 	`
 
-	var info SymbolInfo
-	err := s.db.QueryRow(query, symbolName).Scan(
-		&info.ID, &info.Name, &info.Kind, &info.FilePath,
-		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
-	)
+	info, err := scanSymbol(s.db.QueryRow(query, symbolName))
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -628,17 +1013,14 @@ func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 
 func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ?
+		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
 		LIMIT 1
 	`
 
-	var info SymbolInfo
-	err := s.db.QueryRow(query, symbolName).Scan(
-		&info.ID, &info.Name, &info.Kind, &info.FilePath,
-		&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName,
-	)
+	info, err := scanSymbol(s.db.QueryRow(query, symbolName))
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -651,23 +1033,43 @@ func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 }
 
 func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
-	normalized := strings.TrimPrefix(strings.TrimSpace(symbolName), "\\")
+	normalized := normalizeMemberUsageName(strings.TrimPrefix(strings.TrimSpace(symbolName), "\\"))
+	if normalized == "" {
+		return nil, nil
+	}
 	withLeading := "\\" + normalized
 
-	// Extract short name for search
+	if strings.Contains(normalized, "::") {
+		// Member references never fall back to a short name: that could bind a
+		// bare usage in an unrelated class (FR-E7).
+		if s.isMethodSymbol(normalized) {
+			return s.queryReferences(
+				"lower(symbol_name) IN (lower(?), lower(?))",
+				normalized, withLeading)
+		}
+		return s.queryReferences(
+			"symbol_name IN (?, ?)",
+			normalized, withLeading)
+	}
+
+	// Class-like references keep the historical exact + leading-backslash +
+	// short-name behavior, compared case-insensitively.
 	shortName := normalized
 	if lastBackslash := strings.LastIndex(normalized, "\\"); lastBackslash >= 0 {
 		shortName = normalized[lastBackslash+1:]
 	}
+	return s.queryReferences(
+		"lower(symbol_name) IN (lower(?), lower(?), lower(?))",
+		normalized, withLeading, shortName)
+}
 
+func (s *Storage) queryReferences(where string, args ...any) ([]UsageInfo, error) {
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
-		WHERE symbol_name = ? OR symbol_name = ? OR symbol_name = ?
-		ORDER BY file_path, line
-	`
-
-	rows, err := s.db.Query(query, normalized, withLeading, shortName)
+		WHERE (` + where + `)
+		  AND file_path NOT IN (SELECT file_path FROM file_state WHERE origin = 'stub')`
+	rows, err := s.db.Query(query, args...) //nolint:gosec // where is an internal constant
 	if err != nil {
 		return nil, err
 	}
@@ -676,14 +1078,24 @@ func (s *Storage) FindReferences(symbolName string) ([]UsageInfo, error) {
 	var references []UsageInfo
 	for rows.Next() {
 		var info UsageInfo
-		err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol)
-		if err != nil {
+		if err := rows.Scan(&info.SymbolName, &info.FilePath, &info.Line, &info.Col, &info.EndLine, &info.EndCol); err != nil {
 			return nil, err
 		}
 		references = append(references, info)
 	}
+	return references, rows.Err()
+}
 
-	return references, nil
+// isMethodSymbol reports whether a fully qualified member name belongs to a
+// method declaration. It distinguishes method (case-insensitive) from property
+// (case-sensitive) usage matching.
+func (s *Storage) isMethodSymbol(memberName string) bool {
+	var one int
+	err := s.db.QueryRow(
+		"SELECT 1 FROM symbols WHERE kind = 'method' AND lower(name) = lower(?) LIMIT 1",
+		memberName,
+	).Scan(&one)
+	return err == nil
 }
 
 // FindUsageAtPosition finds the usage record at the given 1-based (line, col) position.
@@ -692,10 +1104,10 @@ func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInf
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
-		WHERE file_path = ?
-		ORDER BY line, col
+		WHERE file_path = ? AND line <= ? AND end_line >= ?
+		ORDER BY (end_line - line) ASC, (end_col - col) ASC, symbol_name ASC
 	`
-	rows, err := s.db.Query(query, filePath)
+	rows, err := s.db.Query(query, filePath, line, line)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query usages: %w", err)
 	}
@@ -760,7 +1172,7 @@ func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
 
 func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN implementations i ON s.name = i.class_name
 		WHERE i.interface_name = ? AND s.kind = 'class'
@@ -775,9 +1187,7 @@ func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error
 
 	var implementations []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -789,7 +1199,7 @@ func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error
 
 func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN inheritance i ON s.name = i.child_name
 		WHERE i.parent_name = ? AND s.kind = 'class'
@@ -804,9 +1214,7 @@ func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 
 	var children []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -818,7 +1226,7 @@ func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 
 func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN inheritance i ON s.name = i.parent_name
 		WHERE i.child_name = ?
@@ -833,9 +1241,7 @@ func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 
 	var parents []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -847,7 +1253,7 @@ func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 
 func (s *Storage) FindMethodInterfaceImplementation(methodName, className string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN implementations i ON s.parent_name = i.interface_name
 		WHERE s.name = ? AND i.class_name = ? AND s.kind IN ('method', 'property')
@@ -862,9 +1268,7 @@ func (s *Storage) FindMethodInterfaceImplementation(methodName, className string
 
 	var implementations []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -876,7 +1280,7 @@ func (s *Storage) FindMethodInterfaceImplementation(methodName, className string
 
 func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolInfo, error) {
 	query := `
-		SELECT s.id, s.name, s.kind, s.file_path, s.line, s.col, s.end_line, s.end_col, s.parent_name
+		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN implementations i ON s.name = i.interface_name
 		WHERE i.class_name = ? AND s.kind = 'interface'
@@ -891,9 +1295,7 @@ func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolIn
 
 	var interfaces []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -949,6 +1351,244 @@ func (s *Storage) ReindexFileSymbols(filePath string, mtimeNs, size int64, symbo
 	return tx.Commit()
 }
 
+// ReplaceFileUsages atomically replaces all usage rows of filePath with the
+// usage symbols in symbols. On any error the previous rows survive.
+// ReplaceFileDeps atomically replaces the dependency edges of one file.
+func (s *Storage) ReplaceFileDeps(filePath string, deps []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin dependency transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	if _, err := tx.Exec("DELETE FROM file_deps WHERE file_path = ?", filePath); err != nil {
+		return fmt.Errorf("failed to delete file dependencies: %w", err)
+	}
+	if len(deps) > 0 {
+		args := make([]any, 0, len(deps)*2)
+		for _, dep := range deps {
+			args = append(args, filePath, dep)
+		}
+		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_deps (file_path, dep_fqcn) VALUES `, 2, args); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// FileDependencies returns the stored dependency names for a file.
+func (s *Storage) FileDependencies(filePath string) ([]string, error) {
+	rows, err := s.db.Query("SELECT dep_fqcn FROM file_deps WHERE file_path = ? ORDER BY dep_fqcn", filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var deps []string
+	for rows.Next() {
+		var dep string
+		if err := rows.Scan(&dep); err != nil {
+			return nil, err
+		}
+		deps = append(deps, dep)
+	}
+	return deps, rows.Err()
+}
+
+// FileRelationFingerprint returns a canonical fingerprint of the hierarchy,
+// implementation, trait use, and trait adaptation rows owned by classes
+// declared in filePath. It lets invalidation detect structural changes that do
+// not alter declaration rows.
+func (s *Storage) FileRelationFingerprint(filePath string) (string, error) {
+	query := `
+SELECT 'inh|' || child_name || '|' || parent_name FROM inheritance
+WHERE lower(child_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+UNION ALL
+SELECT 'impl|' || class_name || '|' || interface_name FROM implementations
+WHERE lower(class_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+UNION ALL
+SELECT 'trait|' || class_name || '|' || trait_name FROM trait_uses
+WHERE lower(class_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+UNION ALL
+SELECT 'alias|' || class_name || '|' || trait_name || '|' || method_name || '|' || alias_name || '|' || visibility || '|' || excluded FROM trait_aliases
+WHERE lower(class_name) IN (SELECT lower(name) FROM symbols WHERE file_path = ? AND kind IN ('class','interface','trait','enum'))
+ORDER BY 1`
+	rows, err := s.db.Query(query, filePath, filePath, filePath, filePath)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var parts []string
+	for rows.Next() {
+		var part string
+		if err := rows.Scan(&part); err != nil {
+			return "", err
+		}
+		parts = append(parts, part)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+// FilesDependingOn returns the files whose dependency set contains fqcn.
+// Class-like names compare case-insensitively.
+func (s *Storage) FilesDependingOn(fqcn string) ([]string, error) {
+	return s.FilesDependingOnAny([]string{fqcn})
+}
+
+// FilesDependingOnAny returns the union of files depending on any of fqcns.
+func (s *Storage) FilesDependingOnAny(fqcns []string) ([]string, error) {
+	unique := make([]string, 0, len(fqcns))
+	seen := make(map[string]bool, len(fqcns))
+	for _, fqcn := range fqcns {
+		fqcn = strings.TrimPrefix(strings.TrimSpace(fqcn), "\\")
+		if fqcn == "" {
+			continue
+		}
+		key := strings.ToLower(fqcn)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, fqcn)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+
+	args := make([]any, len(unique))
+	for i, fqcn := range unique {
+		args[i] = fqcn
+	}
+	rows, err := s.db.Query(
+		"SELECT DISTINCT file_path FROM file_deps WHERE lower(dep_fqcn) IN ("+strings.TrimSuffix(strings.Repeat("lower(?),", len(unique)), ",")+") ORDER BY file_path", //nolint:gosec // placeholders are generated internally
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		out = append(out, path)
+	}
+	return out, rows.Err()
+}
+
+const (
+	usageInsertCols   = 6
+	usageInsertPrefix = "INSERT OR REPLACE INTO usages (symbol_name, file_path, line, col, end_line, end_col) VALUES "
+)
+
+// appendUsageArgs appends the insert arguments for the usage symbols of one
+// file to args. seen carries the per-file dedup state: a symbol is kept only if
+// its name and start/end row/column combination has not been seen yet.
+func appendUsageArgs(args []any, filePath string, symbols []analysis.Symbol, seen map[string]bool) []any {
+	for _, symbol := range symbols {
+		if symbol.Kind != analysis.SymbolKindUsage {
+			continue
+		}
+		key := fmt.Sprintf("%s:%d:%d:%d:%d",
+			symbol.Name,
+			symbol.Range.StartPoint.Row, symbol.Range.StartPoint.Column,
+			symbol.Range.EndPoint.Row, symbol.Range.EndPoint.Column)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		args = append(args,
+			symbol.Name,
+			filePath,
+			symbol.Range.StartPoint.Row+1,
+			symbol.Range.StartPoint.Column,
+			symbol.Range.EndPoint.Row+1,
+			symbol.Range.EndPoint.Column,
+		)
+	}
+	return args
+}
+
+func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin usage transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	if _, err := tx.Exec("DELETE FROM usages WHERE file_path = ?", filePath); err != nil {
+		return fmt.Errorf("failed to delete usages: %w", err)
+	}
+
+	usageArgs := appendUsageArgs(nil, filePath, symbols, make(map[string]bool))
+
+	if err := execBatchedInsert(tx, usageInsertPrefix, usageInsertCols, usageArgs); err != nil {
+		return fmt.Errorf("failed to insert usages: %w", err)
+	}
+
+	return tx.Commit()
+}
+
+// ReplaceFilesUsages atomically replaces the usage rows of multiple files in a
+// single transaction. Duplicate file paths are collapsed so that the last
+// occurrence wins, matching sequential ReplaceFileUsages calls. On any error
+// all changes are rolled back.
+func (s *Storage) ReplaceFilesUsages(files []FileUsages) error {
+	if len(files) == 0 {
+		return nil
+	}
+
+	// Winning entry per path: the last occurrence in input order.
+	lastIndex := make(map[string]int, len(files))
+	for i, file := range files {
+		lastIndex[file.FilePath] = i
+	}
+	winners := make([]FileUsages, 0, len(lastIndex))
+	for i, file := range files {
+		if lastIndex[file.FilePath] == i {
+			winners = append(winners, file)
+		}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin usage transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	const sqliteMaxVariables = 999
+	for start := 0; start < len(winners); start += sqliteMaxVariables {
+		end := start + sqliteMaxVariables
+		if end > len(winners) {
+			end = len(winners)
+		}
+		placeholders := valuesPlaceholders(end-start, 1)
+		query := "DELETE FROM usages WHERE file_path IN (" + placeholders + ")"
+		args := make([]any, 0, end-start)
+		for _, file := range winners[start:end] {
+			args = append(args, file.FilePath)
+		}
+		if _, err := tx.Exec(query, args...); err != nil {
+			return fmt.Errorf("failed to delete usages: %w", err)
+		}
+	}
+
+	var usageArgs []any
+	for _, file := range winners {
+		usageArgs = appendUsageArgs(usageArgs, file.FilePath, file.Symbols, make(map[string]bool))
+	}
+	if err := execBatchedInsert(tx, usageInsertPrefix, usageInsertCols, usageArgs); err != nil {
+		return fmt.Errorf("failed to insert usages: %w", err)
+	}
+
+	return tx.Commit()
+}
+
 func (s *Storage) ClearFile(filePath string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -959,7 +1599,7 @@ func (s *Storage) ClearFile(filePath string) error {
 	// Capture class/interface names defined in this file before deleting symbols so
 	// inheritance and implementations rows (which have no file_path column) are cleaned.
 	classRows, err := tx.Query(
-		"SELECT name FROM symbols WHERE file_path = ? AND kind IN ('class', 'interface')",
+		"SELECT name FROM symbols WHERE file_path = ? AND kind IN ('class', 'interface', 'trait', 'enum')",
 		filePath,
 	)
 	if err != nil {
@@ -987,12 +1627,19 @@ func (s *Storage) ClearFile(filePath string) error {
 		if _, err := tx.Exec("DELETE FROM implementations WHERE class_name IN ("+placeholders+")", classNames...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
 			return err
 		}
+		if _, err := tx.Exec("DELETE FROM trait_uses WHERE class_name IN ("+placeholders+")", classNames...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM trait_aliases WHERE class_name IN ("+placeholders+")", classNames...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+			return err
+		}
 	}
 
 	queries := []string{
 		"DELETE FROM symbols WHERE file_path = ?",
 		"DELETE FROM usages WHERE file_path = ?",
 		"DELETE FROM file_state WHERE file_path = ?",
+		"DELETE FROM file_deps WHERE file_path = ?",
 	}
 
 	for _, query := range queries {
@@ -1002,6 +1649,132 @@ func (s *Storage) ClearFile(filePath string) error {
 	}
 
 	return tx.Commit()
+}
+
+// ClearStubsNotUnder removes stub-origin files whose root is no longer
+// configured, together with every row derived from them.
+func (s *Storage) ClearStubsNotUnder(roots []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	query := "SELECT file_path FROM file_state WHERE origin = 'stub'"
+	args := make([]any, 0, len(roots))
+	if len(roots) > 0 {
+		query += " AND origin_root NOT IN (" + strings.TrimSuffix(strings.Repeat("?,", len(roots)), ",") + ")"
+		for _, root := range roots {
+			args = append(args, root)
+		}
+	}
+	rows, err := tx.Query(query, args...) //nolint:gosec // placeholders are generated internally
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			rows.Close()
+			return err
+		}
+		paths = append(paths, path)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := deleteFilesTx(tx, paths); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteStubFile removes one stub-origin file and its derived rows.
+func (s *Storage) DeleteStubFile(filePath string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+	if err := deleteFilesTx(tx, []string{filePath}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const deleteChunk = 500
+
+// deleteFilesTx removes symbols, usages, file state, dependencies, and
+// class-owned graph rows for the given file paths.
+func deleteFilesTx(tx *sql.Tx, paths []string) error {
+	for start := 0; start < len(paths); start += deleteChunk {
+		end := start + deleteChunk
+		if end > len(paths) {
+			end = len(paths)
+		}
+		chunk := paths[start:end]
+		if len(chunk) == 0 {
+			continue
+		}
+		args := make([]any, len(chunk))
+		for i, path := range chunk {
+			args[i] = path
+		}
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+
+		classRows, err := tx.Query(
+			"SELECT name FROM symbols WHERE file_path IN ("+placeholders+") AND kind IN ('class', 'interface', 'trait', 'enum')", //nolint:gosec // placeholders are generated internally
+			args...)
+		if err != nil {
+			return err
+		}
+		var classNames []any
+		for classRows.Next() {
+			var name string
+			if err := classRows.Scan(&name); err != nil {
+				classRows.Close()
+				return err
+			}
+			classNames = append(classNames, name)
+		}
+		classRows.Close()
+		if err := classRows.Err(); err != nil {
+			return err
+		}
+
+		for startClass := 0; startClass < len(classNames); startClass += deleteChunk {
+			endClass := startClass + deleteChunk
+			if endClass > len(classNames) {
+				endClass = len(classNames)
+			}
+			classChunk := classNames[startClass:endClass]
+			classPlaceholders := strings.Repeat("?,", len(classChunk)-1) + "?"
+			for _, stmt := range []string{
+				"DELETE FROM inheritance WHERE child_name IN (" + classPlaceholders + ")",
+				"DELETE FROM implementations WHERE class_name IN (" + classPlaceholders + ")",
+				"DELETE FROM trait_uses WHERE class_name IN (" + classPlaceholders + ")",
+				"DELETE FROM trait_aliases WHERE class_name IN (" + classPlaceholders + ")",
+			} {
+				if _, err := tx.Exec(stmt, classChunk...); err != nil { //nolint:gosec // placeholders are generated internally
+					return err
+				}
+			}
+		}
+
+		for _, stmt := range []string{
+			"DELETE FROM symbols WHERE file_path IN (" + placeholders + ")",
+			"DELETE FROM usages WHERE file_path IN (" + placeholders + ")",
+			"DELETE FROM file_state WHERE file_path IN (" + placeholders + ")",
+			"DELETE FROM file_deps WHERE file_path IN (" + placeholders + ")",
+		} {
+			if _, err := tx.Exec(stmt, args...); err != nil { //nolint:gosec // placeholders are generated internally
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Storage) ClearAll() error {
@@ -1017,6 +1790,9 @@ func (s *Storage) ClearAll() error {
 		"DELETE FROM inheritance",
 		"DELETE FROM implementations",
 		"DELETE FROM file_state",
+		"DELETE FROM file_deps",
+		"DELETE FROM trait_uses",
+		"DELETE FROM trait_aliases",
 	}
 
 	for _, query := range queries {
@@ -1034,7 +1810,7 @@ func (s *Storage) Close() error {
 
 func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols
 		WHERE file_path = ? AND kind IN ('class', 'interface', 'trait', 'enum')
 		ORDER BY line
@@ -1048,9 +1824,7 @@ func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 
 	var symbols []SymbolInfo
 	for rows.Next() {
-		var info SymbolInfo
-		err := rows.Scan(&info.ID, &info.Name, &info.Kind, &info.FilePath,
-			&info.Line, &info.Col, &info.EndLine, &info.EndCol, &info.ParentName)
+		info, err := scanSymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1063,7 +1837,7 @@ func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 // GetSymbolsByFile returns all symbols (any kind) defined in the given file.
 func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols
 		WHERE file_path = ?
 		ORDER BY line
@@ -1077,18 +1851,7 @@ func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 
 	var symbols []SymbolInfo
 	for rows.Next() {
-		var symbol SymbolInfo
-		err := rows.Scan(
-			&symbol.ID,
-			&symbol.Name,
-			&symbol.Kind,
-			&symbol.FilePath,
-			&symbol.Line,
-			&symbol.Col,
-			&symbol.EndLine,
-			&symbol.EndCol,
-			&symbol.ParentName,
-		)
+		symbol, err := scanSymbol(rows)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan symbol: %w", err)
 		}
@@ -1104,7 +1867,7 @@ func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 
 func (s *Storage) GetAllSymbols() ([]SymbolInfo, error) {
 	query := `
-		SELECT id, name, kind, file_path, line, col, end_line, end_col, parent_name
+		SELECT ` + symbolColumns("") + `
 		FROM symbols
 		ORDER BY file_path, line
 	`
@@ -1117,18 +1880,7 @@ func (s *Storage) GetAllSymbols() ([]SymbolInfo, error) {
 
 	var symbols []SymbolInfo
 	for rows.Next() {
-		var symbol SymbolInfo
-		err := rows.Scan(
-			&symbol.ID,
-			&symbol.Name,
-			&symbol.Kind,
-			&symbol.FilePath,
-			&symbol.Line,
-			&symbol.Col,
-			&symbol.EndLine,
-			&symbol.EndCol,
-			&symbol.ParentName,
-		)
+		symbol, err := scanSymbol(rows)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan symbol: %w", err)
 		}

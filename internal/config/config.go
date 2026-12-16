@@ -43,6 +43,9 @@ type Config struct {
 	IndexerBatchSize   int
 	IndexerMaxFileSize int64
 	IndexerSkipPaths   []string
+	// StubPaths are read-only roots indexed with stub origin (stdlib,
+	// extensions, installed packages). Empty disables external types.
+	StubPaths []string
 
 	LogLevel  string
 	LogFormat string
@@ -92,6 +95,7 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 		IndexerBatchSize:   parseBatchSize(),
 		IndexerMaxFileSize: parseMaxFileSize(),
 		IndexerSkipPaths:   parseSkipPaths(),
+		StubPaths:          parseStubPaths(rootPath, initOptions),
 
 		LogLevel:  parseLogLevel(),
 		LogFormat: parseLogFormat(),
@@ -148,6 +152,51 @@ func parseBatchSize() int {
 		return 100
 	}
 	return n
+}
+
+// parseStubPaths reads stubPaths initialization options first, then
+// PHP_LSP_STUB_PATHS. Relative entries resolve against rootPath.
+func parseStubPaths(rootPath string, initOptions map[string]any) []string {
+	var raw []string
+	fromInit := false
+	if initOptions != nil {
+		switch value := initOptions["stubPaths"].(type) {
+		case []interface{}:
+			fromInit = true
+			for _, item := range value {
+				if str, ok := item.(string); ok {
+					raw = append(raw, str)
+				}
+			}
+		case []string:
+			fromInit = true
+			raw = append(raw, value...)
+		}
+	}
+	if !fromInit {
+		for _, item := range strings.Split(os.Getenv("PHP_LSP_STUB_PATHS"), ",") {
+			raw = append(raw, item)
+		}
+	}
+
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if !filepath.IsAbs(item) {
+			item = filepath.Join(rootPath, item)
+		}
+		item = filepath.Clean(item)
+		if seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
 }
 
 func parseMaxFileSize() int64 {

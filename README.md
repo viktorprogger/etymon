@@ -11,7 +11,7 @@ A production-ready Language Server Protocol (LSP) implementation for PHP written
 - ✅ **Code Lens** - Usage and inheritance lenses (usages, extends, implements)
 
 ### Refactoring
-- ✅ **Symbol Rename** - Rename classes, interfaces, traits, enums with automatic reference updates
+- ✅ **Symbol Rename** - Rename classes, interfaces, traits, enums, methods, properties, functions, and scoped variables with automatic reference updates
 - ✅ **PHPDoc Updates** - Automatic PHPDoc reference updates during refactoring
 
 ### Infrastructure
@@ -151,6 +151,7 @@ You can override this via LSP initialization options:
 - `PHP_LSP_BATCH_SIZE` - Batch size for indexing (default: `100`)
 - `PHP_LSP_MAX_FILE_SIZE` - Max file size to index in bytes (default: unlimited)
 - `PHP_LSP_SKIP_PATH_SUBSTRINGS` - Comma-separated paths to skip (e.g., `vendor,node_modules`)
+- `PHP_LSP_STUB_PATHS` - Comma-separated read-only stub roots for stdlib/extension/package types (e.g., php-stubs directories); also settable as `stubPaths` initialization option
 - `PHP_LSP_PROFILE` - Enable profiling (default: `false`)
 - `PHP_LSP_INDEX_LOG` - Enable per-file index logging (default: `false`)
 

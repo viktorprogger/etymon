@@ -17,6 +17,7 @@ import (
 type reindexQueue struct {
 	mu       sync.Mutex
 	inflight map[string]bool // filePath -> needsRerun
+	waiters  map[string][]chan struct{}
 	sem      chan struct{}
 
 	// cond is created lazily under mu so direct struct-literal construction of a
@@ -46,6 +47,44 @@ func (q *reindexQueue) Wait() {
 	}
 }
 
+// WaitFor blocks until the given paths have no in-flight work left. Paths that are idle return
+// immediately, and unrelated queued work is not waited for. Callers must not hold locks needed by
+// the queued work.
+func (q *reindexQueue) WaitFor(paths []string) {
+	q.mu.Lock()
+	var pending []chan struct{}
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if path == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		if _, active := q.inflight[path]; !active {
+			continue
+		}
+		ch := make(chan struct{})
+		q.waiters[path] = append(q.waiters[path], ch)
+		pending = append(pending, ch)
+	}
+	q.mu.Unlock()
+
+	for _, ch := range pending {
+		<-ch
+	}
+}
+
+// finishLocked removes a completed path and releases its waiters. Callers must hold q.mu.
+func (q *reindexQueue) finishLocked(filePath string) {
+	delete(q.inflight, filePath)
+	for _, ch := range q.waiters[filePath] {
+		close(ch)
+	}
+	delete(q.waiters, filePath)
+	if q.cond != nil {
+		q.cond.Broadcast()
+	}
+}
+
 func newReindexQueue() *reindexQueue {
 	concurrency := runtime.GOMAXPROCS(0)
 	if concurrency < 1 {
@@ -53,6 +92,7 @@ func newReindexQueue() *reindexQueue {
 	}
 	return &reindexQueue{
 		inflight: make(map[string]bool),
+		waiters:  make(map[string][]chan struct{}),
 		sem:      make(chan struct{}, concurrency),
 	}
 }
@@ -82,10 +122,7 @@ func (q *reindexQueue) Submit(filePath string, fn func()) {
 
 			q.mu.Lock()
 			if !q.inflight[filePath] {
-				delete(q.inflight, filePath)
-				if q.cond != nil {
-					q.cond.Broadcast()
-				}
+				q.finishLocked(filePath)
 				q.mu.Unlock()
 				return
 			}

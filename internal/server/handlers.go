@@ -159,6 +159,9 @@ func (s *Server) HandleDidChangeWorkspaceFolders(ctx *glsp.Context, params *prot
 			continue
 		}
 		s.removeWatchedRoot(path)
+		// Drain queued reindex and cascade work for the root before its indexer
+		// and database are closed.
+		s.syncPendingChanges()
 		mgr.RemoveRoot(path)
 		logger.Info("workspace folder removed", "path", path)
 	}

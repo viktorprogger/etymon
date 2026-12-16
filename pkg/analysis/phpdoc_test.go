@@ -159,3 +159,72 @@ func TestFindPhpDocEditsForSymbol_TokenBoundary_NoSubstringMatch(t *testing.T) {
 		t.Fatalf("expected no edits, got %d", len(edits))
 	}
 }
+
+func TestFindPhpDocEditsForMember(t *testing.T) {
+	src := []byte(`<?php
+/**
+ * @var Foo::bar
+ * @return \Foo::bar()
+ * @param $this->bar
+ * @var Other\Foo::bar
+ * @var \Other\Foo::bar
+ */
+function f() {}
+`)
+	edits := FindPhpDocEditsForMember(src, "Foo", "bar", "baz")
+	if len(edits) != 3 {
+		t.Fatalf("expected 3 member edits, got %d: %+v", len(edits), edits)
+	}
+	for _, edit := range edits {
+		if string(src[edit.Start:edit.End]) != "bar" {
+			t.Errorf("edit must cover only the member token, got %q", src[edit.Start:edit.End])
+		}
+		if edit.Text != "baz" {
+			t.Errorf("edit text = %q, want baz", edit.Text)
+		}
+	}
+}
+
+func TestExtractTemplateParams(t *testing.T) {
+	cases := []struct {
+		comment string
+		want    string
+	}{
+		{"/** @template T */", "T"},
+		{"/** @template T of Foo */", "T=Foo"},
+		{"/** @template T of array<int,Foo> */", "T=array<int,Foo>"},
+		{"/** @template-covariant T */", "T"},
+		{"/** @phpstan-template T */", "T"},
+		{"/** @psalm-template U */", "U"},
+		{"/** @template T,U */", "T;U"},
+		{"/** @template T of Foo\n * @template T of Bar */", "T=Bar"},
+		{"/** @template */", ""},
+		{"/** @template U of T\n * @template T */", "U=T;T"},
+		{"/** no templates */", ""},
+	}
+	for _, tc := range cases {
+		if got := ExtractTemplateParams(tc.comment).String(); got != tc.want {
+			t.Errorf("ExtractTemplateParams(%q) = %q, want %q", tc.comment, got, tc.want)
+		}
+	}
+}
+
+func TestExtractTemplateArgs(t *testing.T) {
+	ns := &NamespaceInfo{Namespace: "App"}
+	cases := []struct {
+		comment string
+		want    string
+	}{
+		{"/** @extends Collection<int> */", "App\\Collection<int>"},
+		{"/** @implements I<string> */", "App\\I<string>"},
+		{"/** @template T\n * @extends Base<T> */", "App\\Base<T>"},
+		{"/** @template-extends Collection<int> */", "App\\Collection<int>"},
+		{"/** @phpstan-implements I<int>\n * @psalm-extends Base<string> */", "App\\I<int>;App\\Base<string>"},
+		{"/** no template args */", ""},
+	}
+	for _, tc := range cases {
+		if got := ExtractTemplateArgs(tc.comment, ns, "App\\Child"); got != tc.want {
+			t.Errorf("ExtractTemplateArgs(%q) = %q, want %q", tc.comment, got, tc.want)
+		}
+	}
+}
