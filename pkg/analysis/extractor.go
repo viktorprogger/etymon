@@ -5,6 +5,7 @@ import (
 	"embed"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"unsafe"
@@ -698,6 +699,15 @@ func FindFullyQualifiedNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
+// CachedNamespaceInfo returns the namespace info already computed for doc, if
+// any, without scanning the tree. Callers must treat the result as read-only.
+func CachedNamespaceInfo(doc *Document) *NamespaceInfo {
+	if doc == nil {
+		return nil
+	}
+	return doc.nsInfo
+}
+
 func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 	if doc == nil {
 		return &NamespaceInfo{Aliases: make(map[string]string)}
@@ -1243,6 +1253,14 @@ func nodeText(node *treesitter.Node, content []byte) string {
 	return bytesToString(content[start:end])
 }
 
+// pendingQueryCapture is a query capture that must be processed after the
+// namespace/alias controls from the same query walk have been collected. The
+// node is a value copy, which is safe for as long as the document tree lives.
+type pendingQueryCapture struct {
+	name string
+	node treesitter.Node
+}
+
 func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	if err := initQueries(); err != nil {
 		return nil, err
@@ -1252,14 +1270,16 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		return nil, fmt.Errorf("document tree is nil")
 	}
 
-	nsInfo := buildNamespaceInfoFromDoc(doc)
 	qc, qcOk := queryCursorPool.Get().(*treesitter.QueryCursor)
 	if !qcOk || qc == nil {
 		return nil, fmt.Errorf("failed to get query cursor from pool")
 	}
 	defer queryCursorPool.Put(qc)
 
-	var symbols []Symbol
+	var pending []pendingQueryCapture
+	var namespaceDefs []treesitter.Node
+	var namespaceUses []treesitter.Node
+	var traitUses []treesitter.Node
 	matches := qc.Matches(cachedQuery, doc.Tree.RootNode(), doc.Content)
 	captureNames := cachedCaptureNames
 
@@ -1268,55 +1288,92 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 			if int(c.Index) >= len(captureNames) {
 				continue
 			}
-			name := captureNames[c.Index]
-			if s := createSymbolFromCapture(name, c, doc, nsInfo); s != nil {
-				symbols = append(symbols, *s)
+			switch name := captureNames[c.Index]; name {
+			case "namespace_control":
+				namespaceDefs = append(namespaceDefs, c.Node)
+			case "namespace_use_control":
+				namespaceUses = append(namespaceUses, c.Node)
+			case "trait_use_control":
+				traitUses = append(traitUses, c.Node)
+			default:
+				pending = append(pending, pendingQueryCapture{name: name, node: c.Node})
 			}
 		}
 	}
 
-	symbols = append(symbols, extractTraitUseSymbols(doc, nsInfo)...)
+	nsInfo := namespaceInfoFromControls(namespaceDefs, namespaceUses, doc.Content)
+	doc.nsOnce.Do(func() {
+		doc.nsInfo = nsInfo
+	})
+	nsIndex := buildNamespaceRangeIndex(namespaceDefs, doc.Content)
+
+	symbols := make([]Symbol, 0, len(pending))
+	for i := range pending {
+		pc := &pending[i]
+		localNS := nsIndex.enclosing(&pc.node)
+		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, nsInfo, localNS); s != nil {
+			symbols = append(symbols, *s)
+		}
+	}
+
+	// Trait edges are appended after every query-emitted symbol, in tree
+	// preorder, matching the old separate traversal.
+	for i := range traitUses {
+		symbols = append(symbols, extractTraitUseSymbolsFromDeclaration(&traitUses[i], doc, nsInfo)...)
+	}
 	return symbols, nil
 }
 
-// extractTraitUseSymbols records `use TraitName;` inside class-like bodies as
-// trait_use edges. Adaptations (`as`, `insteadof`) are handled in stage 03c.
-func extractTraitUseSymbols(doc *Document, nsInfo *NamespaceInfo) []Symbol {
-	var edges []Symbol
-	var walk func(n *treesitter.Node)
-	walk = func(n *treesitter.Node) {
-		if n == nil {
-			return
+// namespaceInfoFromControls builds the same NamespaceInfo as the old full-tree
+// scan: the first non-empty namespace definition wins, and aliases are applied
+// in tree preorder so a later duplicate alias overwrites an earlier one.
+func namespaceInfoFromControls(namespaceDefs, namespaceUses []treesitter.Node, content []byte) *NamespaceInfo {
+	info := &NamespaceInfo{Aliases: make(map[string]string)}
+	for i := range namespaceDefs {
+		if info.Namespace != "" {
+			break
 		}
-		if n.Kind() == "use_declaration" {
-			className := findEnclosingClassName(n, doc, nsInfo)
-			if className != "" {
-				for i := uint(0); i < n.NamedChildCount(); i++ {
-					ch := n.NamedChild(i)
-					switch ch.Kind() {
-					case "name", "qualified_name", "namespace_name":
-						traitName := resolveQualifiedName(nodeText(ch, doc.Content), nsInfo)
-						if traitName != "" {
-							edges = append(edges, Symbol{
-								Name:       className,
-								Kind:       SymbolKindTraitUse,
-								ParentName: traitName,
-								Range:      makeRangeFromNode(*ch),
-								FilePath:   doc.Path,
-							})
-						}
-					case "use_list":
-						edges = append(edges, extractTraitAdaptations(ch, className, doc, nsInfo)...)
-					}
-				}
-			}
-			return
-		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
-			walk(n.NamedChild(i))
+		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		if nameNode != nil {
+			info.Namespace = strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
 		}
 	}
-	walk(doc.Tree.RootNode())
+	for i := range namespaceUses {
+		extractUseAliasesFromUseDeclaration(&namespaceUses[i], content, info.Aliases)
+	}
+	return info
+}
+
+// extractTraitUseSymbolsFromDeclaration records `use TraitName;` inside a
+// class-like body as trait_use edges. Adaptations (`as`, `insteadof`) are
+// handled in stage 03c. Anonymous-class uses intentionally produce no edges.
+func extractTraitUseSymbolsFromDeclaration(n *treesitter.Node, doc *Document, nsInfo *NamespaceInfo) []Symbol {
+	var edges []Symbol
+	if n == nil {
+		return edges
+	}
+	className := findEnclosingClassName(n, doc, nsInfo)
+	if className == "" {
+		return edges
+	}
+	for i := uint(0); i < n.NamedChildCount(); i++ {
+		ch := n.NamedChild(i)
+		switch ch.Kind() {
+		case "name", "qualified_name", "namespace_name":
+			traitName := resolveQualifiedName(nodeText(ch, doc.Content), nsInfo)
+			if traitName != "" {
+				edges = append(edges, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitUse,
+					ParentName: traitName,
+					Range:      makeRangeFromNode(*ch),
+					FilePath:   doc.Path,
+				})
+			}
+		case "use_list":
+			edges = append(edges, extractTraitAdaptations(ch, className, doc, nsInfo)...)
+		}
+	}
 	return edges
 }
 
@@ -1418,8 +1475,8 @@ func splitTraitMethod(text string) (string, string) {
 	return "", text
 }
 
-func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
-	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo)
+func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
+	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo, localNS)
 	if symbol == nil {
 		return nil
 	}
@@ -1442,9 +1499,8 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 	return symbol
 }
 
-func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
+func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
 	content := nodeText(&c.Node, doc.Content)
-	localNS := enclosingNamespace(&c.Node, doc)
 
 	switch captureName {
 	case "function_name":
@@ -1718,6 +1774,66 @@ func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, names
 	}
 
 	return name
+}
+
+// namespaceRangeEntry records one named namespace definition's byte range.
+// Entries are kept sorted outer-to-inner so a containment scan reproduces the
+// ancestor walk order without touching parent links per capture.
+type namespaceRangeEntry struct {
+	start uint
+	end   uint
+	name  string
+}
+
+type namespaceRangeIndex []namespaceRangeEntry
+
+// buildNamespaceRangeIndex converts the namespace_control captures collected
+// during the query walk into a bounded per-document lookup. Unnamed (global)
+// namespace definitions are omitted: they never contribute a name segment.
+func buildNamespaceRangeIndex(namespaceDefs []treesitter.Node, content []byte) namespaceRangeIndex {
+	index := make(namespaceRangeIndex, 0, len(namespaceDefs))
+	for i := range namespaceDefs {
+		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+		if name == "" {
+			continue
+		}
+		r := namespaceDefs[i].Range()
+		index = append(index, namespaceRangeEntry{
+			start: r.StartByte,
+			end:   r.EndByte,
+			name:  name,
+		})
+	}
+	sort.Slice(index, func(i, j int) bool {
+		if index[i].start != index[j].start {
+			return index[i].start < index[j].start
+		}
+		return index[i].end > index[j].end
+	})
+	return index
+}
+
+// enclosing returns the concatenated outer-to-inner namespace of every
+// containing definition, matching enclosingNamespace's ancestor walk.
+func (index namespaceRangeIndex) enclosing(node *treesitter.Node) string {
+	if node == nil || len(index) == 0 {
+		return ""
+	}
+	r := node.Range()
+	var parts []string
+	for i := range index {
+		if index[i].start <= r.StartByte && r.EndByte <= index[i].end {
+			parts = append(parts, index[i].name)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\\")
 }
 
 func enclosingNamespace(node *treesitter.Node, doc *Document) string {

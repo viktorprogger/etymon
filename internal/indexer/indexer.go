@@ -34,6 +34,7 @@ type Indexer struct {
 	profile           bool
 	profileStats      profilingStats
 	batchMu           sync.Mutex
+	flushMu           sync.Mutex
 	batchFiles        []store.FileSymbols
 	batchSize         int
 	startupProgressCb ProgressCallback
@@ -57,13 +58,27 @@ type Indexer struct {
 	schedulerOnce sync.Once
 	pass2Wg       sync.WaitGroup
 	initialIdle   <-chan struct{}
-	pass1Cache    *pass1ResultCache
+	// initialDone is closed once initial indexing has fully finished: Pass 2
+	// is idle and the complete secondary index set has been restored.
+	initialDone chan struct{}
+	pass1Cache  *pass1ResultCache
 
 	statChan          chan fileWithStat
 	filesToIndexChan  chan fileToIndex
 	indexingReady     chan struct{}
 	indexingReadyOnce sync.Once
 	indexesDropped    atomic.Bool
+	// indexRecreateMu serializes full index recreation so a caller never
+	// returns while another caller is still creating the indexes. indexesDropped
+	// stays true until the full set was created successfully, including while
+	// only the partial initial-Pass-2 index state exists.
+	indexRecreateMu sync.Mutex
+	// bulkLookup is the immutable lookup snapshot for initial bulk Pass 2.
+	// It is nil outside the initial pass, falling back to SQL lookups.
+	bulkLookup atomic.Pointer[store.SnapshotLookup]
+	// bulkUsages coalesces usage writes of initial bulk Pass 2 tasks. Other
+	// paths bypass it and write through Storage.ReplaceFileUsages directly.
+	bulkUsages *bulkUsageBatcher
 
 	filesScanned  int64
 	filesUpToDate int64
@@ -307,10 +322,16 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		stubPaths:         append([]string(nil), config.StubPaths...),
 		perFileIndexLog:   parsePerFileIndexLogEnabled(),
 		pass1Cache:        newPass1ResultCache(pass1CacheLimit),
+		bulkUsages:        newBulkUsageBatcher(storage.ReplaceFilesUsages),
 	}, nil
 }
 
 func (i *Indexer) flushBatch() error {
+	// Serialize flushes so a concurrent Stop cannot observe an empty buffer
+	// while an earlier flush is still committing it.
+	i.flushMu.Lock()
+	defer i.flushMu.Unlock()
+
 	var batch []store.FileSymbols
 
 	i.batchMu.Lock()
@@ -351,17 +372,23 @@ func (i *Indexer) addToBatch(file store.FileSymbols) error {
 	return err
 }
 
-// recreateIndexesIfDropped restores secondary indexes after a bulk Pass 1.
-// It must run before Pass 2 queries rely on lookup indexes, and is safe to
-// call from both the startup finisher and Stop.
+// recreateIndexesIfDropped restores the full secondary index set after a bulk
+// phase dropped it. Callers are serialized, so returning from this function
+// means the full set is present (unless creation failed, in which case
+// indexesDropped stays true and the next caller retries). It is safe to call
+// from the startup finisher, Pass 2 workers and Stop.
 func (i *Indexer) recreateIndexesIfDropped() {
-	if !i.indexesDropped.CompareAndSwap(true, false) {
+	i.indexRecreateMu.Lock()
+	defer i.indexRecreateMu.Unlock()
+
+	if !i.indexesDropped.Load() {
 		return
 	}
 	if err := i.storage.CreateIndexes(); err != nil {
 		logger.Warn("failed to recreate indexes", "error", err)
-		i.indexesDropped.Store(true)
+		return
 	}
+	i.indexesDropped.Store(false)
 }
 
 // Start launches the initial scan and indexing workers. It is non-blocking.
@@ -388,6 +415,8 @@ func (i *Indexer) Start() error {
 	i.indexingReady = make(chan struct{})
 	i.indexingReadyOnce = sync.Once{}
 	i.indexesDropped.Store(false)
+	i.bulkLookup.Store(nil)
+	i.initialDone = make(chan struct{})
 
 	atomic.StoreInt64(&i.filesScanned, 0)
 	atomic.StoreInt64(&i.filesUpToDate, 0)
@@ -395,6 +424,7 @@ func (i *Indexer) Start() error {
 	atomic.StoreInt64(&i.filesIndexed, 0)
 
 	scheduler := i.ensureScheduler()
+	scheduler.holdPass2UntilSealed()
 	i.initialIdle = scheduler.idle()
 
 	for w := 0; w < i.workers; w++ {
@@ -414,9 +444,37 @@ func (i *Indexer) Start() error {
 		i.scanWg.Wait()
 		i.checkWg.Wait()
 		i.wg.Wait()
-		i.recreateIndexesIfDropped()
+		// Pass 2 is held until the last Pass 1 batch is durable and the lookup
+		// indexes are back, so it never observes a partially persisted file set.
+		if err := i.flushBatch(); err != nil {
+			logger.Error("failed to flush final pass 1 batch", "error", err)
+		}
+		// Build the immutable bulk lookup before sealPass1 releases initial
+		// Pass 2. While the snapshot is usable, only idx_usages_file is needed
+		// for the per-file usage replacement; every other lookup is served by
+		// the snapshot. If the snapshot cannot be built, restore the full index
+		// set first so the SQL fallback has all its lookup indexes.
+		snapshot, snapErr := store.NewSnapshotLookup(i.storage)
+		if snapErr != nil {
+			logger.Warn("failed to build snapshot lookup; falling back to SQL", "error", snapErr)
+			i.recreateIndexesIfDropped()
+		} else {
+			if i.indexesDropped.Load() {
+				if err := i.storage.CreateUsageFileIndex(); err != nil {
+					logger.Warn("failed to create partial initial-pass index; restoring full indexes", "error", err)
+					i.recreateIndexesIfDropped()
+				}
+			}
+			i.bulkLookup.Store(snapshot)
+		}
 		i.scheduler.sealPass1()
 		<-i.initialIdle
+		i.bulkLookup.Store(nil)
+		// Pass 2 is idle: restore the full index set before signalling
+		// readiness so later SQL lookups (and the final invariants) never
+		// observe the partial state.
+		i.recreateIndexesIfDropped()
+		close(i.initialDone)
 		logger.Info("initial indexing complete, releasing memory to OS")
 		debug.FreeOSMemory()
 		store.ReleaseMemory()
@@ -434,6 +492,11 @@ func (i *Indexer) WaitForReady() {
 	i.wg.Wait()
 	if i.initialIdle != nil {
 		<-i.initialIdle
+	}
+	// Initial indexing may still be restoring the full index set after Pass 2
+	// became idle; do not report readiness before that finished.
+	if i.initialDone != nil {
+		<-i.initialDone
 	}
 }
 
@@ -552,6 +615,13 @@ func (i *Indexer) Stop() {
 	// new Pass 2 executors while they are being stopped below.
 	i.reindexMu.Lock()
 	defer i.reindexMu.Unlock()
+
+	// Persist the final partial Pass 1 batch before releasing Pass 2: the
+	// scheduler close below lets queued Pass 2 work run, and it must not miss
+	// symbols that are still buffered. The later flush is a defensive no-op.
+	if err := i.flushBatch(); err != nil {
+		logger.Error("failed to flush final batch", "error", err)
+	}
 
 	// Release scheduler waiters and stop Pass 2 executors. ReindexFile callers
 	// holding the read lock above are waiting on scheduler completion, so they
@@ -957,7 +1027,9 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 		entry.content = content
 		entry.symbols = symbols
 		entry.phpdocSymbols = phpdocSymbols
+		entry.namespaceInfo = analysis.CachedNamespaceInfo(doc)
 		entry.hasPayload = true
+		entry.hasUsages = containsUsageSymbol(symbols) || containsUsageSymbol(phpdocSymbols)
 	}
 	i.pass1Cache.put(filePath, entry)
 	return &pass1Outcome{declared: declared, deps: deps, mtimeNs: mtimeNs, size: size}, nil
@@ -1036,11 +1108,102 @@ func (i *Indexer) ReindexFileContent(filePath string, content []byte) error {
 	return i.schedulePass2(filePath, outcome, content, true)
 }
 
+// fileUsageWriter persists one file's resolved usage rows. It is either the
+// storage's direct per-file replace or the initial bulk batcher.
+type fileUsageWriter func(filePath string, symbols []analysis.Symbol) error
+
+// bulkUsageRequest is one file's pending usage replacement. result receives
+// the outcome of the ReplaceFilesUsages transaction that contained it.
+type bulkUsageRequest struct {
+	file   store.FileUsages
+	result chan error
+}
+
+// bulkUsageBatcher coalesces concurrent initial bulk Pass 2 usage writes into
+// shared ReplaceFilesUsages transactions. It is safe for concurrent use.
+//
+// Draining is synchronous and group-led: the submitter that starts a batch
+// becomes its leader, writes every pending request, delivers the shared result
+// to all requesters, and repeats while requests accumulated during the commit
+// remain. Non-leaders block on their own result channel, so each worker holds
+// at most one request and the pending set is bounded by the worker count.
+type bulkUsageBatcher struct {
+	mu       sync.Mutex
+	pending  []*bulkUsageRequest
+	draining bool
+	write    func([]store.FileUsages) error
+}
+
+func newBulkUsageBatcher(write func([]store.FileUsages) error) *bulkUsageBatcher {
+	return &bulkUsageBatcher{write: write}
+}
+
+// replace appends one file's usage rows and waits until a batch containing it
+// has been written, returning that transaction's shared error.
+func (b *bulkUsageBatcher) replace(filePath string, symbols []analysis.Symbol) error {
+	req := &bulkUsageRequest{
+		file:   store.FileUsages{FilePath: filePath, Symbols: symbols},
+		result: make(chan error, 1),
+	}
+
+	b.mu.Lock()
+	b.pending = append(b.pending, req)
+	leader := !b.draining
+	if leader {
+		b.draining = true
+	}
+	b.mu.Unlock()
+
+	if leader {
+		b.drain()
+	}
+	return <-req.result
+}
+
+// drain writes pending requests until none remain. New requests that arrive
+// while a transaction is committing are picked up by the next iteration, so no
+// request can be stranded after the leader stops.
+func (b *bulkUsageBatcher) drain() {
+	for {
+		b.mu.Lock()
+		batch := b.pending
+		b.pending = nil
+		if len(batch) == 0 {
+			b.draining = false
+			b.mu.Unlock()
+			return
+		}
+		b.mu.Unlock()
+
+		files := make([]store.FileUsages, len(batch))
+		for idx, req := range batch {
+			files[idx] = req.file
+		}
+		err := b.write(files)
+		// Release the batch's references to cached Pass 1 payloads as soon as
+		// the write returns; requesters are released right after.
+		for idx := range files {
+			files[idx].Symbols = nil
+		}
+		for _, req := range batch {
+			req.file.Symbols = nil
+			req.result <- err
+		}
+	}
+}
+
 // resolveFileUsages runs Pass 2 for one file against the current index
 // snapshot: reuse the content and extracted symbols captured during Pass 1
 // when they still match, resolve receivers across files, and replace the
 // file's usage rows transactionally. A failure leaves the old rows intact.
-func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent bool) error {
+func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent bool, lookup analysis.TypeLookup) error {
+	return i.resolveFileUsagesWithWriter(filePath, content, hasContent, lookup, i.storage.ReplaceFileUsages)
+}
+
+// resolveFileUsagesWithWriter is resolveFileUsages with an explicit usage
+// writer, so the initial bulk pass can batch the write while incremental paths
+// keep writing directly.
+func (i *Indexer) resolveFileUsagesWithWriter(filePath string, content []byte, hasContent bool, lookup analysis.TypeLookup, write fileUsageWriter) error {
 	if i.ignoreFilePath(filePath) {
 		return nil
 	}
@@ -1054,6 +1217,17 @@ func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent 
 			info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size {
 			useCached = false
 		}
+	}
+
+	// A cached payload without any usage symbol cannot produce usage rows, so
+	// skip the read/parse/extract/resolve work but still replace the file's
+	// usages with an empty list to delete stale rows. The symbol scan keeps the
+	// shortcut sound for entries that did not record hasUsages.
+	if useCached && !entry.hasUsages && !containsUsageSymbol(entry.symbols) && !containsUsageSymbol(entry.phpdocSymbols) {
+		if err := write(filePath, nil); err != nil {
+			return fmt.Errorf("failed to replace usages: %w", err)
+		}
+		return nil
 	}
 
 	if useCached && !hasContent {
@@ -1081,9 +1255,11 @@ func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent 
 
 	var symbols []analysis.Symbol
 	var phpdocSymbols []analysis.Symbol
+	var cachedNamespaceInfo *analysis.NamespaceInfo
 	if useCached {
 		symbols = entry.symbols
 		phpdocSymbols = entry.phpdocSymbols
+		cachedNamespaceInfo = entry.namespaceInfo
 	} else {
 		symbols, err = analysis.ExtractSymbols(doc)
 		if err != nil {
@@ -1091,7 +1267,7 @@ func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent 
 		}
 		phpdocSymbols = analysis.ExtractPhpDocUsageSymbols(doc)
 	}
-	symbols = analysis.ResolveUsageTypes(doc, symbols, store.NewLookup(i.storage))
+	symbols = analysis.ResolveUsageTypesWithNamespaceInfo(doc, symbols, lookup, cachedNamespaceInfo)
 	allSymbols := make([]analysis.Symbol, 0, len(symbols)+len(phpdocSymbols))
 	allSymbols = append(allSymbols, symbols...)
 	for _, s := range phpdocSymbols {
@@ -1099,7 +1275,7 @@ func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent 
 		allSymbols = append(allSymbols, s)
 	}
 
-	if err := i.storage.ReplaceFileUsages(filePath, allSymbols); err != nil {
+	if err := write(filePath, allSymbols); err != nil {
 		return fmt.Errorf("failed to replace usages: %w", err)
 	}
 	return nil
@@ -1513,9 +1689,22 @@ type pass1CacheEntry struct {
 	mtimeNs       int64
 	size          int64
 	hasPayload    bool
+	hasUsages     bool
 	content       []byte
 	symbols       []analysis.Symbol
 	phpdocSymbols []analysis.Symbol
+	namespaceInfo *analysis.NamespaceInfo
+}
+
+// containsUsageSymbol reports whether symbols include a usage that Pass 2 must
+// resolve and persist.
+func containsUsageSymbol(symbols []analysis.Symbol) bool {
+	for idx := range symbols {
+		if symbols[idx].Kind == analysis.SymbolKindUsage {
+			return true
+		}
+	}
+	return false
 }
 
 // pass1ResultCache is a bounded FIFO of Pass 1 file states. Eviction only
@@ -1563,9 +1752,11 @@ func (c *pass1ResultCache) clearPayload(path string) {
 		return
 	}
 	entry.hasPayload = false
+	entry.hasUsages = false
 	entry.content = nil
 	entry.symbols = nil
 	entry.phpdocSymbols = nil
+	entry.namespaceInfo = nil
 	c.entries[path] = entry
 }
 
@@ -1599,8 +1790,9 @@ func (i *Indexer) ensureScheduler() *passScheduler {
 }
 
 // indexPass1 indexes one file and registers its Pass 1 completion with the
-// scheduler. The batch is flushed first: Pass 2 readers must never miss a
-// symbol that is still in memory.
+// scheduler. During initial indexing Pass 2 is held until sealPass1, so the
+// batch does not have to be flushed per file; addToBatch still flushes at
+// batchSize and Start flushes the final partial batch before releasing Pass 2.
 func (i *Indexer) indexPass1(f fileToIndex) {
 	passStart := time.Now()
 	defer func() { atomic.AddInt64(&i.profileStats.pass1Ns, time.Since(passStart).Nanoseconds()) }()
@@ -1610,10 +1802,6 @@ func (i *Indexer) indexPass1(f fileToIndex) {
 		return
 	}
 	if outcome == nil {
-		return
-	}
-	if err := i.flushBatch(); err != nil {
-		logger.Error("failed to flush pass 1 batch", "path", f.path, "error", err)
 		return
 	}
 	if f.origin == "stub" {
@@ -1636,7 +1824,7 @@ func (i *Indexer) schedulePass2(filePath string, outcome *pass1Outcome, content 
 		// Without an initial scan there is no Pass 1 stream to wait on, so
 		// resolving directly preserves single-file ReindexFile semantics.
 		defer i.pass1Cache.clearPayload(filePath)
-		return i.resolveFileUsages(filePath, content, hasContent)
+		return i.resolveFileUsages(filePath, content, hasContent, store.NewLookup(i.storage))
 	}
 	done := i.ensureScheduler().register(filePath, outcome.declared, outcome.deps, content, hasContent)
 	select {
@@ -1679,6 +1867,11 @@ func (i *Indexer) runPass2Task(task *pass2Task) {
 			atomic.AddInt64(&i.profileStats.cacheHits, 1)
 			if info, err := os.Stat(task.file); err == nil &&
 				(info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size) {
+				// The file changed after the bulk snapshot was built: restore
+				// the full index set before unpublishing the snapshot so the
+				// remaining SQL lookups never run without their indexes.
+				i.recreateIndexesIfDropped()
+				i.bulkLookup.Store(nil)
 				outcome, err := i.indexFile(task.file)
 				if err == nil {
 					if err := i.flushBatch(); err != nil {
@@ -1697,9 +1890,23 @@ func (i *Indexer) runPass2Task(task *pass2Task) {
 		}
 	}
 
+	lookup := analysis.TypeLookup(store.NewLookup(i.storage))
+	if task.bulk {
+		if snapshot := i.bulkLookup.Load(); snapshot != nil {
+			lookup = snapshot
+		}
+	}
+
+	writeUsages := fileUsageWriter(i.storage.ReplaceFileUsages)
+	// Only the initial bulk pass coalesces writes; incremental and direct
+	// resolution keep the immediate per-file transaction.
+	if task.bulk && i.bulkUsages != nil {
+		writeUsages = i.bulkUsages.replace
+	}
+
 	var err error
 	for attempt := 1; attempt <= pass2MaxAttempts; attempt++ {
-		err = i.resolveFileUsages(task.file, task.content, task.hasContent)
+		err = i.resolveFileUsagesWithWriter(task.file, task.content, task.hasContent, lookup, writeUsages)
 		if err == nil {
 			return
 		}

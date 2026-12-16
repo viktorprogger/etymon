@@ -116,7 +116,15 @@ func ResolveLocalUsageTypes(doc *Document, symbols []Symbol) []Symbol {
 // from lookup when a declaration is not in the current document. Unresolved or
 // ambiguous usages keep their existing name.
 func ResolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) []Symbol {
-	_, out := resolveUsageTypes(doc, symbols, lookup)
+	return ResolveUsageTypesWithNamespaceInfo(doc, symbols, lookup, nil)
+}
+
+// ResolveUsageTypesWithNamespaceInfo is ResolveUsageTypes with an explicitly
+// supplied namespace/alias context. The info is treated as read-only; a nil
+// value falls back to the document's own context. This lets Pass 2 reuse the
+// immutable NamespaceInfo captured during Pass 1 without rescanning the tree.
+func ResolveUsageTypesWithNamespaceInfo(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo) []Symbol {
+	_, out := resolveUsageTypesWithNamespace(doc, symbols, lookup, nsInfo)
 	return out
 }
 
@@ -124,13 +132,20 @@ func ResolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) []Sym
 // together with the rewritten symbols, so callers can inspect inferred types
 // and collected dependencies.
 func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*localResolver, []Symbol) {
+	return resolveUsageTypesWithNamespace(doc, symbols, lookup, nil)
+}
+
+func resolveUsageTypesWithNamespace(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo) (*localResolver, []Symbol) {
 	if doc == nil || doc.Tree == nil {
 		return nil, symbols
+	}
+	if nsInfo == nil {
+		nsInfo = buildNamespaceInfoFromDoc(doc)
 	}
 
 	r := &localResolver{
 		doc:               doc,
-		ns:                buildNamespaceInfoFromDoc(doc),
+		ns:                nsInfo,
 		env:               ScopeTypes{},
 		methods:           make(map[string]methodSignature),
 		properties:        make(map[string]Type),

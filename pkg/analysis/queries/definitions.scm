@@ -1,3 +1,9 @@
+; Control captures: namespace/use discovery and trait-use edges are handled
+; during the same query walk instead of a separate full-tree traversal.
+(namespace_definition) @namespace_control
+(namespace_use_declaration) @namespace_use_control
+(use_declaration) @trait_use_control
+
 ; Find class declarations
 (class_declaration
   name: (name) @class_name

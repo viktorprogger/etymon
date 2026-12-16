@@ -12,7 +12,10 @@ type pass2Task struct {
 	generation int
 	content    []byte
 	hasContent bool
-	done       chan struct{}
+	// bulk marks a task registered while initial Pass 2 was held, i.e. part
+	// of the initial bulk pass that may read the immutable snapshot.
+	bulk bool
+	done chan struct{}
 }
 
 // filePass is the scheduler state of one registered file.
@@ -24,9 +27,12 @@ type filePass struct {
 	pending     int
 	pass2Queued bool
 	pass2Done   bool
-	done        chan struct{}
-	content     []byte
-	hasContent  bool
+	// bulk is captured at registration time from holdPass2, so only files
+	// registered during the initial held Pass 1 are marked bulk.
+	bulk       bool
+	done       chan struct{}
+	content    []byte
+	hasContent bool
 }
 
 // passScheduler orders Pass 2 behind the Pass 1 completion of every direct and
@@ -50,6 +56,7 @@ type passScheduler struct {
 	generations map[string]int
 	pending     int
 	pass1Sealed bool
+	holdPass2   bool
 	closed      bool
 	idleCh      chan struct{}
 	idleClosed  bool
@@ -202,6 +209,7 @@ func (s *passScheduler) register(file string, declared, deps []string, content [
 		generation: gen,
 		deps:       setOf(deps),
 		declared:   setOf(declared),
+		bulk:       s.holdPass2,
 		done:       make(chan struct{}),
 		content:    content,
 		hasContent: hasContent,
@@ -209,18 +217,26 @@ func (s *passScheduler) register(file string, declared, deps []string, content [
 	s.files[file] = f
 	s.registered++
 
-	s.expandLocked(f.deps)
-	if !s.pass1Sealed {
-		for dep := range f.deps {
-			if _, own := f.declared[dep]; own || s.isCompletedLocked(dep) {
-				continue
+	if !s.holdPass2 {
+		s.expandLocked(f.deps)
+		if !s.pass1Sealed {
+			for dep := range f.deps {
+				if _, own := f.declared[dep]; own || s.isCompletedLocked(dep) {
+					continue
+				}
+				f.pending++
+				s.addWaiterLocked(dep, file)
 			}
-			f.pending++
-			s.addWaiterLocked(dep, file)
 		}
 	}
 
 	for _, name := range declared {
+		if s.holdPass2 {
+			// While Pass 2 is held nothing can be enqueued, so the closure
+			// cannot create waiters; keep the completed-name invariant only.
+			s.completeLocked(name, nil)
+			continue
+		}
 		s.completeLocked(name, f.deps)
 	}
 
@@ -238,6 +254,15 @@ func (s *passScheduler) registerStub(file string, declared []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
+		return
+	}
+	if s.holdPass2 {
+		// Held Pass 2 cannot run, so stub usages are never resolved and the
+		// declared closure is not needed for waiters.
+		for _, name := range declared {
+			s.completeLocked(name, nil)
+		}
+		s.updateIdleLocked()
 		return
 	}
 	closure := setOf(declared)
@@ -288,7 +313,7 @@ func (s *passScheduler) completeLocked(name string, closure map[string]struct{})
 }
 
 func (s *passScheduler) enqueueLocked(f *filePass) {
-	if f.pass2Done || f.pass2Queued {
+	if s.holdPass2 || f.pass2Done || f.pass2Queued {
 		return
 	}
 	f.pass2Queued = true
@@ -297,6 +322,7 @@ func (s *passScheduler) enqueueLocked(f *filePass) {
 		generation: f.generation,
 		content:    f.content,
 		hasContent: f.hasContent,
+		bulk:       f.bulk,
 		done:       f.done,
 	})
 	s.enqueued++
@@ -334,6 +360,15 @@ func (s *passScheduler) completePass2(file string, generation int) {
 	s.updateIdleLocked()
 }
 
+// holdPass2UntilSealed holds enqueueing new Pass 2 tasks until sealPass1
+// releases them. Files that become ready while held stay pending; sealing
+// enqueues every file whose dependencies are resolved.
+func (s *passScheduler) holdPass2UntilSealed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.holdPass2 = true
+}
+
 // sealPass1 declares that no further Pass 1 work will arrive: dependencies that
 // are still incomplete (vendor or missing classes) can never complete, so they
 // are treated as satisfied to avoid waiting forever.
@@ -352,6 +387,14 @@ func (s *passScheduler) sealPass1() {
 			break
 		}
 		s.completeLocked(dep, nil)
+	}
+	// Release the hold only after missing dependencies and cycles have been
+	// resolved, so every file that is ready now is enqueued exactly once.
+	s.holdPass2 = false
+	for _, f := range s.files {
+		if !f.pass2Done && !f.pass2Queued && f.pending == 0 {
+			s.enqueueLocked(f)
+		}
 	}
 	s.updateIdleLocked()
 }

@@ -35,6 +35,11 @@ type FileSymbols struct {
 	OriginRoot string
 }
 
+type FileUsages struct {
+	FilePath string
+	Symbols  []analysis.Symbol
+}
+
 type FileCheckInfo struct {
 	FilePath   string
 	MtimeNs    int64
@@ -406,7 +411,7 @@ func signaturesEqual(a, b map[string]Signature) bool {
 
 // ReindexFiles replaces the stored state of the given files.
 func (s *Storage) ReindexFiles(files []FileSymbols) error {
-	_, err := s.ReindexFilesWithDeltas(files)
+	_, err := s.reindexFiles(files, false)
 	return err
 }
 
@@ -414,6 +419,15 @@ func (s *Storage) ReindexFiles(files []FileSymbols) error {
 // returns the declaration-level delta of each one, computed inside the same
 // transaction as the replacement.
 func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, error) {
+	return s.reindexFiles(files, true)
+}
+
+// reindexFiles replaces the stored state of files in one transaction. Old
+// signature/dependency state is read, and old rows are deleted, only for paths
+// that already have a file_state row: the transactional invariant is that no
+// other rows exist for a path without file_state. withDeltas controls the
+// old-signature computation needed for FileDelta.
+func (s *Storage) reindexFiles(files []FileSymbols, withDeltas bool) ([]FileDelta, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
@@ -441,48 +455,8 @@ func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, erro
 		}
 		placeholders := strings.Repeat("?,", len(filePaths)-1) + "?"
 
-		sigRows, err := tx.Query(
-			"SELECT file_path, name, kind, return_type, declared_type, template_params, template_args, param_types FROM symbols WHERE file_path IN ("+placeholders+")", //nolint:gosec // SQL uses internal constants, not user input
-			args...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query old signatures: %w", err)
-		}
-		for sigRows.Next() {
-			var path string
-			var sig Signature
-			if err := sigRows.Scan(&path, &sig.Name, &sig.Kind, &sig.ReturnType, &sig.DeclaredType, &sig.TemplateParams, &sig.TemplateArgs, &sig.ParamTypes); err != nil {
-				sigRows.Close()
-				return nil, fmt.Errorf("failed to scan old signature: %w", err)
-			}
-			if oldSignatures[path] == nil {
-				oldSignatures[path] = make(map[string]Signature)
-			}
-			oldSignatures[path][signatureKey(sig)] = sig
-		}
-		sigRows.Close()
-		if err := sigRows.Err(); err != nil {
-			return nil, fmt.Errorf("error iterating old signatures: %w", err)
-		}
-
-		depRows, err := tx.Query(
-			"SELECT file_path, dep_fqcn FROM file_deps WHERE file_path IN ("+placeholders+")", //nolint:gosec // SQL uses internal constants, not user input
-			args...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query old dependencies: %w", err)
-		}
-		for depRows.Next() {
-			var path, dep string
-			if err := depRows.Scan(&path, &dep); err != nil {
-				depRows.Close()
-				return nil, fmt.Errorf("failed to scan old dependency: %w", err)
-			}
-			oldDeps[path] = append(oldDeps[path], dep)
-		}
-		depRows.Close()
-		if err := depRows.Err(); err != nil {
-			return nil, fmt.Errorf("error iterating old dependencies: %w", err)
-		}
-
+		// Determine which input paths already have stored state. Everything
+		// below that touches old rows is restricted to those paths.
 		stateRows, err := tx.Query(
 			"SELECT file_path FROM file_state WHERE file_path IN ("+placeholders+")", //nolint:gosec // SQL uses internal constants, not user input
 			args...)
@@ -502,59 +476,126 @@ func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, erro
 			return nil, fmt.Errorf("error iterating old file state: %w", err)
 		}
 
-		// Query class/interface names before deleting symbols, so we can clean
-		// inheritance and implementations tables (which have no file_path column).
-		classRows, err := tx.Query(
-			"SELECT name FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?) AND kind IN ('class', 'interface', 'trait', 'enum')", //nolint:gosec // SQL uses internal constants, not user input
-			args...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query class names for reindex: %w", err)
-		}
-		var classNames []any
-		for classRows.Next() {
-			var name string
-			if err := classRows.Scan(&name); err != nil {
-				classRows.Close()
-				return nil, fmt.Errorf("failed to scan class name: %w", err)
+		existingPaths := make([]string, 0, len(existed))
+		seenPaths := make(map[string]struct{}, len(existed))
+		for _, path := range filePaths {
+			if !existed[path] {
+				continue
 			}
-			classNames = append(classNames, name)
+			if _, ok := seenPaths[path]; ok {
+				continue
+			}
+			seenPaths[path] = struct{}{}
+			existingPaths = append(existingPaths, path)
 		}
-		classRows.Close()
-		if err := classRows.Err(); err != nil {
-			return nil, fmt.Errorf("error iterating class names: %w", err)
+		existingArgs := make([]any, len(existingPaths))
+		for i, path := range existingPaths {
+			existingArgs[i] = path
+		}
+		existingPlaceholders := ""
+		if len(existingPaths) > 0 {
+			existingPlaceholders = strings.Repeat("?,", len(existingPaths)-1) + "?"
 		}
 
-		if len(classNames) > 0 {
-			if _, err := tx.Exec(
-				"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
-				classNames...); err != nil {
-				return nil, fmt.Errorf("failed to delete from inheritance: %w", err)
+		if withDeltas && len(existingPaths) > 0 {
+			sigRows, err := tx.Query(
+				"SELECT file_path, name, kind, return_type, declared_type, template_params, template_args, param_types FROM symbols WHERE file_path IN ("+existingPlaceholders+")", //nolint:gosec // SQL uses internal constants, not user input
+				existingArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to query old signatures: %w", err)
 			}
-			if _, err := tx.Exec(
-				"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
-				classNames...); err != nil {
-				return nil, fmt.Errorf("failed to delete from implementations: %w", err)
+			for sigRows.Next() {
+				var path string
+				var sig Signature
+				if err := sigRows.Scan(&path, &sig.Name, &sig.Kind, &sig.ReturnType, &sig.DeclaredType, &sig.TemplateParams, &sig.TemplateArgs, &sig.ParamTypes); err != nil {
+					sigRows.Close()
+					return nil, fmt.Errorf("failed to scan old signature: %w", err)
+				}
+				if oldSignatures[path] == nil {
+					oldSignatures[path] = make(map[string]Signature)
+				}
+				oldSignatures[path][signatureKey(sig)] = sig
 			}
-			if _, err := tx.Exec(
-				"DELETE FROM trait_uses WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
-				classNames...); err != nil {
-				return nil, fmt.Errorf("failed to delete from trait_uses: %w", err)
+			sigRows.Close()
+			if err := sigRows.Err(); err != nil {
+				return nil, fmt.Errorf("error iterating old signatures: %w", err)
 			}
-			if _, err := tx.Exec(
-				"DELETE FROM trait_aliases WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
-				classNames...); err != nil {
-				return nil, fmt.Errorf("failed to delete from trait_aliases: %w", err)
+
+			depRows, err := tx.Query(
+				"SELECT file_path, dep_fqcn FROM file_deps WHERE file_path IN ("+existingPlaceholders+")", //nolint:gosec // SQL uses internal constants, not user input
+				existingArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to query old dependencies: %w", err)
+			}
+			for depRows.Next() {
+				var path, dep string
+				if err := depRows.Scan(&path, &dep); err != nil {
+					depRows.Close()
+					return nil, fmt.Errorf("failed to scan old dependency: %w", err)
+				}
+				oldDeps[path] = append(oldDeps[path], dep)
+			}
+			depRows.Close()
+			if err := depRows.Err(); err != nil {
+				return nil, fmt.Errorf("error iterating old dependencies: %w", err)
 			}
 		}
 
-		if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-			return nil, err
-		}
-		if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-			return nil, err
-		}
-		if _, err := tx.Exec("DELETE FROM file_deps WHERE file_path IN ("+strings.Repeat("?,", len(filePaths)-1)+"?)", args...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-			return nil, err
+		if len(existingPaths) > 0 {
+			// Query class/interface names before deleting symbols, so we can clean
+			// inheritance and implementations tables (which have no file_path column).
+			classRows, err := tx.Query(
+				"SELECT name FROM symbols WHERE file_path IN ("+existingPlaceholders+") AND kind IN ('class', 'interface', 'trait', 'enum')", //nolint:gosec // SQL uses internal constants, not user input
+				existingArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("failed to query class names for reindex: %w", err)
+			}
+			var classNames []any
+			for classRows.Next() {
+				var name string
+				if err := classRows.Scan(&name); err != nil {
+					classRows.Close()
+					return nil, fmt.Errorf("failed to scan class name: %w", err)
+				}
+				classNames = append(classNames, name)
+			}
+			classRows.Close()
+			if err := classRows.Err(); err != nil {
+				return nil, fmt.Errorf("error iterating class names: %w", err)
+			}
+
+			if len(classNames) > 0 {
+				if _, err := tx.Exec(
+					"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from inheritance: %w", err)
+				}
+				if _, err := tx.Exec(
+					"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from implementations: %w", err)
+				}
+				if _, err := tx.Exec(
+					"DELETE FROM trait_uses WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from trait_uses: %w", err)
+				}
+				if _, err := tx.Exec(
+					"DELETE FROM trait_aliases WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
+					classNames...); err != nil {
+					return nil, fmt.Errorf("failed to delete from trait_aliases: %w", err)
+				}
+			}
+
+			if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+				return nil, err
+			}
+			if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+				return nil, err
+			}
+			if _, err := tx.Exec("DELETE FROM file_deps WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
+				return nil, err
+			}
 		}
 	}
 
@@ -563,7 +604,7 @@ func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, erro
 	}
 
 	if len(files) > 0 {
-		valueArgs := make([]any, 0, len(files)*3)
+		valueArgs := make([]any, 0, len(files)*5)
 		depArgs := make([]any, 0, len(files)*2)
 		for _, f := range files {
 			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size, normalizedOrigin(f.Origin), f.OriginRoot)
@@ -582,20 +623,23 @@ func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, erro
 		}
 	}
 
-	deltas := make([]FileDelta, 0, len(files))
-	for _, f := range files {
-		old := oldSignatures[f.FilePath]
-		if old == nil {
-			old = map[string]Signature{}
+	var deltas []FileDelta
+	if withDeltas {
+		deltas = make([]FileDelta, 0, len(files))
+		for _, f := range files {
+			old := oldSignatures[f.FilePath]
+			if old == nil {
+				old = map[string]Signature{}
+			}
+			newSigs := signaturesFromSymbols(f.Symbols)
+			deltas = append(deltas, FileDelta{
+				FilePath:      f.FilePath,
+				OldSignatures: old,
+				NewSignatures: newSigs,
+				OldDeps:       oldDeps[f.FilePath],
+				BodyChanged:   existed[f.FilePath] && signaturesEqual(old, newSigs),
+			})
 		}
-		newSigs := signaturesFromSymbols(f.Symbols)
-		deltas = append(deltas, FileDelta{
-			FilePath:      f.FilePath,
-			OldSignatures: old,
-			NewSignatures: newSigs,
-			OldDeps:       oldDeps[f.FilePath],
-			BodyChanged:   existed[f.FilePath] && signaturesEqual(old, newSigs),
-		})
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -641,6 +685,16 @@ func (s *Storage) CreateIndexes() error {
 	// Force WAL checkpoint after creating indexes to prevent WAL growth
 	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		logger.Warn("failed to checkpoint WAL after creating indexes", "error", err)
+	}
+	return nil
+}
+
+// CreateUsageFileIndex creates the usage-file lookup index required during the
+// initial bulk Pass 2. It creates only that index and is idempotent. Any storage
+// error is returned.
+func (s *Storage) CreateUsageFileIndex() error {
+	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)"); err != nil {
+		return fmt.Errorf("failed to create idx_usages_file: %w", err)
 	}
 	return nil
 }
@@ -1427,21 +1481,15 @@ func (s *Storage) FilesDependingOnAny(fqcns []string) ([]string, error) {
 	return out, rows.Err()
 }
 
-func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin usage transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+const (
+	usageInsertCols   = 6
+	usageInsertPrefix = "INSERT OR REPLACE INTO usages (symbol_name, file_path, line, col, end_line, end_col) VALUES "
+)
 
-	if _, err := tx.Exec("DELETE FROM usages WHERE file_path = ?", filePath); err != nil {
-		return fmt.Errorf("failed to delete usages: %w", err)
-	}
-
-	const usageCols = 6
-	usageInsertPrefix := "INSERT OR REPLACE INTO usages (symbol_name, file_path, line, col, end_line, end_col) VALUES "
-	var usageArgs []any
-	seen := make(map[string]bool)
+// appendUsageArgs appends the insert arguments for the usage symbols of one
+// file to args. seen carries the per-file dedup state: a symbol is kept only if
+// its name and start/end row/column combination has not been seen yet.
+func appendUsageArgs(args []any, filePath string, symbols []analysis.Symbol, seen map[string]bool) []any {
 	for _, symbol := range symbols {
 		if symbol.Kind != analysis.SymbolKindUsage {
 			continue
@@ -1454,7 +1502,7 @@ func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) 
 			continue
 		}
 		seen[key] = true
-		usageArgs = append(usageArgs,
+		args = append(args,
 			symbol.Name,
 			filePath,
 			symbol.Range.StartPoint.Row+1,
@@ -1463,8 +1511,78 @@ func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) 
 			symbol.Range.EndPoint.Column,
 		)
 	}
+	return args
+}
 
-	if err := execBatchedInsert(tx, usageInsertPrefix, usageCols, usageArgs); err != nil {
+func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin usage transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	if _, err := tx.Exec("DELETE FROM usages WHERE file_path = ?", filePath); err != nil {
+		return fmt.Errorf("failed to delete usages: %w", err)
+	}
+
+	usageArgs := appendUsageArgs(nil, filePath, symbols, make(map[string]bool))
+
+	if err := execBatchedInsert(tx, usageInsertPrefix, usageInsertCols, usageArgs); err != nil {
+		return fmt.Errorf("failed to insert usages: %w", err)
+	}
+
+	return tx.Commit()
+}
+
+// ReplaceFilesUsages atomically replaces the usage rows of multiple files in a
+// single transaction. Duplicate file paths are collapsed so that the last
+// occurrence wins, matching sequential ReplaceFileUsages calls. On any error
+// all changes are rolled back.
+func (s *Storage) ReplaceFilesUsages(files []FileUsages) error {
+	if len(files) == 0 {
+		return nil
+	}
+
+	// Winning entry per path: the last occurrence in input order.
+	lastIndex := make(map[string]int, len(files))
+	for i, file := range files {
+		lastIndex[file.FilePath] = i
+	}
+	winners := make([]FileUsages, 0, len(lastIndex))
+	for i, file := range files {
+		if lastIndex[file.FilePath] == i {
+			winners = append(winners, file)
+		}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin usage transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	const sqliteMaxVariables = 999
+	for start := 0; start < len(winners); start += sqliteMaxVariables {
+		end := start + sqliteMaxVariables
+		if end > len(winners) {
+			end = len(winners)
+		}
+		placeholders := valuesPlaceholders(end-start, 1)
+		query := "DELETE FROM usages WHERE file_path IN (" + placeholders + ")"
+		args := make([]any, 0, end-start)
+		for _, file := range winners[start:end] {
+			args = append(args, file.FilePath)
+		}
+		if _, err := tx.Exec(query, args...); err != nil {
+			return fmt.Errorf("failed to delete usages: %w", err)
+		}
+	}
+
+	var usageArgs []any
+	for _, file := range winners {
+		usageArgs = appendUsageArgs(usageArgs, file.FilePath, file.Symbols, make(map[string]bool))
+	}
+	if err := execBatchedInsert(tx, usageInsertPrefix, usageInsertCols, usageArgs); err != nil {
 		return fmt.Errorf("failed to insert usages: %w", err)
 	}
 

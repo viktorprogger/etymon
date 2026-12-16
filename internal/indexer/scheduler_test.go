@@ -196,3 +196,125 @@ func TestSchedulerCloseReleasesWaiters(t *testing.T) {
 		t.Fatalf("nextTask returned a task after close")
 	}
 }
+
+func TestSchedulerHeldUntilSealReleasesReadyTasks(t *testing.T) {
+	s := newPassScheduler()
+	idle := s.idle()
+	s.holdPass2UntilSealed()
+
+	s.register("A.php", []string{"App\\A"}, []string{"App\\B"}, nil, false)
+	assertReady(t, s)
+
+	s.register("B.php", []string{"App\\B"}, nil, nil, false)
+	assertReady(t, s)
+
+	s.sealPass1()
+	assertReady(t, s, "A.php", "B.php")
+
+	s.completePass2("A.php", 1)
+	s.completePass2("B.php", 1)
+	waitClosed(t, idle)
+}
+
+func TestSchedulerHeldUntilSealReleasesMissingDependency(t *testing.T) {
+	s := newPassScheduler()
+	idle := s.idle()
+	s.holdPass2UntilSealed()
+
+	s.register("A.php", []string{"App\\A"}, []string{"Vendor\\Missing"}, nil, false)
+	assertReady(t, s)
+
+	s.sealPass1()
+	assertReady(t, s, "A.php")
+
+	s.completePass2("A.php", 1)
+	waitClosed(t, idle)
+}
+
+func TestSchedulerHeldDeepCompletedChain(t *testing.T) {
+	s := newPassScheduler()
+	idle := s.idle()
+	s.holdPass2UntilSealed()
+
+	s.register("C.php", []string{"App\\C"}, nil, nil, false)
+	s.register("B.php", []string{"App\\B"}, []string{"App\\C"}, nil, false)
+	s.register("A.php", []string{"App\\A"}, []string{"App\\B"}, nil, false)
+	assertReady(t, s)
+
+	s.sealPass1()
+	assertReady(t, s, "A.php", "B.php", "C.php")
+
+	s.completePass2("A.php", 1)
+	s.completePass2("B.php", 1)
+	s.completePass2("C.php", 1)
+	waitClosed(t, idle)
+}
+
+func TestSchedulerHeldStubDeclaration(t *testing.T) {
+	s := newPassScheduler()
+	idle := s.idle()
+	s.holdPass2UntilSealed()
+
+	s.registerStub("stub.php", []string{"Vendor\\Base"})
+	s.register("A.php", []string{"App\\A"}, []string{"Vendor\\Base"}, nil, false)
+	assertReady(t, s)
+
+	s.sealPass1()
+	assertReady(t, s, "A.php")
+
+	s.completePass2("A.php", 1)
+	waitClosed(t, idle)
+}
+
+func TestSchedulerHeldSupersededGeneration(t *testing.T) {
+	s := newPassScheduler()
+	idle := s.idle()
+	s.holdPass2UntilSealed()
+
+	first := s.register("A.php", []string{"App\\A"}, nil, nil, false)
+	second := s.register("A.php", []string{"App\\A"}, nil, nil, false)
+	waitClosed(t, first)
+
+	s.sealPass1()
+	tasks := drainReady(s)
+	if len(tasks) != 1 || tasks[0].file != "A.php" || tasks[0].generation != 2 {
+		t.Fatalf("ready tasks = %+v, want one A.php generation 2 task", tasks)
+	}
+
+	s.completePass2("A.php", tasks[0].generation)
+	waitClosed(t, second)
+	waitClosed(t, idle)
+}
+
+func TestSchedulerPostSealPassThrough(t *testing.T) {
+	s := newPassScheduler()
+	idle := s.idle()
+
+	s.sealPass1()
+	waitClosed(t, idle)
+
+	s.register("A.php", []string{"App\\A"}, []string{"Vendor\\Missing"}, nil, false)
+	assertReady(t, s, "A.php")
+
+	// Registration after the seal starts a new idle epoch.
+	idle = s.idle()
+	s.completePass2("A.php", 1)
+	waitClosed(t, idle)
+}
+
+func TestSchedulerHeldTransitiveMissingDependency(t *testing.T) {
+	s := newPassScheduler()
+	idle := s.idle()
+	s.holdPass2UntilSealed()
+
+	s.register("B.php", []string{"App\\B"}, []string{"Vendor\\Missing"}, nil, false)
+	s.register("A.php", []string{"App\\A"}, []string{"App\\B"}, nil, false)
+	assertReady(t, s)
+
+	s.sealPass1()
+	assertReady(t, s, "A.php", "B.php")
+
+	s.completePass2("A.php", 1)
+	s.completePass2("B.php", 1)
+	waitClosed(t, idle)
+}
