@@ -60,22 +60,9 @@ type Config struct {
 //
 // Returns an error if the configuration is invalid or required values are missing.
 func New(rootPath string, initOptions map[string]any) (*Config, error) {
-	workspaceRoots := []string{rootPath}
 	multiRootMode := "perFolder"
 
 	if initOptions != nil {
-		if roots, ok := initOptions["workspaceRoots"].([]interface{}); ok {
-			workspaceRoots = make([]string, 0, len(roots))
-			for _, r := range roots {
-				if s, ok := r.(string); ok && s != "" {
-					workspaceRoots = append(workspaceRoots, s)
-				}
-			}
-			if len(workspaceRoots) == 0 {
-				workspaceRoots = []string{rootPath}
-			}
-		}
-
 		if mode, ok := initOptions["multiRootMode"].(string); ok && mode != "" {
 			multiRootMode = mode
 		}
@@ -85,7 +72,7 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 		ServerName:     "php-etymon",
 		ServerVersion:  "1.0.0",
 		RootPath:       rootPath,
-		WorkspaceRoots: workspaceRoots,
+		WorkspaceRoots: []string{rootPath},
 		MultiRootMode:  multiRootMode,
 
 		IndexerWorkers:     parseWorkers(),
