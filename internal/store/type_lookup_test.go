@@ -114,6 +114,35 @@ func TestAncestorGraphAndMemberLookup(t *testing.T) {
 	}
 }
 
+func TestLookupDegradesToUnresolvedOnClosedStorage(t *testing.T) {
+	storage, err := NewStorage(filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+	lookup := NewLookup(storage)
+	if err := storage.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// The analysis contract has no error channel, so a storage failure must
+	// degrade to unresolved instead of panicking or reporting a bogus hit.
+	if _, ok := lookup.MethodReturnType("App\\A", "m"); ok {
+		t.Fatal("MethodReturnType must degrade to unresolved")
+	}
+	if lookup.HasMethod("App\\A", "m") {
+		t.Fatal("HasMethod must degrade to unresolved")
+	}
+	if _, ok := lookup.Ancestors("App\\A"); ok {
+		t.Fatal("Ancestors must degrade to unresolved")
+	}
+	if _, _, ok := lookup.MethodOwner("App\\A", "m"); ok {
+		t.Fatal("MethodOwner must degrade to unresolved")
+	}
+	if params := lookup.TemplateParamsOf("App\\A"); params != nil {
+		t.Fatalf("TemplateParamsOf must degrade to unresolved, got %+v", params)
+	}
+}
+
 func TestAncestorCycleTerminates(t *testing.T) {
 	storage, err := NewStorage(filepath.Join(t.TempDir(), "cycle.db"))
 	if err != nil {

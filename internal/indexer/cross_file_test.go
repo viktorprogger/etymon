@@ -196,6 +196,12 @@ function useIt(A $a) {
 
 	small := run(t, "1")
 	large := run(t, "100")
+	if !containsName(small, "App\\B::run") {
+		t.Fatalf("batch=1 did not resolve the cross-file chain; usages = %v", small)
+	}
+	if !containsName(large, "App\\B::run") {
+		t.Fatalf("batch=100 did not resolve the cross-file chain; usages = %v", large)
+	}
 	if len(small) != len(large) {
 		t.Fatalf("batch size changed usage rows: batch=1 %v, batch=100 %v", small, large)
 	}

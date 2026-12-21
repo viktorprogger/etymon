@@ -1388,14 +1388,31 @@ func extractTraitAdaptations(useList *treesitter.Node, className string, doc *Do
 		}
 		switch clause.Kind() {
 		case "use_instead_of_clause":
-			var target, excludedTrait string
+			var target string
+			var excludedTraits []string
+			// The grammar can wrap the comma-separated excluded traits in an
+			// ERROR node, so descend into errors while collecting names.
+			var collectExcluded func(n *treesitter.Node)
+			collectExcluded = func(n *treesitter.Node) {
+				for j := uint(0); j < n.NamedChildCount(); j++ {
+					ch := n.NamedChild(j)
+					switch ch.Kind() {
+					case "name", "qualified_name", "namespace_name":
+						excludedTraits = append(excludedTraits, nodeText(ch, doc.Content))
+					case "ERROR":
+						collectExcluded(ch)
+					}
+				}
+			}
 			for j := uint(0); j < clause.NamedChildCount(); j++ {
 				ch := clause.NamedChild(j)
 				switch ch.Kind() {
 				case "class_constant_access_expression":
 					target = nodeText(ch, doc.Content)
 				case "name", "qualified_name", "namespace_name":
-					excludedTrait = nodeText(ch, doc.Content)
+					excludedTraits = append(excludedTraits, nodeText(ch, doc.Content))
+				case "ERROR":
+					collectExcluded(ch)
 				}
 			}
 			traitName, methodName := splitTraitMethod(target)
@@ -1413,7 +1430,7 @@ func extractTraitAdaptations(useList *treesitter.Node, className string, doc *Do
 					FilePath:   doc.Path,
 				})
 			}
-			if excludedTrait != "" {
+			for _, excludedTrait := range excludedTraits {
 				out = append(out, Symbol{
 					Name:       className,
 					Kind:       SymbolKindTraitAlias,

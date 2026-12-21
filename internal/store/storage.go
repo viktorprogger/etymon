@@ -23,6 +23,66 @@ type Storage struct {
 	db *sql.DB
 }
 
+// Origin is the provenance of an indexed file. It is persisted as TEXT in
+// file_state.origin; DB values are converted at the storage boundary.
+type Origin string
+
+const (
+	// OriginWorkspace marks a file from a writable workspace root.
+	OriginWorkspace Origin = "workspace"
+	// OriginStub marks a read-only dependency root (stdlib, extension, or
+	// installed package). Stubs exist only so workspace code can resolve
+	// against them; their own positions are never user-facing.
+	OriginStub Origin = "stub"
+)
+
+// ParseOrigin normalizes a persisted origin value. The empty string is the
+// historical default and means workspace.
+func ParseOrigin(origin string) Origin {
+	if origin == "" {
+		return OriginWorkspace
+	}
+	return Origin(origin)
+}
+
+func (o Origin) String() string { return string(o) }
+
+// IsStub reports whether the file is a read-only stub.
+func (o Origin) IsStub() bool { return o == OriginStub }
+
+// IsUserFacing reports whether positions from the file may be surfaced to the
+// user. Stubs are indexed for resolution only, so they are not user-facing.
+func (o Origin) IsUserFacing() bool { return !o.IsStub() }
+
+// StubFilePredicate returns a SQL predicate that is true when filePathColumn
+// belongs to a stub-origin file. It is the single source of the stub boundary
+// in SQL; callers must not write the literal origin value themselves.
+func StubFilePredicate(filePathColumn string) string {
+	return filePathColumn + " IN (SELECT file_path FROM file_state WHERE " + OriginPredicate("origin", OriginStub) + ")"
+}
+
+// UserFacingFilePredicate returns a SQL predicate that is true when
+// filePathColumn belongs to a user-facing (non-stub) file. Files without a
+// file_state row are treated as user-facing.
+func UserFacingFilePredicate(filePathColumn string) string {
+	return filePathColumn + " NOT IN (SELECT file_path FROM file_state WHERE " + OriginPredicate("origin", OriginStub) + ")"
+}
+
+// OriginPredicate returns a SQL predicate comparing an origin column with o.
+// column must be an internal column name, never user input.
+func OriginPredicate(column string, o Origin) string {
+	return column + " = '" + o.String() + "'"
+}
+
+// FileStateInfo is the typed in-memory form of a file_state row.
+type FileStateInfo struct {
+	FilePath   string
+	MtimeNs    int64
+	Size       int64
+	Origin     Origin
+	OriginRoot string
+}
+
 type FileSymbols struct {
 	FilePath string
 	MtimeNs  int64
@@ -30,7 +90,9 @@ type FileSymbols struct {
 	Symbols  []analysis.Symbol
 	// Deps are the names whose declarations can influence Pass 2 for this file.
 	Deps []string
-	// Origin is "workspace" (default) or "stub"; OriginRoot is the stub root.
+	// Origin is the persisted TEXT origin (see Origin/ParseOrigin); OriginRoot
+	// is the stub root. It stays a string at this boundary because the indexer
+	// assigns its own origin strings to it.
 	Origin     string
 	OriginRoot string
 }
@@ -41,18 +103,12 @@ type FileUsages struct {
 }
 
 type FileCheckInfo struct {
-	FilePath   string
-	MtimeNs    int64
-	Size       int64
+	FilePath string
+	MtimeNs  int64
+	Size     int64
+	// Origin is the persisted TEXT origin (see Origin/ParseOrigin).
 	Origin     string
 	OriginRoot string
-}
-
-func normalizedOrigin(origin string) string {
-	if origin == "" {
-		return "workspace"
-	}
-	return origin
 }
 
 // DB returns the underlying database connection
@@ -152,32 +208,35 @@ func NewStorage(dbPath string) (*Storage, error) {
 	}
 
 	storage := &Storage{db: db}
+
+	// The on-disk format version is checked before any schema DDL runs: initSchema
+	// executes CREATE INDEX statements against existing tables, so an old database
+	// must be recreated first instead of being upgraded in place.
+	version, err := storage.getUserVersion()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read database user_version: %w", err)
+	}
+	if version != IndexFormatVersion && (fileExisted || version != 0) {
+		if err := storage.recreateDatabase(dbPath); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := storage.initSchema(); err != nil {
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
 	}
-	if err := storage.ensureIndexFormatVersion(dbPath, fileExisted); err != nil {
-		return nil, err
+	if version != IndexFormatVersion {
+		if err := storage.setUserVersion(IndexFormatVersion); err != nil {
+			return nil, fmt.Errorf("failed to set database user_version: %w", err)
+		}
 	}
 
 	return storage, nil
 }
 
-func (s *Storage) ensureIndexFormatVersion(dbPath string, fileExisted bool) error {
-	version, err := s.getUserVersion()
-	if err != nil {
-		return fmt.Errorf("failed to read database user_version: %w", err)
-	}
-	if version == IndexFormatVersion {
-		return nil
-	}
-
-	if !fileExisted && version == 0 {
-		if err := s.setUserVersion(IndexFormatVersion); err != nil {
-			return fmt.Errorf("failed to set database user_version: %w", err)
-		}
-		return nil
-	}
-
+// recreateDatabase closes the current handle, removes the on-disk database
+// (including WAL/SHM files), and opens a fresh empty one.
+func (s *Storage) recreateDatabase(dbPath string) error {
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("failed to close database: %w", err)
 	}
@@ -200,13 +259,6 @@ func (s *Storage) ensureIndexFormatVersion(dbPath string, fileExisted bool) erro
 	}
 
 	s.db = db
-	if err := s.initSchema(); err != nil {
-		return fmt.Errorf("failed to initialize schema after recreation: %w", err)
-	}
-	if err := s.setUserVersion(IndexFormatVersion); err != nil {
-		return fmt.Errorf("failed to set database user_version after recreation: %w", err)
-	}
-
 	return nil
 }
 
@@ -228,13 +280,7 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 		maxPathsPerQuery = 1
 	}
 
-	type storedState struct {
-		mtimeNs    int64
-		size       int64
-		origin     string
-		originRoot string
-	}
-	stored := make(map[string]storedState, len(files))
+	stored := make(map[string]FileStateInfo, len(files))
 
 	for start := 0; start < len(files); start += maxPathsPerQuery {
 		end := start + maxPathsPerQuery
@@ -257,11 +303,14 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 		}
 		for rows.Next() {
 			var filePath string
-			var st storedState
-			if err := rows.Scan(&filePath, &st.mtimeNs, &st.size, &st.origin, &st.originRoot); err != nil {
+			var origin string
+			var st FileStateInfo
+			if err := rows.Scan(&filePath, &st.MtimeNs, &st.Size, &origin, &st.OriginRoot); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
+			st.FilePath = filePath
+			st.Origin = ParseOrigin(origin)
 			stored[filePath] = st
 		}
 		if err := rows.Err(); err != nil {
@@ -278,8 +327,8 @@ func (s *Storage) BatchCheckFilesUpToDate(files []FileCheckInfo) (map[string]boo
 		if !ok {
 			continue
 		}
-		if st.mtimeNs == f.MtimeNs && st.size == f.Size &&
-			st.origin == normalizedOrigin(f.Origin) && st.originRoot == f.OriginRoot {
+		if st.MtimeNs == f.MtimeNs && st.Size == f.Size &&
+			st.Origin == ParseOrigin(f.Origin) && st.OriginRoot == f.OriginRoot {
 			result[f.FilePath] = true
 		}
 	}
@@ -351,96 +400,50 @@ type Signature struct {
 	ParamTypes     string
 }
 
-// FileDelta describes the declaration-level change of one reindexed file.
-type FileDelta struct {
-	FilePath      string
-	OldSignatures map[string]Signature
-	NewSignatures map[string]Signature
-	OldDeps       []string
-	// BodyChanged is true when an already indexed file was reindexed without
-	// any declaration-level signature change.
-	BodyChanged bool
+// newSignature is the single field-level constructor for a declaration
+// signature. Every builder of Signature goes through it so a new type-bearing
+// field is added in exactly one place.
+func newSignature(name, kind, returnType, declaredType, templateParams, templateArgs, paramTypes string) Signature {
+	return Signature{
+		Name:           name,
+		Kind:           kind,
+		ReturnType:     returnType,
+		DeclaredType:   declaredType,
+		TemplateParams: templateParams,
+		TemplateArgs:   templateArgs,
+		ParamTypes:     paramTypes,
+	}
 }
 
-func signatureKey(sig Signature) string {
-	return sig.Name + "\x00" + sig.Kind
-}
-
-func isDeclarationKind(kind analysis.SymbolKind) bool {
-	switch kind {
-	case analysis.SymbolKindClass, analysis.SymbolKindInterface, analysis.SymbolKindTrait,
-		analysis.SymbolKindEnum, analysis.SymbolKindFunction, analysis.SymbolKindMethod,
-		analysis.SymbolKindProperty:
-		return true
-	}
-	return false
-}
-
-func signaturesFromSymbols(symbols []analysis.Symbol) map[string]Signature {
-	out := make(map[string]Signature)
-	for _, sym := range symbols {
-		if !isDeclarationKind(sym.Kind) {
-			continue
-		}
-		sig := Signature{
-			Name:           sym.Name,
-			Kind:           string(sym.Kind),
-			ReturnType:     sym.ReturnType.String(),
-			DeclaredType:   sym.DeclaredType.String(),
-			TemplateParams: sym.TemplateParams.String(),
-			TemplateArgs:   sym.TemplateArgs,
-			ParamTypes:     sym.ParamTypes,
-		}
-		out[signatureKey(sig)] = sig
-	}
-	return out
-}
-
-func signaturesEqual(a, b map[string]Signature) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for key, sig := range a {
-		other, ok := b[key]
-		if !ok || other != sig {
-			return false
-		}
-	}
-	return true
+// SignatureFromSymbolInfo builds the declaration signature of a stored symbol.
+// It is the identity used to decide whether a reindexed file's owner classes
+// changed, so a type-bearing column only needs to be added here and in
+// newSignature.
+func SignatureFromSymbolInfo(sym SymbolInfo) Signature {
+	return newSignature(sym.Name, sym.Kind, sym.ReturnType, sym.DeclaredType, sym.TemplateParams, sym.TemplateArgs, sym.ParamTypes)
 }
 
 // ReindexFiles replaces the stored state of the given files.
 func (s *Storage) ReindexFiles(files []FileSymbols) error {
-	_, err := s.reindexFiles(files, false)
-	return err
+	return s.reindexFiles(files)
 }
 
-// ReindexFilesWithDeltas replaces the stored state of the given files and
-// returns the declaration-level delta of each one, computed inside the same
-// transaction as the replacement.
-func (s *Storage) ReindexFilesWithDeltas(files []FileSymbols) ([]FileDelta, error) {
-	return s.reindexFiles(files, true)
-}
-
-// reindexFiles replaces the stored state of files in one transaction. Old
-// signature/dependency state is read, and old rows are deleted, only for paths
-// that already have a file_state row: the transactional invariant is that no
-// other rows exist for a path without file_state. withDeltas controls the
-// old-signature computation needed for FileDelta.
-func (s *Storage) reindexFiles(files []FileSymbols, withDeltas bool) ([]FileDelta, error) {
+// reindexFiles replaces the stored state of files in one transaction. Old rows
+// are deleted only for paths that already have a file_state row: the
+// transactional invariant is that no other rows exist for a path without
+// file_state.
+func (s *Storage) reindexFiles(files []FileSymbols) error {
 	if len(files) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
 	allSymbols := make([]analysis.Symbol, 0, 1024)
-	oldSignatures := make(map[string]map[string]Signature, len(files))
-	oldDeps := make(map[string][]string, len(files))
 	existed := make(map[string]bool, len(files))
 	if len(files) > 0 {
 		filePaths := make([]string, len(files))
@@ -461,19 +464,19 @@ func (s *Storage) reindexFiles(files []FileSymbols, withDeltas bool) ([]FileDelt
 			"SELECT file_path FROM file_state WHERE file_path IN ("+placeholders+")", //nolint:gosec // SQL uses internal constants, not user input
 			args...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to query old file state: %w", err)
+			return fmt.Errorf("failed to query old file state: %w", err)
 		}
 		for stateRows.Next() {
 			var path string
 			if err := stateRows.Scan(&path); err != nil {
 				stateRows.Close()
-				return nil, fmt.Errorf("failed to scan old file state: %w", err)
+				return fmt.Errorf("failed to scan old file state: %w", err)
 			}
 			existed[path] = true
 		}
 		stateRows.Close()
 		if err := stateRows.Err(); err != nil {
-			return nil, fmt.Errorf("error iterating old file state: %w", err)
+			return fmt.Errorf("error iterating old file state: %w", err)
 		}
 
 		existingPaths := make([]string, 0, len(existed))
@@ -497,50 +500,6 @@ func (s *Storage) reindexFiles(files []FileSymbols, withDeltas bool) ([]FileDelt
 			existingPlaceholders = strings.Repeat("?,", len(existingPaths)-1) + "?"
 		}
 
-		if withDeltas && len(existingPaths) > 0 {
-			sigRows, err := tx.Query(
-				"SELECT file_path, name, kind, return_type, declared_type, template_params, template_args, param_types FROM symbols WHERE file_path IN ("+existingPlaceholders+")", //nolint:gosec // SQL uses internal constants, not user input
-				existingArgs...)
-			if err != nil {
-				return nil, fmt.Errorf("failed to query old signatures: %w", err)
-			}
-			for sigRows.Next() {
-				var path string
-				var sig Signature
-				if err := sigRows.Scan(&path, &sig.Name, &sig.Kind, &sig.ReturnType, &sig.DeclaredType, &sig.TemplateParams, &sig.TemplateArgs, &sig.ParamTypes); err != nil {
-					sigRows.Close()
-					return nil, fmt.Errorf("failed to scan old signature: %w", err)
-				}
-				if oldSignatures[path] == nil {
-					oldSignatures[path] = make(map[string]Signature)
-				}
-				oldSignatures[path][signatureKey(sig)] = sig
-			}
-			sigRows.Close()
-			if err := sigRows.Err(); err != nil {
-				return nil, fmt.Errorf("error iterating old signatures: %w", err)
-			}
-
-			depRows, err := tx.Query(
-				"SELECT file_path, dep_fqcn FROM file_deps WHERE file_path IN ("+existingPlaceholders+")", //nolint:gosec // SQL uses internal constants, not user input
-				existingArgs...)
-			if err != nil {
-				return nil, fmt.Errorf("failed to query old dependencies: %w", err)
-			}
-			for depRows.Next() {
-				var path, dep string
-				if err := depRows.Scan(&path, &dep); err != nil {
-					depRows.Close()
-					return nil, fmt.Errorf("failed to scan old dependency: %w", err)
-				}
-				oldDeps[path] = append(oldDeps[path], dep)
-			}
-			depRows.Close()
-			if err := depRows.Err(); err != nil {
-				return nil, fmt.Errorf("error iterating old dependencies: %w", err)
-			}
-		}
-
 		if len(existingPaths) > 0 {
 			// Query class/interface names before deleting symbols, so we can clean
 			// inheritance and implementations tables (which have no file_path column).
@@ -548,104 +507,85 @@ func (s *Storage) reindexFiles(files []FileSymbols, withDeltas bool) ([]FileDelt
 				"SELECT name FROM symbols WHERE file_path IN ("+existingPlaceholders+") AND kind IN ('class', 'interface', 'trait', 'enum')", //nolint:gosec // SQL uses internal constants, not user input
 				existingArgs...)
 			if err != nil {
-				return nil, fmt.Errorf("failed to query class names for reindex: %w", err)
+				return fmt.Errorf("failed to query class names for reindex: %w", err)
 			}
 			var classNames []any
 			for classRows.Next() {
 				var name string
 				if err := classRows.Scan(&name); err != nil {
 					classRows.Close()
-					return nil, fmt.Errorf("failed to scan class name: %w", err)
+					return fmt.Errorf("failed to scan class name: %w", err)
 				}
 				classNames = append(classNames, name)
 			}
 			classRows.Close()
 			if err := classRows.Err(); err != nil {
-				return nil, fmt.Errorf("error iterating class names: %w", err)
+				return fmt.Errorf("error iterating class names: %w", err)
 			}
 
 			if len(classNames) > 0 {
 				if _, err := tx.Exec(
 					"DELETE FROM inheritance WHERE child_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
 					classNames...); err != nil {
-					return nil, fmt.Errorf("failed to delete from inheritance: %w", err)
+					return fmt.Errorf("failed to delete from inheritance: %w", err)
 				}
 				if _, err := tx.Exec(
 					"DELETE FROM implementations WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
 					classNames...); err != nil {
-					return nil, fmt.Errorf("failed to delete from implementations: %w", err)
+					return fmt.Errorf("failed to delete from implementations: %w", err)
 				}
 				if _, err := tx.Exec(
 					"DELETE FROM trait_uses WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
 					classNames...); err != nil {
-					return nil, fmt.Errorf("failed to delete from trait_uses: %w", err)
+					return fmt.Errorf("failed to delete from trait_uses: %w", err)
 				}
 				if _, err := tx.Exec(
 					"DELETE FROM trait_aliases WHERE class_name IN ("+strings.Repeat("?,", len(classNames)-1)+"?)", //nolint:gosec // SQL uses internal constants, not user input
 					classNames...); err != nil {
-					return nil, fmt.Errorf("failed to delete from trait_aliases: %w", err)
+					return fmt.Errorf("failed to delete from trait_aliases: %w", err)
 				}
 			}
 
 			if _, err := tx.Exec("DELETE FROM symbols WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-				return nil, err
+				return err
 			}
 			if _, err := tx.Exec("DELETE FROM usages WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-				return nil, err
+				return err
 			}
 			if _, err := tx.Exec("DELETE FROM file_deps WHERE file_path IN ("+existingPlaceholders+")", existingArgs...); err != nil { //nolint:gosec // SQL uses internal constants, not user input
-				return nil, err
+				return err
 			}
 		}
 	}
 
 	if err := indexSymbolsTx(tx, allSymbols); err != nil {
-		return nil, err
+		return err
 	}
 
 	if len(files) > 0 {
 		valueArgs := make([]any, 0, len(files)*5)
 		depArgs := make([]any, 0, len(files)*2)
 		for _, f := range files {
-			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size, normalizedOrigin(f.Origin), f.OriginRoot)
+			valueArgs = append(valueArgs, f.FilePath, f.MtimeNs, f.Size, ParseOrigin(f.Origin).String(), f.OriginRoot)
 			for _, dep := range f.Deps {
 				depArgs = append(depArgs, f.FilePath, dep)
 			}
 		}
 
 		if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_state (file_path, mtime_ns, size, origin, origin_root) VALUES `, 5, valueArgs); err != nil {
-			return nil, err
+			return err
 		}
 		if len(depArgs) > 0 {
 			if err := execBatchedInsert(tx, `INSERT OR REPLACE INTO file_deps (file_path, dep_fqcn) VALUES `, 2, depArgs); err != nil {
-				return nil, err
+				return err
 			}
-		}
-	}
-
-	var deltas []FileDelta
-	if withDeltas {
-		deltas = make([]FileDelta, 0, len(files))
-		for _, f := range files {
-			old := oldSignatures[f.FilePath]
-			if old == nil {
-				old = map[string]Signature{}
-			}
-			newSigs := signaturesFromSymbols(f.Symbols)
-			deltas = append(deltas, FileDelta{
-				FilePath:      f.FilePath,
-				OldSignatures: old,
-				NewSignatures: newSigs,
-				OldDeps:       oldDeps[f.FilePath],
-				BodyChanged:   existed[f.FilePath] && signaturesEqual(old, newSigs),
-			})
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return err
 	}
-	return deltas, nil
+	return nil
 }
 
 func (s *Storage) CreateIndexes() error {
@@ -990,12 +930,16 @@ func (s *Storage) IndexSymbols(symbols []analysis.Symbol) error {
 	return tx.Commit()
 }
 
+// FindDefinition resolves a class-like declaration by name. Stubs stay in the
+// result set because workspace code must be able to resolve against external
+// declarations; they are only ordered after workspace definitions. This is a
+// resolution path, not a user-facing position query.
 func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ? AND kind IN ('class', 'interface', 'trait', 'enum')
-		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
+		ORDER BY CASE WHEN ` + StubFilePredicate("file_path") + ` THEN 1 ELSE 0 END, line, col
 		LIMIT 1
 	`
 
@@ -1011,12 +955,14 @@ func (s *Storage) FindDefinition(symbolName string) (*SymbolInfo, error) {
 	return &info, nil
 }
 
+// FindSymbolByName is the same resolution path as FindDefinition for any
+// symbol kind: stubs are valid fallbacks and are only ordered last.
 func (s *Storage) FindSymbolByName(symbolName string) (*SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("") + `
 		FROM symbols 
 		WHERE name = ?
-		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
+		ORDER BY CASE WHEN ` + StubFilePredicate("file_path") + ` THEN 1 ELSE 0 END, line, col
 		LIMIT 1
 	`
 
@@ -1068,7 +1014,8 @@ func (s *Storage) queryReferences(where string, args ...any) ([]UsageInfo, error
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
 		WHERE (` + where + `)
-		  AND file_path NOT IN (SELECT file_path FROM file_state WHERE origin = 'stub')`
+		  AND ` + UserFacingFilePredicate("file_path") + `
+	`
 	rows, err := s.db.Query(query, args...) //nolint:gosec // where is an internal constant
 	if err != nil {
 		return nil, err
@@ -1100,11 +1047,16 @@ func (s *Storage) isMethodSymbol(memberName string) bool {
 
 // FindUsageAtPosition finds the usage record at the given 1-based (line, col) position.
 // Returns nil, nil if no usage is found at the position.
+//
+// This is a user-facing position query, so usages located in stub files are
+// excluded: stub positions must never surface in navigation. Resolution code
+// that needs stub declarations uses FindDefinition/FindSymbolByName instead.
 func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInfo, error) {
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
 		WHERE file_path = ? AND line <= ? AND end_line >= ?
+		  AND ` + UserFacingFilePredicate("file_path") + `
 		ORDER BY (end_line - line) ASC, (end_col - col) ASC, symbol_name ASC
 	`
 	rows, err := s.db.Query(query, filePath, line, line)
@@ -1141,11 +1093,15 @@ func (s *Storage) FindUsageAtPosition(filePath string, line, col int) (*UsageInf
 	return nil, nil
 }
 
+// FindUsagesByFile returns the usage rows of one file. It is a user-facing
+// read (navigation and code-lens invalidation), so stub-origin rows are
+// excluded; stub internals are inspected through the indexer's own paths.
 func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
 	query := `
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
 		WHERE file_path = ?
+		  AND ` + UserFacingFilePredicate("file_path") + `
 	`
 
 	rows, err := s.db.Query(query, filePath)
@@ -1170,6 +1126,9 @@ func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
 	return usages, nil
 }
 
+// FindImplementations resolves the classes implementing an interface. Like
+// FindDefinition it is a resolution path: stub declarations are valid answers,
+// so no user-facing filter is applied here.
 func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("s.") + `
@@ -1197,6 +1156,9 @@ func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error
 	return implementations, nil
 }
 
+// FindChildren returns direct subclasses. Stubs stay visible because they can
+// be part of a workspace type's hierarchy; these are declarations, not usage
+// positions from stub files.
 func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("s.") + `
@@ -1224,6 +1186,8 @@ func (s *Storage) FindChildren(parentName string) ([]SymbolInfo, error) {
 	return children, nil
 }
 
+// FindParents returns direct supertypes. Stubs stay visible for the same
+// resolution reason as FindChildren.
 func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("s.") + `
@@ -1251,6 +1215,8 @@ func (s *Storage) FindParents(childName string) ([]SymbolInfo, error) {
 	return parents, nil
 }
 
+// FindMethodInterfaceImplementation resolves an interface method for a class.
+// It is a resolution path and intentionally includes stub declarations.
 func (s *Storage) FindMethodInterfaceImplementation(methodName, className string) ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("s.") + `
@@ -1278,6 +1244,8 @@ func (s *Storage) FindMethodInterfaceImplementation(methodName, className string
 	return implementations, nil
 }
 
+// FindInterfacesImplementedByClass resolves a class hierarchy. It is a
+// resolution path and intentionally includes stub declarations.
 func (s *Storage) FindInterfacesImplementedByClass(className string) ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("s.") + `
@@ -1660,7 +1628,7 @@ func (s *Storage) ClearStubsNotUnder(roots []string) error {
 	}
 	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
 
-	query := "SELECT file_path FROM file_state WHERE origin = 'stub'"
+	query := "SELECT file_path FROM file_state WHERE " + OriginPredicate("origin", OriginStub)
 	args := make([]any, 0, len(roots))
 	if len(roots) > 0 {
 		query += " AND origin_root NOT IN (" + strings.TrimSuffix(strings.Repeat("?,", len(roots)), ",") + ")"
@@ -1686,19 +1654,6 @@ func (s *Storage) ClearStubsNotUnder(roots []string) error {
 		return err
 	}
 	if err := deleteFilesTx(tx, paths); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// DeleteStubFile removes one stub-origin file and its derived rows.
-func (s *Storage) DeleteStubFile(filePath string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
-	if err := deleteFilesTx(tx, []string{filePath}); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1808,6 +1763,10 @@ func (s *Storage) Close() error {
 	return s.db.Close()
 }
 
+// FindSymbolsByFile returns class-like declarations of one file. It is used by
+// invalidation and code-lens bookkeeping, so it must include stub declarations
+// when the queried file is a stub; it returns declarations, not stub usage
+// positions.
 func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("") + `
@@ -1835,6 +1794,8 @@ func (s *Storage) FindSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 }
 
 // GetSymbolsByFile returns all symbols (any kind) defined in the given file.
+// It backs the position fallback in GetSymbolAtPosition and must stay
+// consistent with FindSymbolsByFile, including for stub files.
 func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("") + `
@@ -1865,6 +1826,9 @@ func (s *Storage) GetSymbolsByFile(filePath string) ([]SymbolInfo, error) {
 	return symbols, nil
 }
 
+// GetAllSymbols materializes the whole symbol table for internal consumers.
+// It intentionally includes stubs; callers that present results to users must
+// filter by Origin themselves.
 func (s *Storage) GetAllSymbols() ([]SymbolInfo, error) {
 	query := `
 		SELECT ` + symbolColumns("") + `

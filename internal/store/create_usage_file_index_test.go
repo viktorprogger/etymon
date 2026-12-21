@@ -1,18 +1,39 @@
 package store_test
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"testing"
 
 	"github.com/viktorprogger/php-etymon/internal/store"
 )
 
-// usageFileIndexSecondaryIndexCount is the number of secondary indexes the
-// storage schema creates on a fresh database. It is the only schema detail the
-// tests below rely on; everything else is observed through sqlite_master.
-const usageFileIndexSecondaryIndexCount = 26
+var createIndexNamePattern = regexp.MustCompile(`(?mi)^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
+
+// schemaSecondaryIndexNames parses the index names declared by the package's
+// schema.sql. The schema file is the canonical source of the fresh-database
+// index set, so a legitimate schema change updates one place instead of a
+// hardcoded list here.
+func schemaSecondaryIndexNames(t *testing.T) []string {
+	t.Helper()
+	schema, err := os.ReadFile("schema.sql")
+	if err != nil {
+		t.Fatalf("read schema.sql: %v", err)
+	}
+	matches := createIndexNamePattern.FindAllStringSubmatch(string(schema), -1)
+	if len(matches) == 0 {
+		t.Fatal("schema.sql declares no CREATE INDEX statements")
+	}
+	names := make([]string, 0, len(matches))
+	for _, match := range matches {
+		names = append(names, match[1])
+	}
+	sort.Strings(names)
+	return names
+}
 
 // usageFileIndexNames returns the sorted names of all non-automatic indexes
 // currently present in the database.
@@ -56,10 +77,10 @@ func TestCreateUsageFileIndexCreatesOnlyUsageFileIndex(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
+	expected := schemaSecondaryIndexNames(t)
 	baseline := usageFileIndexNames(t, storage)
-	if len(baseline) != usageFileIndexSecondaryIndexCount {
-		t.Fatalf("fresh schema has %d secondary indexes, want %d: %v",
-			len(baseline), usageFileIndexSecondaryIndexCount, baseline)
+	if !reflect.DeepEqual(baseline, expected) {
+		t.Fatalf("fresh schema secondary indexes:\n got:  %v\n want: %v (from schema.sql)", baseline, expected)
 	}
 	if !containsIndex(baseline, "idx_usages_file") {
 		t.Fatalf("fresh schema is missing idx_usages_file: %v", baseline)

@@ -297,3 +297,71 @@ func TestMemberFamilyStaysInsideTypeFamily(t *testing.T) {
 		t.Errorf("family includes unrelated sibling: %+v", family)
 	}
 }
+
+func TestFindAllReferencesExcludesStubOriginUsages(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	if err := storage.IndexSymbols([]analysis.Symbol{
+		testSymbol("App\\Base", analysis.SymbolKindClass, "", 0),
+		{Name: "App\\Base::run", Kind: analysis.SymbolKindMethod, ParentName: "App\\Base", FilePath: "/ws/Base.php"},
+	}); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+
+	workspaceUsage := usageSymbol("App\\Base::run", 0, 0, 0, 5)
+	workspaceUsage.FilePath = "/ws/Caller.php"
+	stubUsage := usageSymbol("App\\Base::run", 0, 0, 0, 5)
+	stubUsage.FilePath = "/stubs/Base.php"
+
+	if err := storage.ReindexFiles([]FileSymbols{
+		{FilePath: "/ws/Caller.php", MtimeNs: 1, Size: 1, Symbols: []analysis.Symbol{workspaceUsage}},
+		{FilePath: "/stubs/Base.php", MtimeNs: 1, Size: 1, Origin: OriginStub.String(), OriginRoot: "/stubs", Symbols: []analysis.Symbol{stubUsage}},
+	}); err != nil {
+		t.Fatalf("ReindexFiles failed: %v", err)
+	}
+
+	refs, err := storage.FindAllReferences("App\\Base::run")
+	if err != nil {
+		t.Fatalf("FindAllReferences failed: %v", err)
+	}
+	if len(refs) != 1 || refs[0].FilePath != "/ws/Caller.php" {
+		t.Fatalf("FindAllReferences must exclude stub-origin usages, got %+v", refs)
+	}
+}
+
+func TestStubOriginRowsExcludedFromUserFacingQueries(t *testing.T) {
+	storage := newNavigationStorage(t)
+
+	stubUsage := usageSymbol("Stub\\PDO::prepare", 0, 0, 0, 10)
+	stubUsage.FilePath = "/stubs/PDO.php"
+	workspaceUsage := usageSymbol("App\\Service::run", 0, 0, 0, 10)
+	workspaceUsage.FilePath = "/ws/Service.php"
+
+	if err := storage.ReindexFiles([]FileSymbols{
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginStub.String(), OriginRoot: "/stubs", Symbols: []analysis.Symbol{stubUsage}},
+		{FilePath: "/ws/Service.php", MtimeNs: 1, Size: 1, Symbols: []analysis.Symbol{workspaceUsage}},
+	}); err != nil {
+		t.Fatalf("ReindexFiles failed: %v", err)
+	}
+
+	stubUsages, err := storage.FindUsagesByFile("/stubs/PDO.php")
+	if err != nil {
+		t.Fatalf("FindUsagesByFile(stub) failed: %v", err)
+	}
+	if len(stubUsages) != 0 {
+		t.Fatalf("stub-origin usages leaked into FindUsagesByFile: %+v", stubUsages)
+	}
+	if u, err := storage.FindUsageAtPosition("/stubs/PDO.php", 1, 1); err != nil {
+		t.Fatalf("FindUsageAtPosition(stub) failed: %v", err)
+	} else if u != nil {
+		t.Fatalf("stub-origin usage leaked into FindUsageAtPosition: %+v", u)
+	}
+
+	workspaceUsages, err := storage.FindUsagesByFile("/ws/Service.php")
+	if err != nil {
+		t.Fatalf("FindUsagesByFile(workspace) failed: %v", err)
+	}
+	if len(workspaceUsages) != 1 {
+		t.Fatalf("workspace usages must remain visible, got %+v", workspaceUsages)
+	}
+}

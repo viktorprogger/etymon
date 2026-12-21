@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS file_state (
     file_path   TEXT PRIMARY KEY,
     mtime_ns    INTEGER NOT NULL,
     size        INTEGER NOT NULL,
-    origin      TEXT NOT NULL DEFAULT 'workspace', -- 'workspace' | 'stub'
+    origin      TEXT NOT NULL DEFAULT 'workspace', -- store.OriginWorkspace | store.OriginStub
     origin_root TEXT NOT NULL DEFAULT ''            -- stub root, empty for workspace
 );
 

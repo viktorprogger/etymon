@@ -16,6 +16,12 @@ const maxGraphDepth = 64
 
 // Lookup adapts Storage to analysis.TypeLookup. It reads the current index
 // snapshot and never caches across tasks; the resolver owns a per-task cache.
+//
+// The analysis lookup contracts return (value, ok) with no error channel, so a
+// storage failure cannot propagate to Pass 2. The explicit boundary policy is
+// documented degradation: log at Error level with the lookup context and report
+// the declaration as unresolved (false or nil). Pass 2 cannot retry through
+// this interface; retrying requires fixing the index and re-running resolution.
 type Lookup struct {
 	storage *Storage
 }
@@ -25,12 +31,12 @@ func NewLookup(s *Storage) *Lookup {
 	return &Lookup{storage: s}
 }
 
-var _ analysis.TypeLookup = (*Lookup)(nil)
+var _ analysis.ResolutionLookup = (*Lookup)(nil)
 
 func (l *Lookup) MethodReturnType(class, member string) (analysis.Type, bool) {
 	text, ok, err := l.storage.MethodReturnType(class, member)
 	if err != nil {
-		logger.Warn("method return type lookup failed", "class", class, "member", member, "error", err)
+		logger.Error("method return type lookup failed; degrading to unresolved", "class", class, "member", member, "error", err)
 		return analysis.Type{}, false
 	}
 	if !ok {
@@ -42,7 +48,7 @@ func (l *Lookup) MethodReturnType(class, member string) (analysis.Type, bool) {
 func (l *Lookup) PropertyType(class, property string) (analysis.Type, bool) {
 	text, ok, err := l.storage.PropertyType(class, property)
 	if err != nil {
-		logger.Warn("property type lookup failed", "class", class, "property", property, "error", err)
+		logger.Error("property type lookup failed; degrading to unresolved", "class", class, "property", property, "error", err)
 		return analysis.Type{}, false
 	}
 	if !ok {
@@ -54,7 +60,7 @@ func (l *Lookup) PropertyType(class, property string) (analysis.Type, bool) {
 func (l *Lookup) FunctionReturnType(function string) (analysis.Type, bool) {
 	text, ok, err := l.storage.FunctionReturnType(function)
 	if err != nil {
-		logger.Warn("function return type lookup failed", "function", function, "error", err)
+		logger.Error("function return type lookup failed; degrading to unresolved", "function", function, "error", err)
 		return analysis.Type{}, false
 	}
 	if !ok {
@@ -66,7 +72,7 @@ func (l *Lookup) FunctionReturnType(function string) (analysis.Type, bool) {
 func (l *Lookup) HasMethod(class, member string) bool {
 	ok, err := l.storage.HasMethod(class, member)
 	if err != nil {
-		logger.Warn("method existence lookup failed", "class", class, "member", member, "error", err)
+		logger.Error("method existence lookup failed; degrading to unresolved", "class", class, "member", member, "error", err)
 		return false
 	}
 	return ok
@@ -75,7 +81,7 @@ func (l *Lookup) HasMethod(class, member string) bool {
 func (l *Lookup) HasProperty(class, property string) bool {
 	ok, err := l.storage.HasProperty(class, property)
 	if err != nil {
-		logger.Warn("property existence lookup failed", "class", class, "property", property, "error", err)
+		logger.Error("property existence lookup failed; degrading to unresolved", "class", class, "property", property, "error", err)
 		return false
 	}
 	return ok
@@ -86,7 +92,11 @@ func (l *Lookup) HasProperty(class, property string) bool {
 // aliases.
 func (l *Lookup) MethodOwner(class, member string) (string, string, bool) {
 	info, ok, err := l.storage.lookupMember(class, member, analysis.SymbolKindMethod, true)
-	if err != nil || !ok {
+	if err != nil {
+		logger.Error("method owner lookup failed; degrading to unresolved", "class", class, "member", member, "error", err)
+		return "", "", false
+	}
+	if !ok {
 		return "", "", false
 	}
 	return info.ParentName, shortSymbolMember(info.Name), true
@@ -96,29 +106,41 @@ func (l *Lookup) MethodOwner(class, member string) (string, string, bool) {
 // function/method symbol.
 func (l *Lookup) TemplateParamsOf(symbolName string) analysis.TemplateParams {
 	info, err := l.storage.FindSymbolByName(symbolName)
-	if err != nil || info == nil {
+	if err != nil {
+		logger.Error("template params lookup failed; degrading to unresolved", "symbol", symbolName, "error", err)
+		return nil
+	}
+	if info == nil {
 		return nil
 	}
 	return analysis.ParseTemplateParams(info.TemplateParams)
 }
 
-// TemplateArgsOf returns the canonical @extends/@implements parent types of a
+// TemplateArgsOf returns the decoded @extends/@implements parent types of a
 // class-like symbol.
-func (l *Lookup) TemplateArgsOf(symbolName string) string {
+func (l *Lookup) TemplateArgsOf(symbolName string) analysis.TemplateArgs {
 	info, err := l.storage.FindSymbolByName(symbolName)
-	if err != nil || info == nil {
-		return ""
+	if err != nil {
+		logger.Error("template args lookup failed; degrading to unresolved", "symbol", symbolName, "error", err)
+		return nil
 	}
-	return info.TemplateArgs
+	if info == nil {
+		return nil
+	}
+	return analysis.ParseTemplateArgs(info.TemplateArgs)
 }
 
-// ParamTypesOf returns a symbol's encoded formal parameter types.
-func (l *Lookup) ParamTypesOf(symbolName string) string {
+// ParamTypesOf returns a symbol's decoded formal parameter types.
+func (l *Lookup) ParamTypesOf(symbolName string) []analysis.CallParam {
 	info, err := l.storage.FindSymbolByName(symbolName)
-	if err != nil || info == nil {
-		return ""
+	if err != nil {
+		logger.Error("parameter types lookup failed; degrading to unresolved", "symbol", symbolName, "error", err)
+		return nil
 	}
-	return info.ParamTypes
+	if info == nil {
+		return nil
+	}
+	return analysis.ParseCallParams(info.ParamTypes)
 }
 
 // Ancestors returns class and every ancestor through inheritance,
@@ -127,6 +149,7 @@ func (l *Lookup) ParamTypesOf(symbolName string) string {
 func (l *Lookup) Ancestors(class string) ([]string, bool) {
 	ancestors, err := l.storage.FindAncestors(class)
 	if err != nil {
+		logger.Error("ancestor lookup failed; degrading to unresolved", "class", class, "error", err)
 		return nil, false
 	}
 	return ancestors, true
@@ -135,7 +158,11 @@ func (l *Lookup) Ancestors(class string) ([]string, bool) {
 // PropertyOwner returns the class that declares the resolved property.
 func (l *Lookup) PropertyOwner(class, property string) (string, bool) {
 	info, ok, err := l.storage.lookupMember(class, property, analysis.SymbolKindProperty, false)
-	if err != nil || !ok {
+	if err != nil {
+		logger.Error("property owner lookup failed; degrading to unresolved", "class", class, "property", property, "error", err)
+		return "", false
+	}
+	if !ok {
 		return "", false
 	}
 	return info.ParentName, true
@@ -145,69 +172,13 @@ func (l *Lookup) PropertyOwner(class, property string) (string, bool) {
 func (l *Lookup) ParentClass(class string) (string, bool) {
 	parents, err := l.storage.directEdges("inheritance", "child_name", "parent_name", class)
 	if err != nil {
-		logger.Warn("parent lookup failed", "class", class, "error", err)
+		logger.Error("parent lookup failed; degrading to unresolved", "class", class, "error", err)
 		return "", false
 	}
 	if len(parents) == 0 {
 		return "", false
 	}
 	return parents[0], true
-}
-
-// Member lookup order follows PHP closely: the class itself, its traits
-// (recursively), then parents (recursively), then interfaces (recursively).
-func (s *Storage) orderedAncestors(class string) ([]string, error) {
-	var order []string
-	visited := make(map[string]bool)
-	var visit func(name string, depth int) error
-	visit = func(name string, depth int) error {
-		if name == "" {
-			return nil
-		}
-		key := strings.ToLower(name)
-		if visited[key] {
-			return nil
-		}
-		if depth > maxGraphDepth {
-			logger.Warn("ancestor walk exceeded depth cap", "class", class, "depth", depth)
-			return nil
-		}
-		visited[key] = true
-		order = append(order, name)
-
-		traits, err := s.directEdges("trait_uses", "class_name", "trait_name", name)
-		if err != nil {
-			return err
-		}
-		for _, trait := range traits {
-			if err := visit(trait, depth+1); err != nil {
-				return err
-			}
-		}
-		parents, err := s.directEdges("inheritance", "child_name", "parent_name", name)
-		if err != nil {
-			return err
-		}
-		for _, parent := range parents {
-			if err := visit(parent, depth+1); err != nil {
-				return err
-			}
-		}
-		interfaces, err := s.directEdges("implementations", "class_name", "interface_name", name)
-		if err != nil {
-			return err
-		}
-		for _, iface := range interfaces {
-			if err := visit(iface, depth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := visit(class, 0); err != nil {
-		return nil, err
-	}
-	return order, nil
 }
 
 func (s *Storage) directEdges(table, fromCol, toCol, from string) ([]string, error) {
@@ -264,141 +235,6 @@ func (s *Storage) TraitAdaptations(className string) ([]TraitAdaptation, error) 
 	return out, rows.Err()
 }
 
-type memberLookupStep struct {
-	class  string
-	member string
-}
-
-// memberSteps builds the member lookup order. Methods follow PHP's trait
-// adaptation rules; other member kinds keep the plain ancestor order.
-func (s *Storage) memberSteps(class, member string, kind analysis.SymbolKind) ([]memberLookupStep, error) {
-	if kind != analysis.SymbolKindMethod {
-		order, err := s.orderedAncestors(class)
-		if err != nil {
-			return nil, err
-		}
-		steps := make([]memberLookupStep, 0, len(order))
-		for _, name := range order {
-			steps = append(steps, memberLookupStep{class: name, member: member})
-		}
-		return steps, nil
-	}
-
-	var steps []memberLookupStep
-	visited := make(map[string]bool)
-	if err := s.collectMemberSteps(class, member, true, 0, visited, &steps); err != nil {
-		return nil, err
-	}
-	return steps, nil
-}
-
-func (s *Storage) collectMemberSteps(name, want string, allowPrivate bool, depth int, visited map[string]bool, steps *[]memberLookupStep) error {
-	if name == "" || depth > maxGraphDepth {
-		if depth > maxGraphDepth {
-			logger.Warn("member lookup exceeded depth cap", "class", name)
-		}
-		return nil
-	}
-	privateFlag := "0"
-	if allowPrivate {
-		privateFlag = "1"
-	}
-	key := strings.ToLower(name) + "|" + strings.ToLower(want) + "|" + privateFlag
-	if visited[key] {
-		return nil
-	}
-	visited[key] = true
-
-	*steps = append(*steps, memberLookupStep{class: name, member: want})
-
-	adaptations, err := s.TraitAdaptations(name)
-	if err != nil {
-		return err
-	}
-
-	for _, ad := range adaptations {
-		if ad.Excluded || ad.AliasName == "" || !strings.EqualFold(ad.AliasName, want) {
-			continue
-		}
-		if !allowPrivate && strings.EqualFold(ad.Visibility, "private") {
-			continue
-		}
-		trait, method := resolveAliasTarget(ad.TraitName, ad.MethodName, adaptations)
-		if err := s.collectMemberSteps(trait, method, allowPrivate, depth+1, visited, steps); err != nil {
-			return err
-		}
-	}
-
-	traits, err := s.directEdges("trait_uses", "class_name", "trait_name", name)
-	if err != nil {
-		return err
-	}
-	for _, trait := range traits {
-		if traitMethodExcluded(adaptations, trait, want) {
-			continue
-		}
-		if err := s.collectMemberSteps(trait, want, allowPrivate, depth+1, visited, steps); err != nil {
-			return err
-		}
-	}
-
-	parents, err := s.directEdges("inheritance", "child_name", "parent_name", name)
-	if err != nil {
-		return err
-	}
-	for _, parent := range parents {
-		if err := s.collectMemberSteps(parent, want, false, depth+1, visited, steps); err != nil {
-			return err
-		}
-	}
-
-	interfaces, err := s.directEdges("implementations", "class_name", "interface_name", name)
-	if err != nil {
-		return err
-	}
-	for _, iface := range interfaces {
-		if err := s.collectMemberSteps(iface, want, false, depth+1, visited, steps); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// resolveAliasTarget follows alias chains declared in the same adaptation
-// block, stopping at a repeated target.
-func resolveAliasTarget(trait, method string, adaptations []TraitAdaptation) (string, string) {
-	seen := make(map[string]bool)
-	for {
-		key := strings.ToLower(trait) + "::" + strings.ToLower(method)
-		if seen[key] {
-			return trait, method
-		}
-		seen[key] = true
-
-		nextTrait, nextMethod := "", ""
-		for _, ad := range adaptations {
-			if ad.Excluded || ad.AliasName == "" || !strings.EqualFold(ad.AliasName, method) {
-				continue
-			}
-			nextTrait, nextMethod = ad.TraitName, ad.MethodName
-			break
-		}
-		if nextMethod == "" {
-			return trait, method
-		}
-		trait, method = nextTrait, nextMethod
-	}
-}
-
-func traitMethodExcluded(adaptations []TraitAdaptation, trait, method string) bool {
-	for _, ad := range adaptations {
-		if ad.Excluded && strings.EqualFold(ad.TraitName, trait) && strings.EqualFold(ad.MethodName, method) {
-			return true
-		}
-	}
-	return false
-}
-
 // MemberFamily returns the declarations of member in class's type family:
 // ancestors first, then descendants. Visibility filtering is left to callers
 // because the index does not store member visibility.
@@ -432,7 +268,7 @@ func (s *Storage) MemberFamily(class, member string) ([]SymbolInfo, error) {
 
 	rows, err := s.db.Query(
 		`SELECT `+symbolColumns("")+` FROM symbols WHERE kind = ? AND lower(parent_name) IN (`+strings.Join(placeholders, ",")+`)
-		 ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col`, //nolint:gosec // placeholders are generated internally
+		 ORDER BY CASE WHEN `+StubFilePredicate("file_path")+` THEN 1 ELSE 0 END, line, col`, //nolint:gosec // placeholders are generated internally
 		args...)
 	if err != nil {
 		return nil, err
@@ -568,7 +404,7 @@ func (s *Storage) FindAllReferences(name string) ([]UsageInfo, error) {
 		SELECT symbol_name, file_path, line, col, end_line, end_col
 		FROM usages
 		WHERE ` + where + `
-		  AND file_path NOT IN (SELECT file_path FROM file_state WHERE origin = 'stub')
+		  AND ` + UserFacingFilePredicate("file_path") + `
 		ORDER BY file_path, line, col, end_line, end_col, symbol_name
 	`
 	rows, err := s.db.Query(query, args...) //nolint:gosec // placeholders are generated internally
@@ -620,76 +456,7 @@ func (s *Storage) FindMemberDefinition(class, member string) (*SymbolInfo, error
 }
 
 func (s *Storage) lookupMember(class, member string, kind analysis.SymbolKind, caseInsensitive bool) (SymbolInfo, bool, error) {
-	steps, err := s.memberSteps(class, member, kind)
-	if err != nil {
-		return SymbolInfo{}, false, err
-	}
-	if len(steps) == 0 {
-		return SymbolInfo{}, false, nil
-	}
-
-	uniqueClasses := make([]string, 0, len(steps))
-	seenClass := make(map[string]bool)
-	for _, step := range steps {
-		key := strings.ToLower(step.class)
-		if seenClass[key] {
-			continue
-		}
-		seenClass[key] = true
-		uniqueClasses = append(uniqueClasses, step.class)
-	}
-
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(uniqueClasses)), ",")
-	args := make([]any, 0, len(uniqueClasses)+1)
-	args = append(args, string(kind))
-	for _, name := range uniqueClasses {
-		args = append(args, strings.ToLower(name))
-	}
-
-	query := `
-		SELECT ` + symbolColumns("") + `
-		FROM symbols
-		WHERE kind = ? AND lower(parent_name) IN (` + placeholders + `)
-		ORDER BY CASE WHEN file_path IN (SELECT file_path FROM file_state WHERE origin = 'stub') THEN 1 ELSE 0 END, line, col
-	`
-	rows, err := s.db.Query(query, args...) //nolint:gosec // placeholders are generated internally
-	if err != nil {
-		return SymbolInfo{}, false, err
-	}
-	defer rows.Close()
-
-	byClassMember := make(map[string]SymbolInfo)
-	for rows.Next() {
-		info, err := scanSymbol(rows)
-		if err != nil {
-			return SymbolInfo{}, false, err
-		}
-		short := shortSymbolMember(info.Name)
-		if kind == analysis.SymbolKindProperty {
-			short = strings.TrimPrefix(short, "$")
-		}
-		if caseInsensitive {
-			short = strings.ToLower(short)
-		}
-		key := strings.ToLower(info.ParentName) + "\x00" + short
-		if _, exists := byClassMember[key]; !exists {
-			byClassMember[key] = info
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return SymbolInfo{}, false, err
-	}
-
-	for _, step := range steps {
-		want := step.member
-		if caseInsensitive {
-			want = strings.ToLower(want)
-		}
-		if info, ok := byClassMember[strings.ToLower(step.class)+"\x00"+want]; ok {
-			return info, true, nil
-		}
-	}
-	return SymbolInfo{}, false, nil
+	return resolveMember(storageMemberGraph{storage: s}, class, member, kind, caseInsensitive)
 }
 
 func shortSymbolMember(name string) string {

@@ -2,12 +2,29 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
+
+// ErrSnapshotTooLarge is returned by NewSnapshotLookup when the index has more
+// symbol and relation rows than MaxSnapshotRows. Callers can keep using the
+// SQL-backed Lookup instead.
+var ErrSnapshotTooLarge = errors.New("snapshot lookup: index exceeds row limit")
+
+// DefaultMaxSnapshotRows is the default cap on rows materialized by
+// NewSnapshotLookup. BenchmarkSnapshotLookup measures roughly 800 bytes per
+// materialized row (strings plus map overhead), so the default bounds the
+// snapshot to a few hundred MB.
+const DefaultMaxSnapshotRows int64 = 500_000
+
+// MaxSnapshotRows caps the number of symbol and relation rows NewSnapshotLookup
+// materializes. A value <= 0 disables the cap. It is a variable so tests and
+// embedders can tune it; set it before concurrent use.
+var MaxSnapshotRows int64 = DefaultMaxSnapshotRows
 
 // SnapshotLookup is an immutable in-memory lookup view built from a Storage
 // for initial bulk Pass 2 resolution.
@@ -17,31 +34,26 @@ import (
 // *Storage reference: a snapshot must keep its view even when the underlying
 // index changes.
 type SnapshotLookup struct {
-	symbolsByName   map[string]SymbolInfo
-	methods         map[string]SymbolInfo
-	properties      map[string]SymbolInfo
-	functionReturns map[string]SymbolInfo
-	inheritance     map[string][]string
-	implementations map[string][]string
-	traitUses       map[string][]string
-	traitAliases    map[string][]TraitAdaptation
+	symbolsByName     map[string]SymbolInfo
+	methodsByClass    map[string][]SymbolInfo
+	propertiesByClass map[string][]SymbolInfo
+	functionReturns   map[string]SymbolInfo
+	inheritance       map[string][]string
+	implementations   map[string][]string
+	traitUses         map[string][]string
+	traitAliases      map[string][]TraitAdaptation
+	// rows is the raw symbol+relation row count checked against the cap. It
+	// is an upper bound on materialized entries because loading deduplicates
+	// some rows.
+	rows int64
 }
 
-var _ analysis.TypeLookup = (*SnapshotLookup)(nil)
+var _ analysis.ResolutionLookup = (*SnapshotLookup)(nil)
 
-// NewSnapshotLookup builds an immutable lookup snapshot from s.
+// NewSnapshotLookup builds an immutable lookup snapshot from s. It returns
+// ErrSnapshotTooLarge without materializing any maps when the index exceeds
+// MaxSnapshotRows.
 func NewSnapshotLookup(s *Storage) (*SnapshotLookup, error) {
-	lookup := &SnapshotLookup{
-		symbolsByName:   make(map[string]SymbolInfo),
-		methods:         make(map[string]SymbolInfo),
-		properties:      make(map[string]SymbolInfo),
-		functionReturns: make(map[string]SymbolInfo),
-		inheritance:     make(map[string][]string),
-		implementations: make(map[string][]string),
-		traitUses:       make(map[string][]string),
-		traitAliases:    make(map[string][]TraitAdaptation),
-	}
-
 	// One read transaction gives a consistent view of symbols, file_state,
 	// and every relation table. Storage uses a single connection, so rows
 	// must be fully consumed and closed before the next query starts.
@@ -50,6 +62,26 @@ func NewSnapshotLookup(s *Storage) (*SnapshotLookup, error) {
 		return nil, fmt.Errorf("snapshot lookup: begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	rows, err := countSnapshotRows(tx)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot lookup: count rows: %w", err)
+	}
+	if limit := MaxSnapshotRows; limit > 0 && rows > limit {
+		return nil, fmt.Errorf("%w: %d rows exceeds limit %d", ErrSnapshotTooLarge, rows, limit)
+	}
+
+	lookup := &SnapshotLookup{
+		symbolsByName:     make(map[string]SymbolInfo),
+		methodsByClass:    make(map[string][]SymbolInfo),
+		propertiesByClass: make(map[string][]SymbolInfo),
+		functionReturns:   make(map[string]SymbolInfo),
+		inheritance:       make(map[string][]string),
+		implementations:   make(map[string][]string),
+		traitUses:         make(map[string][]string),
+		traitAliases:      make(map[string][]TraitAdaptation),
+		rows:              rows,
+	}
 
 	if err := lookup.loadSymbols(tx); err != nil {
 		return nil, err
@@ -63,6 +95,41 @@ func NewSnapshotLookup(s *Storage) (*SnapshotLookup, error) {
 	return lookup, nil
 }
 
+// RowCount reports the raw symbol+relation row count observed when the
+// snapshot was built. It is an upper bound on materialized map entries.
+func (l *SnapshotLookup) RowCount() int64 {
+	return l.rows
+}
+
+// snapshotRowCountQuery counts every row loadSymbols and loadRelations may
+// materialize. Counting raw rows is a conservative upper bound because the
+// loader deduplicates methods/properties and skips untyped functions.
+const snapshotRowCountQuery = `
+	SELECT
+	  (SELECT COUNT(*) FROM symbols) +
+	  (SELECT COUNT(*) FROM inheritance) +
+	  (SELECT COUNT(*) FROM implementations) +
+	  (SELECT COUNT(*) FROM trait_uses) +
+	  (SELECT COUNT(*) FROM trait_aliases)`
+
+// rowQuerier is the subset of *sql.DB and *sql.Tx used by the row count.
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func countSnapshotRows(q rowQuerier) (int64, error) {
+	var rows int64
+	err := q.QueryRow(snapshotRowCountQuery).Scan(&rows)
+	return rows, err
+}
+
+// SnapshotRowCount returns the raw symbol+relation row count that
+// NewSnapshotLookup would check against MaxSnapshotRows for s. It is a cheap
+// aggregate query, useful for sizing benchmarks and tests.
+func SnapshotRowCount(s *Storage) (int64, error) {
+	return countSnapshotRows(s.db)
+}
+
 // loadSymbols reads every symbol in the same precedence order the SQL lookup
 // uses: workspace declarations before stub declarations, then line, column,
 // and finally id as a stable tie-break.
@@ -71,12 +138,14 @@ func (l *SnapshotLookup) loadSymbols(tx *sql.Tx) error {
 		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		LEFT JOIN file_state f ON f.file_path = s.file_path
-		ORDER BY CASE WHEN f.origin = 'stub' THEN 1 ELSE 0 END, s.line, s.col, s.id`)
+		ORDER BY CASE WHEN ` + OriginPredicate("f.origin", OriginStub) + ` THEN 1 ELSE 0 END, s.line, s.col, s.id`)
 	if err != nil {
 		return fmt.Errorf("snapshot lookup: query symbols: %w", err)
 	}
 	defer rows.Close()
 
+	seenMethods := make(map[string]bool)
+	seenProperties := make(map[string]bool)
 	for rows.Next() {
 		info, err := scanSymbol(rows)
 		if err != nil {
@@ -88,16 +157,19 @@ func (l *SnapshotLookup) loadSymbols(tx *sql.Tx) error {
 		}
 
 		short := shortSymbolMember(info.Name)
+		class := strings.ToLower(info.ParentName)
 		switch info.Kind {
 		case string(analysis.SymbolKindMethod):
-			key := strings.ToLower(info.ParentName) + "\x00" + strings.ToLower(short)
-			if _, ok := l.methods[key]; !ok {
-				l.methods[key] = info
+			key := class + "\x00" + strings.ToLower(short)
+			if !seenMethods[key] {
+				seenMethods[key] = true
+				l.methodsByClass[class] = append(l.methodsByClass[class], info)
 			}
 		case string(analysis.SymbolKindProperty):
-			key := strings.ToLower(info.ParentName) + "\x00" + strings.TrimPrefix(short, "$")
-			if _, ok := l.properties[key]; !ok {
-				l.properties[key] = info
+			key := class + "\x00" + strings.TrimPrefix(short, "$")
+			if !seenProperties[key] {
+				seenProperties[key] = true
+				l.propertiesByClass[class] = append(l.propertiesByClass[class], info)
 			}
 		case string(analysis.SymbolKindFunction):
 			if info.ReturnType == "" {
@@ -302,133 +374,72 @@ func (l *SnapshotLookup) TemplateParamsOf(symbolName string) analysis.TemplatePa
 	return analysis.ParseTemplateParams(info.TemplateParams)
 }
 
-// TemplateArgsOf returns the encoded template arguments of a symbol.
-func (l *SnapshotLookup) TemplateArgsOf(symbolName string) string {
+// TemplateArgsOf returns the decoded template arguments of a symbol.
+func (l *SnapshotLookup) TemplateArgsOf(symbolName string) analysis.TemplateArgs {
 	info, ok := l.symbolsByName[symbolName]
 	if !ok {
-		return ""
+		return nil
 	}
-	return info.TemplateArgs
+	return analysis.ParseTemplateArgs(info.TemplateArgs)
 }
 
-// ParamTypesOf returns the encoded formal parameter types of a symbol.
-func (l *SnapshotLookup) ParamTypesOf(symbolName string) string {
+// ParamTypesOf returns the decoded formal parameter types of a symbol.
+func (l *SnapshotLookup) ParamTypesOf(symbolName string) []analysis.CallParam {
 	info, ok := l.symbolsByName[symbolName]
 	if !ok {
-		return ""
+		return nil
 	}
-	return info.ParamTypes
+	return analysis.ParseCallParams(info.ParamTypes)
 }
 
-// lookupMember returns the first declaration reached by the member lookup
-// order, mirroring SQL's byClassMember map followed by step iteration.
+// lookupMember returns the first declaration reached by the shared member
+// lookup policy. Method names are case-insensitive; property names are not.
 func (l *SnapshotLookup) lookupMember(class, member string, kind analysis.SymbolKind) (SymbolInfo, bool) {
-	var steps []memberLookupStep
-	if kind == analysis.SymbolKindMethod {
-		visited := make(map[string]bool)
-		l.collectMemberSteps(class, member, true, 0, visited, &steps)
-	} else {
-		for _, name := range l.orderedAncestors(class) {
-			steps = append(steps, memberLookupStep{class: name, member: member})
-		}
+	info, ok, err := resolveMember(snapshotMemberGraph{lookup: l}, class, member, kind, kind == analysis.SymbolKindMethod)
+	if err != nil {
+		return SymbolInfo{}, false
 	}
-
-	for _, step := range steps {
-		switch kind {
-		case analysis.SymbolKindMethod:
-			key := strings.ToLower(step.class) + "\x00" + strings.ToLower(step.member)
-			if info, ok := l.methods[key]; ok {
-				return info, true
-			}
-		case analysis.SymbolKindProperty:
-			key := strings.ToLower(step.class) + "\x00" + step.member
-			if info, ok := l.properties[key]; ok {
-				return info, true
-			}
-		}
-	}
-	return SymbolInfo{}, false
+	return info, ok
 }
 
-// orderedAncestors mirrors Storage.orderedAncestors over the snapshot: the
-// class itself, then traits recursively, parents recursively, and interfaces
-// recursively, with a case-insensitive visited set and the shared depth cap.
-func (l *SnapshotLookup) orderedAncestors(class string) []string {
-	var order []string
-	visited := make(map[string]bool)
-	var visit func(name string, depth int)
-	visit = func(name string, depth int) {
-		if name == "" {
-			return
-		}
-		key := strings.ToLower(name)
-		if visited[key] {
-			return
-		}
-		if depth > maxGraphDepth {
-			return
-		}
-		visited[key] = true
-		order = append(order, name)
-
-		for _, trait := range l.traitUses[key] {
-			visit(trait, depth+1)
-		}
-		for _, parent := range l.inheritance[key] {
-			visit(parent, depth+1)
-		}
-		for _, iface := range l.implementations[key] {
-			visit(iface, depth+1)
-		}
-	}
-	visit(class, 0)
-	return order
+// snapshotMemberGraph adapts the snapshot's in-memory maps to the member
+// lookup policy.
+type snapshotMemberGraph struct {
+	lookup *SnapshotLookup
 }
 
-// collectMemberSteps mirrors Storage.collectMemberSteps using snapshot edges
-// and adaptation rows, including alias chains, insteadof exclusions, and
-// private-alias visibility.
-func (l *SnapshotLookup) collectMemberSteps(name, want string, allowPrivate bool, depth int, visited map[string]bool, steps *[]memberLookupStep) {
-	if name == "" || depth > maxGraphDepth {
-		return
+func (g snapshotMemberGraph) relationTargets(relation memberRelation, from string) ([]string, error) {
+	key := strings.ToLower(from)
+	switch relation {
+	case relationInheritance:
+		return g.lookup.inheritance[key], nil
+	case relationImplementations:
+		return g.lookup.implementations[key], nil
+	case relationTraitUses:
+		return g.lookup.traitUses[key], nil
+	default:
+		return nil, nil
 	}
-	privateFlag := "0"
-	if allowPrivate {
-		privateFlag = "1"
-	}
-	key := strings.ToLower(name) + "|" + strings.ToLower(want) + "|" + privateFlag
-	if visited[key] {
-		return
-	}
-	visited[key] = true
+}
 
-	*steps = append(*steps, memberLookupStep{class: name, member: want})
+func (g snapshotMemberGraph) traitAdaptations(className string) ([]TraitAdaptation, error) {
+	return g.lookup.traitAliases[strings.ToLower(className)], nil
+}
 
-	adaptations := l.traitAliases[strings.ToLower(name)]
-
-	for _, adaptation := range adaptations {
-		if adaptation.Excluded || adaptation.AliasName == "" || !strings.EqualFold(adaptation.AliasName, want) {
-			continue
-		}
-		if !allowPrivate && strings.EqualFold(adaptation.Visibility, "private") {
-			continue
-		}
-		trait, method := resolveAliasTarget(adaptation.TraitName, adaptation.MethodName, adaptations)
-		l.collectMemberSteps(trait, method, allowPrivate, depth+1, visited, steps)
+func (g snapshotMemberGraph) memberDeclarations(classes []string, kind analysis.SymbolKind) ([]SymbolInfo, error) {
+	var byClass map[string][]SymbolInfo
+	switch kind {
+	case analysis.SymbolKindMethod:
+		byClass = g.lookup.methodsByClass
+	case analysis.SymbolKindProperty:
+		byClass = g.lookup.propertiesByClass
+	default:
+		return nil, nil
 	}
 
-	for _, trait := range l.traitUses[strings.ToLower(name)] {
-		if traitMethodExcluded(adaptations, trait, want) {
-			continue
-		}
-		l.collectMemberSteps(trait, want, allowPrivate, depth+1, visited, steps)
+	var out []SymbolInfo
+	for _, class := range classes {
+		out = append(out, byClass[strings.ToLower(class)]...)
 	}
-
-	for _, parent := range l.inheritance[strings.ToLower(name)] {
-		l.collectMemberSteps(parent, want, false, depth+1, visited, steps)
-	}
-
-	for _, iface := range l.implementations[strings.ToLower(name)] {
-		l.collectMemberSteps(iface, want, false, depth+1, visited, steps)
-	}
+	return out, nil
 }

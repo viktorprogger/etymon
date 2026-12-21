@@ -6,8 +6,20 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
 )
+
+// invalidationReader is the narrow read surface the invalidator needs from an
+// indexer. *indexer.Indexer implements it; tests inject failing implementations.
+type invalidationReader interface {
+	FindSymbolsByFile(filePath string) ([]store.SymbolInfo, error)
+	FileRelationFingerprint(filePath string) (string, error)
+	FilesDependingOnAny(fqcns []string) ([]string, error)
+}
+
+var _ invalidationReader = (*indexer.Indexer)(nil)
 
 // invalidator coalesces reindex work per file and fans a declaration change out
 // to the files that depend on it. Generation numbers make a stale queued run a
@@ -22,22 +34,44 @@ type invalidator struct {
 	generation map[string]uint64
 	lastRun    map[string]uint64
 	priority   map[string]struct{}
+
+	// readerFor resolves the read surface for a file. Production returns the
+	// server's indexer; tests replace it with a failing fake.
+	readerFor func(filePath string) invalidationReader
+	// reconcile applies a changed file to the index. Production delegates to
+	// the server; tests replace it to observe whether an aborted run got here.
+	reconcile func(filePath string)
 }
 
 func newInvalidator(server *Server) *invalidator {
-	return &invalidator{
+	inv := &invalidator{
 		server:     server,
 		enabled:    os.Getenv("PHP_LSP_INCREMENTAL_INVALIDATION") != "0",
 		generation: make(map[string]uint64),
 		lastRun:    make(map[string]uint64),
 		priority:   make(map[string]struct{}),
 	}
+	inv.readerFor = func(filePath string) invalidationReader {
+		idx := server.GetIndexerForFile(filePath)
+		if idx == nil {
+			return nil
+		}
+		return idx
+	}
+	inv.reconcile = func(filePath string) {
+		idx := server.GetIndexerForFile(filePath)
+		if idx == nil {
+			return
+		}
+		server.reconcileChangedFile(idx, filePath)
+	}
+	return inv
 }
 
 // Schedule requests a reindex of filePath. Repeated requests coalesce: the
 // queued run always processes the latest generation.
 func (inv *invalidator) Schedule(filePath string, priority bool) {
-	if filePath == "" || inv.server.reindexQueue == nil || inv.server.isStubPath(filePath) {
+	if filePath == "" || inv.server.reindexQueue == nil || !inv.server.originForPath(filePath).IsUserFacing() {
 		return
 	}
 	inv.mu.Lock()
@@ -89,29 +123,52 @@ func (inv *invalidator) run(filePath string) {
 	inv.mu.Unlock()
 	defer inv.finish(filePath, gen)
 
-	idx := inv.server.GetIndexerForFile(filePath)
-	if idx == nil {
-		return
-	}
 	if !inv.enabled {
-		inv.server.reconcileChangedFile(idx, filePath)
+		inv.reconcile(filePath)
 		return
 	}
 
-	oldSymbols, _ := idx.FindSymbolsByFile(filePath)
-	oldRelations, _ := idx.FileRelationFingerprint(filePath)
+	reader := inv.readerFor(filePath)
+	if reader == nil {
+		return
+	}
+
+	// A read error aborts this invalidation run. Treating it as "no old/new
+	// symbols" would miss dependents and leave a silently stale cascade.
+	oldSymbols, err := reader.FindSymbolsByFile(filePath)
+	if err != nil {
+		logger.Error("invalidation aborted: failed to read old symbols", "path", filePath, "error", err)
+		return
+	}
+	oldRelations, err := reader.FileRelationFingerprint(filePath)
+	if err != nil {
+		logger.Error("invalidation aborted: failed to read old relation fingerprint", "path", filePath, "error", err)
+		return
+	}
 	// Dependents are captured before the file's rows are replaced: a deleted
 	// class can otherwise lose its reverse edges mid-cascade.
 	beforeByOwner := make(map[string][]string)
 	for _, owner := range symbolOwnerClasses(oldSymbols) {
-		deps, _ := idx.FilesDependingOnAny([]string{owner})
+		deps, err := reader.FilesDependingOnAny([]string{owner})
+		if err != nil {
+			logger.Error("invalidation aborted: failed to read dependents before reindex", "path", filePath, "owner", owner, "error", err)
+			return
+		}
 		beforeByOwner[strings.ToLower(owner)] = deps
 	}
 
-	inv.server.reconcileChangedFile(idx, filePath)
+	inv.reconcile(filePath)
 
-	newSymbols, _ := idx.FindSymbolsByFile(filePath)
-	newRelations, _ := idx.FileRelationFingerprint(filePath)
+	newSymbols, err := reader.FindSymbolsByFile(filePath)
+	if err != nil {
+		logger.Error("invalidation aborted: failed to read new symbols", "path", filePath, "error", err)
+		return
+	}
+	newRelations, err := reader.FileRelationFingerprint(filePath)
+	if err != nil {
+		logger.Error("invalidation aborted: failed to read new relation fingerprint", "path", filePath, "error", err)
+		return
+	}
 	owners := changedOwnerClasses(oldSymbols, newSymbols)
 	if oldRelations != newRelations {
 		// Hierarchy, interface, trait use, or trait adaptation changes do not
@@ -129,7 +186,11 @@ func (inv *invalidator) run(filePath string) {
 		for _, path := range beforeByOwner[strings.ToLower(owner)] {
 			targets[path] = struct{}{}
 		}
-		after, _ := idx.FilesDependingOnAny([]string{owner})
+		after, err := reader.FilesDependingOnAny([]string{owner})
+		if err != nil {
+			logger.Error("invalidation aborted: failed to read dependents after reindex", "path", filePath, "owner", owner, "error", err)
+			return
+		}
 		for _, path := range after {
 			targets[path] = struct{}{}
 		}
@@ -149,11 +210,6 @@ func (inv *invalidator) finish(filePath string, gen uint64) {
 		delete(inv.lastRun, filePath)
 		delete(inv.priority, filePath)
 	}
-}
-
-func symbolSignature(sym store.SymbolInfo) string {
-	return sym.Kind + "\x00" + sym.ReturnType + "\x00" + sym.DeclaredType + "\x00" + sym.ParentName +
-		"\x00" + sym.TemplateParams + "\x00" + sym.TemplateArgs + "\x00" + sym.ParamTypes
 }
 
 func dedupeStrings(values []string) []string {
@@ -204,19 +260,19 @@ func symbolOwnerClasses(symbols []store.SymbolInfo) []string {
 // changedOwnerClasses returns the classes owning declarations that were added,
 // removed, or changed in type shape.
 func changedOwnerClasses(oldSyms, newSyms []store.SymbolInfo) []string {
-	oldMap := make(map[string]string, len(oldSyms))
-	newMap := make(map[string]string, len(newSyms))
+	oldMap := make(map[string]store.Signature, len(oldSyms))
+	newMap := make(map[string]store.Signature, len(newSyms))
 	oldOwner := make(map[string]string, len(oldSyms))
 	newOwner := make(map[string]string, len(newSyms))
 
 	for _, sym := range oldSyms {
 		key := sym.Name + "\x00" + sym.Kind
-		oldMap[key] = symbolSignature(sym)
+		oldMap[key] = store.SignatureFromSymbolInfo(sym)
 		oldOwner[key] = symbolOwner(sym)
 	}
 	for _, sym := range newSyms {
 		key := sym.Name + "\x00" + sym.Kind
-		newMap[key] = symbolSignature(sym)
+		newMap[key] = store.SignatureFromSymbolInfo(sym)
 		newOwner[key] = symbolOwner(sym)
 	}
 

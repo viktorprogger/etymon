@@ -453,10 +453,11 @@ namespace App;
 
 trait A { public function foo() {} public function baz() {} }
 trait B { public function foo() {} }
+trait C { public function foo() {} }
 
 class C {
-    use A, B {
-        A::foo insteadof B;
+    use A, B, C {
+        A::foo insteadof B, C;
         B::foo as bar;
         A::baz as private;
         B::foo as public baz2;
@@ -500,6 +501,7 @@ class C {
 	want := []row{
 		{"App\\A", "foo", "", "", false},
 		{"App\\B", "foo", "", "", true},
+		{"App\\C", "foo", "", "", true},
 		{"App\\B", "foo", "bar", "", false},
 		{"App\\A", "baz", "", "private", false},
 		{"App\\B", "foo", "baz2", "public", false},
@@ -530,6 +532,65 @@ class C {
 	defer doc.Tree.Close()
 	if _, err := ExtractSymbolsTreeSitter(doc); err != nil {
 		t.Fatalf("extract symbols error: %v", err)
+	}
+}
+
+// TestExtractSymbolsTreeSitter_NilDocumentReturnsError covers the nil-document
+// guard in ExtractSymbolsTreeSitter. It deliberately does not exercise Parse's
+// error path: Parse has no reachable error for malformed input because
+// tree-sitter recovers and always returns a tree.
+func TestExtractSymbolsTreeSitter_NilDocumentReturnsError(t *testing.T) {
+	doc := &Document{Path: "nil.php", Content: []byte("<?php")}
+	if _, err := ExtractSymbolsTreeSitter(doc); err == nil {
+		t.Fatalf("expected an error for a document without a tree")
+	}
+}
+
+func TestExtractSymbolsTreeSitter_PartiallyInvalidDocumentKeepsValidDeclarations(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+class Good {
+    public function keep(): void {}
+}
+
+class Broken {
+    public function oops( {
+}
+
+function after(): void {}
+`)
+	doc, err := Parse(context.Background(), src, "partial.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	found := make(map[string]bool)
+	for _, s := range symbols {
+		found[string(s.Kind)+" "+s.Name] = true
+	}
+	for _, want := range []string{
+		"class App\\Good",
+		"method App\\Good::keep",
+	} {
+		if !found[want] {
+			t.Errorf("missing declaration %q after malformed sibling; got %v", want, found)
+		}
+	}
+
+	// CHARACTERIZATION: tree-sitter recovers from the malformed `Broken` class
+	// body by treating the following top-level function as a member of that
+	// class, so it is reported as App\Broken::after rather than App\after.
+	// TODO: revisit this surprising recovery; it should probably be a top-level
+	// function once the malformed class is handled more precisely.
+	if !found["method App\\Broken::after"] {
+		t.Errorf("missing characterized declaration %q; got %v", "method App\\Broken::after", found)
 	}
 }
 

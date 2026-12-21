@@ -64,6 +64,41 @@ func TestResolveLocalUsageTypes(t *testing.T) {
 			resolved: []string{"App\\A::uniqueA"},
 		},
 		{
+			name:     "closure body is isolated from the enclosing scope",
+			body:     `function closureIsolation() { $x = new A(); $cl = function () { $x = new B(); }; $x->uniqueA(); }`,
+			resolved: []string{"App\\A::uniqueA"},
+		},
+		{
+			name:     "closure use by reference copies the outer variable",
+			body:     `function closureRefUse(A $a) { $fn = function () use (&$a) { $a->uniqueA(); }; }`,
+			resolved: []string{"App\\A::uniqueA"},
+		},
+		{
+			name:     "non-static closure binds this",
+			body:     `class S { public int $p; public function go(): void { $cl = function () { $this->p; }; } }`,
+			resolved: []string{"App\\S::p"},
+		},
+		{
+			name: "static closure does not bind this",
+			body: `class S { public int $p; public function go(): void { $cl = static function () { $this->p; }; } }`,
+			bare: []string{"p"},
+		},
+		{
+			name:     "elseif branch environment is merged",
+			body:     `function elseifMerge(bool $c, bool $d) { if ($c) { $z = new B(); } elseif ($d) { $z = new A(); } $z->uniqueA(); }`,
+			resolved: []string{"App\\A::uniqueA"},
+		},
+		{
+			name:     "elseif condition records usages",
+			body:     `function elseifCond(A $a, bool $c) { if ($c) {} elseif ($a->uniqueA()) {} }`,
+			resolved: []string{"App\\A::uniqueA"},
+		},
+		{
+			name:     "by-ref promoted parameter is keyed by its variable",
+			body:     `class R { public function __construct(private A &$a) { $a->uniqueA(); } }`,
+			resolved: []string{"App\\A::uniqueA"},
+		},
+		{
 			name: "reassignment kills earlier type",
 			body: `function reassignCase() { $x = new A(); $x = new B(); $x->uniqueA(); }`,
 			bare: []string{"uniqueA"},

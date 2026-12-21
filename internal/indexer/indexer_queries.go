@@ -1,0 +1,182 @@
+package indexer
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/store"
+)
+
+// QueryIndex is the read-only query surface of the index. It intentionally
+// contains only methods that answer questions about indexed state; lifecycle,
+// indexing, and maintenance operations stay on *Indexer.
+type QueryIndex interface {
+	FindDefinition(symbolName string) (*store.SymbolInfo, error)
+	FindReferences(symbolName string) ([]store.UsageInfo, error)
+	FindAllReferences(symbolName string) ([]store.UsageInfo, error)
+	FindMemberDefinition(class, member string) (*store.SymbolInfo, error)
+	MemberFamily(class, member string) ([]store.SymbolInfo, error)
+	FindImplementations(interfaceName string) ([]store.SymbolInfo, error)
+	FindChildren(parentName string) ([]store.SymbolInfo, error)
+	FindParents(childName string) ([]store.SymbolInfo, error)
+	FindMethodInterfaceImplementation(methodName, className string) ([]store.SymbolInfo, error)
+	FindInterfacesImplementedByClass(className string) ([]store.SymbolInfo, error)
+	FindSymbolsByFile(filePath string) ([]store.SymbolInfo, error)
+	FindUsagesByFile(filePath string) ([]store.UsageInfo, error)
+	FileDependencies(filePath string) ([]string, error)
+	FilesDependingOnAny(fqcns []string) ([]string, error)
+	FileRelationFingerprint(filePath string) (string, error)
+	FindSymbolByName(symbolName string) (*store.SymbolInfo, error)
+	GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error)
+}
+
+var _ QueryIndex = (*Indexer)(nil)
+
+func (i *Indexer) FindDefinition(symbolName string) (*store.SymbolInfo, error) {
+	return i.storage.FindDefinition(symbolName)
+}
+
+func (i *Indexer) FindReferences(symbolName string) ([]store.UsageInfo, error) {
+	return i.storage.FindReferences(symbolName)
+}
+
+// FindAllReferences expands member references across ancestors and descendants.
+func (i *Indexer) FindAllReferences(symbolName string) ([]store.UsageInfo, error) {
+	return i.storage.FindAllReferences(symbolName)
+}
+
+// FindMemberDefinition returns the declaration a member usage points at.
+func (i *Indexer) FindMemberDefinition(class, member string) (*store.SymbolInfo, error) {
+	return i.storage.FindMemberDefinition(class, member)
+}
+
+// MemberFamily returns declarations of a member across the type family.
+func (i *Indexer) MemberFamily(class, member string) ([]store.SymbolInfo, error) {
+	return i.storage.MemberFamily(class, member)
+}
+
+func (i *Indexer) FindImplementations(interfaceName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindImplementations(interfaceName)
+}
+
+func (i *Indexer) FindChildren(parentName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindChildren(parentName)
+}
+
+func (i *Indexer) FindParents(childName string) ([]store.SymbolInfo, error) {
+	return i.storage.FindParents(childName)
+}
+
+func (i *Indexer) FindMethodInterfaceImplementation(methodName, className string) ([]store.SymbolInfo, error) {
+	return i.storage.FindMethodInterfaceImplementation(methodName, className)
+}
+
+func (i *Indexer) FindInterfacesImplementedByClass(className string) ([]store.SymbolInfo, error) {
+	return i.storage.FindInterfacesImplementedByClass(className)
+}
+
+func (i *Indexer) FindSymbolsByFile(filePath string) ([]store.SymbolInfo, error) {
+	return i.storage.FindSymbolsByFile(filePath)
+}
+
+func (i *Indexer) FindUsagesByFile(filePath string) ([]store.UsageInfo, error) {
+	return i.storage.FindUsagesByFile(filePath)
+}
+
+// FileDependencies returns the FQCNs the file's declarations depend on.
+func (i *Indexer) FileDependencies(filePath string) ([]string, error) {
+	return i.storage.FileDependencies(filePath)
+}
+
+// FilesDependingOnAny returns files whose dependency set contains any FQCN.
+func (i *Indexer) FilesDependingOnAny(fqcns []string) ([]string, error) {
+	return i.storage.FilesDependingOnAny(fqcns)
+}
+
+// ClearStubsNotUnder drops stub-origin files from removed stub roots. It is a
+// maintenance operation, not a read query, so it is not part of QueryIndex.
+func (i *Indexer) ClearStubsNotUnder(roots []string) error {
+	return i.storage.ClearStubsNotUnder(roots)
+}
+
+// FileRelationFingerprint returns a canonical fingerprint of the hierarchy and
+// trait relationship rows owned by classes declared in filePath.
+func (i *Indexer) FileRelationFingerprint(filePath string) (string, error) {
+	return i.storage.FileRelationFingerprint(filePath)
+}
+
+func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error) {
+	return i.storage.FindSymbolByName(symbolName)
+}
+
+func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
+	logger.Debug("GetSymbolAtPosition called", "filePath", filePath, "line", line, "column", column)
+
+	// First check if we're on a usage - if so, find the definition
+	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)
+	if err == nil && usageSymbol != nil {
+		logger.Debug("found usage symbol", "symbolName", usageSymbol.SymbolName)
+		// Member usages point at a method or property declaration, which is
+		// not a class-like symbol and needs the member-aware lookup.
+		if class, member, ok := splitMemberName(usageSymbol.SymbolName); ok {
+			def, err := i.storage.FindMemberDefinition(class, member)
+			if err == nil && def != nil {
+				return def, nil
+			}
+		}
+		// Found a usage, now get the definition
+		def, err := i.storage.FindDefinition(usageSymbol.SymbolName)
+		if err == nil && def != nil {
+			return def, nil
+		}
+		// If definition not found, fall through to original logic
+	}
+
+	// If not on a usage, look for declarations in this file only
+	symbols, err := i.storage.GetSymbolsByFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get symbols for file: %w", err)
+	}
+
+	logger.Debug("found symbols in file", "count", len(symbols))
+
+	// Find symbol closest to the requested line
+	var closestSymbol *store.SymbolInfo
+	minDistance := 1000000
+
+	for idx := range symbols {
+		distance := abs(symbols[idx].Line - (line + 1)) // Convert 0-based LSP line to 1-based DB line
+		logger.Debug("checking symbol", "symbolName", symbols[idx].Name, "symbolLine", symbols[idx].Line, "targetLine", line+1, "distance", distance)
+		if distance < minDistance {
+			minDistance = distance
+			closestSymbol = &symbols[idx]
+		}
+	}
+
+	if closestSymbol == nil {
+		return nil, fmt.Errorf("no symbol found near position %d:%d", line, column)
+	}
+
+	logger.Debug("found closest symbol", "symbolName", closestSymbol.Name, "distance", minDistance)
+	return closestSymbol, nil
+}
+
+func (i *Indexer) getUsageAtPosition(filePath string, line, column int) (*store.UsageInfo, error) {
+	// LSP coordinates are 0-based; DB stores 1-based
+	return i.storage.FindUsageAtPosition(filePath, line+1, column+1)
+}
+
+func splitMemberName(name string) (string, string, bool) {
+	if idx := strings.Index(name, "::"); idx >= 0 {
+		return name[:idx], name[idx+2:], true
+	}
+	return "", name, false
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}

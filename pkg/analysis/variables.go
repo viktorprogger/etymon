@@ -57,18 +57,6 @@ func IsRenameableVariable(name string) bool {
 	return true
 }
 
-func isScopeKind(kind string) bool {
-	switch kind {
-	case "function_definition", "method_declaration", "anonymous_function", "arrow_function":
-		return true
-	}
-	return false
-}
-
-func isNamedScopeKind(kind string) bool {
-	return kind == "function_definition" || kind == "method_declaration"
-}
-
 func nodeIsAncestor(ancestor, node *treesitter.Node) bool {
 	start, end := ancestor.StartByte(), ancestor.EndByte()
 	return node.StartByte() >= start && node.EndByte() <= end
@@ -83,36 +71,6 @@ func nodeTextBytes(n *treesitter.Node, content []byte) string {
 		return ""
 	}
 	return string(content[start:end])
-}
-
-func closureUseContains(scope *treesitter.Node, name string, content []byte) bool {
-	var useClause *treesitter.Node
-	for i := uint(0); i < scope.NamedChildCount(); i++ {
-		ch := scope.NamedChild(i)
-		if ch != nil && ch.Kind() == "anonymous_function_use_clause" {
-			useClause = ch
-			break
-		}
-	}
-	if useClause == nil {
-		return false
-	}
-	var walk func(n *treesitter.Node) bool
-	walk = func(n *treesitter.Node) bool {
-		if n == nil {
-			return false
-		}
-		if n.Kind() == "variable_name" {
-			return strings.TrimPrefix(nodeTextBytes(n, content), "$") == name
-		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
-			if walk(n.NamedChild(i)) {
-				return true
-			}
-		}
-		return false
-	}
-	return walk(useClause)
 }
 
 func scopeDeclaresParameter(scope *treesitter.Node, name string, content []byte) bool {
@@ -174,6 +132,24 @@ func VariableAt(doc *Document, offset int) (string, int, int, error) {
 	return name, int(selected.StartByte()), int(selected.EndByte()), nil
 }
 
+// isPropertyDeclarationVariable reports whether n is the name of a property
+// declaration or a promoted constructor property. Those positions belong to
+// the member-rename path, not the local-variable path.
+func isPropertyDeclarationVariable(n *treesitter.Node) bool {
+	if n == nil {
+		return false
+	}
+	parent := n.Parent()
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind() {
+	case "property_element", "property_promotion_parameter":
+		return true
+	}
+	return false
+}
+
 // variablePathAt returns the node path to offset and the innermost variable.
 func variablePathAt(doc *Document, offset int) ([]*treesitter.Node, *treesitter.Node, error) {
 	if doc == nil || doc.Tree == nil || doc.Tree.RootNode() == nil {
@@ -210,6 +186,9 @@ func variablePathAt(doc *Document, offset int) ([]*treesitter.Node, *treesitter.
 
 	for idx := len(path) - 1; idx >= 0; idx-- {
 		if path[idx].Kind() == "variable_name" {
+			if isPropertyDeclarationVariable(path[idx]) {
+				return path, nil, ErrNoVariableAtPosition
+			}
 			return path, path[idx], nil
 		}
 	}
@@ -293,7 +272,7 @@ func CollectVariableRenameEdits(doc *Document, offset int, newName string) ([]Ra
 			if isNamedScopeKind(n.Kind()) {
 				return
 			}
-			if n.Kind() == "anonymous_function" || n.Kind() == "arrow_function" {
+			if isClosureKind(n.Kind()) {
 				if scopeDeclaresParameter(n, oldName, doc.Content) {
 					return
 				}

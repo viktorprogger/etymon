@@ -28,7 +28,7 @@ class X extends Base implements I {
     /** @var B|int */
     public $docProp;
 
-    public function __construct(private int $n, protected B $b) {}
+    public function __construct(private int $n, protected B $b, private int &$ref) {}
 
     /** @return B|int */
     public function m(int $a, B $b): ?B {
@@ -65,6 +65,7 @@ class X extends Base implements I {
 	}{
 		{symbol: "App\\X::m", field: "return", want: "Foo\\Bar"},
 		{symbol: "App\\X::__construct", field: "return", want: "App\\X"},
+		{symbol: "App\\X::__construct", field: "params", want: "$n=int;$b=Foo\\Bar;$ref=int"},
 		{symbol: "App\\X::$prop", field: "declared", want: "Foo\\Bar"},
 		{symbol: "App\\X::$docProp", field: "declared", want: "Foo\\Bar|int"},
 		{symbol: "App\\I::save", field: "return", want: "Foo\\Bar"},
@@ -86,6 +87,8 @@ class X extends Base implements I {
 				got = sym.ReturnType.String()
 			case "declared":
 				got = sym.DeclaredType.String()
+			case "params":
+				got = sym.ParamTypes
 			}
 			if got != tt.want {
 				t.Fatalf("%s %s type = %q, want %q", tt.symbol, tt.field, got, tt.want)

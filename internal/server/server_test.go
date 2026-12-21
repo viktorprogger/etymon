@@ -5,6 +5,9 @@ import (
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/viktorprogger/php-etymon/internal/config"
+	"github.com/viktorprogger/php-etymon/internal/store"
 )
 
 func TestNewServer(t *testing.T) {
@@ -135,5 +138,31 @@ func TestCreateHandler(t *testing.T) {
 
 	if handler.WorkspaceExecuteCommand == nil {
 		t.Error("ExecuteCommand handler should not be nil")
+	}
+}
+
+func TestOriginForPath(t *testing.T) {
+	srv := &Server{config: &config.Config{StubPaths: []string{"/stubs"}}}
+
+	cases := []struct {
+		path string
+		want store.Origin
+	}{
+		{"/stubs", store.OriginStub},
+		{"/stubs/PDO.php", store.OriginStub},
+		{"/stubs-other/PDO.php", store.OriginWorkspace},
+		{"/workspace/App.php", store.OriginWorkspace},
+	}
+	for _, tc := range cases {
+		if got := srv.originForPath(tc.path); got != tc.want {
+			t.Errorf("originForPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+		if got := srv.isStubPath(tc.path); got != tc.want.IsStub() {
+			t.Errorf("isStubPath(%q) = %v, want %v", tc.path, got, tc.want.IsStub())
+		}
+	}
+
+	if got := (&Server{}).originForPath("/stubs/PDO.php"); got != store.OriginWorkspace {
+		t.Errorf("originForPath without config = %q, want workspace", got)
 	}
 }

@@ -7,111 +7,6 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-func classSymbolAt(name, path string) analysis.Symbol {
-	sym := testSymbol(name, analysis.SymbolKindClass, "", 0)
-	sym.FilePath = path
-	return sym
-}
-
-func deltaTestMethod(name, returnType string) analysis.Symbol {
-	return analysis.Symbol{
-		Name:       name,
-		Kind:       analysis.SymbolKindMethod,
-		ParentName: "App\\Foo",
-		FilePath:   "/a.php",
-		ReturnType: analysis.ParseCanonicalType(returnType),
-	}
-}
-
-func TestReindexFilesWithDeltas(t *testing.T) {
-	storage, err := NewStorage(filepath.Join(t.TempDir(), "deltas.db"))
-	if err != nil {
-		t.Fatalf("Failed to create storage: %v", err)
-	}
-	defer storage.Close()
-
-	first, err := storage.ReindexFilesWithDeltas([]FileSymbols{{
-		FilePath: "/a.php",
-		MtimeNs:  1,
-		Size:     10,
-		Symbols: []analysis.Symbol{
-			classSymbolAt("App\\Foo", "/a.php"),
-			deltaTestMethod("App\\Foo::bar", "int"),
-			deltaTestMethod("App\\Foo::gone", "string"),
-		},
-		Deps: []string{"App\\Dep"},
-	}})
-	if err != nil {
-		t.Fatalf("first reindex failed: %v", err)
-	}
-	if len(first) != 1 || first[0].BodyChanged {
-		t.Fatalf("new file must not be body-only: %+v", first)
-	}
-	if len(first[0].OldSignatures) != 0 || len(first[0].NewSignatures) != 3 {
-		t.Fatalf("unexpected first delta: %+v", first[0])
-	}
-	if len(first[0].OldDeps) != 0 {
-		t.Fatalf("new file must have no old deps: %+v", first[0])
-	}
-
-	same, err := storage.ReindexFilesWithDeltas([]FileSymbols{{
-		FilePath: "/a.php",
-		MtimeNs:  2,
-		Size:     10,
-		Symbols: []analysis.Symbol{
-			classSymbolAt("App\\Foo", "/a.php"),
-			deltaTestMethod("App\\Foo::bar", "int"),
-			deltaTestMethod("App\\Foo::gone", "string"),
-		},
-		Deps: []string{"App\\Dep"},
-	}})
-	if err != nil {
-		t.Fatalf("second reindex failed: %v", err)
-	}
-	if !same[0].BodyChanged {
-		t.Fatalf("unchanged signatures must be body-only: %+v", same[0])
-	}
-	if len(same[0].OldDeps) != 1 || same[0].OldDeps[0] != "App\\Dep" {
-		t.Fatalf("old deps not captured: %+v", same[0])
-	}
-
-	changed, err := storage.ReindexFilesWithDeltas([]FileSymbols{{
-		FilePath: "/a.php",
-		MtimeNs:  3,
-		Size:     10,
-		Symbols: []analysis.Symbol{
-			classSymbolAt("App\\Foo", "/a.php"),
-			deltaTestMethod("App\\Foo::bar", "string"),
-		},
-		Deps: []string{"App\\Other"},
-	}})
-	if err != nil {
-		t.Fatalf("third reindex failed: %v", err)
-	}
-	if changed[0].BodyChanged {
-		t.Fatalf("changed return type must not be body-only: %+v", changed[0])
-	}
-	if _, ok := changed[0].OldSignatures[signatureKey(Signature{Name: "App\\Foo::gone", Kind: "method"})]; !ok {
-		t.Fatalf("removed signature missing from old map: %+v", changed[0])
-	}
-	if _, ok := changed[0].NewSignatures[signatureKey(Signature{Name: "App\\Foo::gone", Kind: "method"})]; ok {
-		t.Fatalf("removed signature still in new map: %+v", changed[0])
-	}
-	oldBar := changed[0].OldSignatures[signatureKey(Signature{Name: "App\\Foo::bar", Kind: "method"})]
-	newBar := changed[0].NewSignatures[signatureKey(Signature{Name: "App\\Foo::bar", Kind: "method"})]
-	if oldBar.ReturnType != "int" || newBar.ReturnType != "string" {
-		t.Fatalf("return type delta wrong: old=%q new=%q", oldBar.ReturnType, newBar.ReturnType)
-	}
-
-	deps, err := storage.FileDependencies("/a.php")
-	if err != nil {
-		t.Fatalf("FileDependencies failed: %v", err)
-	}
-	if len(deps) != 1 || deps[0] != "App\\Other" {
-		t.Fatalf("stale dependency survived reindex: %v", deps)
-	}
-}
-
 func TestFilesDependingOnAny(t *testing.T) {
 	storage, err := NewStorage(filepath.Join(t.TempDir(), "reverse.db"))
 	if err != nil {
@@ -163,15 +58,15 @@ func TestFileStateOriginAndStubLifecycle(t *testing.T) {
 	workspaceClass.FilePath = "/project/PDO.php"
 
 	if err := storage.ReindexFiles([]FileSymbols{
-		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/stubs", Symbols: []analysis.Symbol{stubClass}},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginStub.String(), OriginRoot: "/stubs", Symbols: []analysis.Symbol{stubClass}},
 	}); err != nil {
 		t.Fatalf("stub ReindexFiles failed: %v", err)
 	}
 
 	upToDate, err := storage.BatchCheckFilesUpToDate([]FileCheckInfo{
-		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/stubs"},
-		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "workspace"},
-		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/other"},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginStub.String(), OriginRoot: "/stubs"},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginWorkspace.String()},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginStub.String(), OriginRoot: "/other"},
 	})
 	if err != nil {
 		t.Fatalf("BatchCheckFilesUpToDate failed: %v", err)
@@ -182,8 +77,8 @@ func TestFileStateOriginAndStubLifecycle(t *testing.T) {
 	// The map is keyed by path, so check origin mismatches directly through a
 	// single-entry query each.
 	for _, info := range []FileCheckInfo{
-		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "workspace"},
-		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/other"},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginWorkspace.String()},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginStub.String(), OriginRoot: "/other"},
 	} {
 		res, err := storage.BatchCheckFilesUpToDate([]FileCheckInfo{info})
 		if err != nil {
@@ -273,7 +168,7 @@ func TestClearStubsNotUnderEmptyRemovesAllStubs(t *testing.T) {
 	ws := testSymbol("App\\Foo", analysis.SymbolKindClass, "", 0)
 	ws.FilePath = "/project/Foo.php"
 	if err := storage.ReindexFiles([]FileSymbols{
-		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: "stub", OriginRoot: "/stubs", Symbols: []analysis.Symbol{stub}},
+		{FilePath: "/stubs/PDO.php", MtimeNs: 1, Size: 1, Origin: OriginStub.String(), OriginRoot: "/stubs", Symbols: []analysis.Symbol{stub}},
 		{FilePath: "/project/Foo.php", MtimeNs: 1, Size: 1, Symbols: []analysis.Symbol{ws}},
 	}); err != nil {
 		t.Fatalf("ReindexFiles failed: %v", err)
@@ -286,5 +181,24 @@ func TestClearStubsNotUnderEmptyRemovesAllStubs(t *testing.T) {
 	}
 	if rows, _ := storage.GetSymbolsByFile("/project/Foo.php"); len(rows) == 0 {
 		t.Fatal("workspace rows were removed")
+	}
+}
+
+func TestSignatureFromSymbolInfoIncludesTemplateFields(t *testing.T) {
+	base := SymbolInfo{Kind: "method", ReturnType: "T", ParamTypes: "$x=T"}
+	changed := base
+	changed.ParamTypes = "$x=U"
+	if SignatureFromSymbolInfo(base) == SignatureFromSymbolInfo(changed) {
+		t.Fatal("signature must change when parameter types change")
+	}
+	changed = base
+	changed.TemplateParams = "T"
+	if SignatureFromSymbolInfo(base) == SignatureFromSymbolInfo(changed) {
+		t.Fatal("signature must change when template params change")
+	}
+	changed = base
+	changed.TemplateArgs = "App\\Collection<T>"
+	if SignatureFromSymbolInfo(base) == SignatureFromSymbolInfo(changed) {
+		t.Fatal("signature must change when template args change")
 	}
 }

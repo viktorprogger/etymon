@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/viktorprogger/php-etymon/internal/store"
 )
 
 // generateTwoPassFixture writes a synthetic project with inheritance chains,
@@ -78,8 +81,11 @@ func BenchmarkTwoPassIndexing(b *testing.B) {
 	const classes = 60
 
 	for n := 0; n < b.N; n++ {
+		// Fixture generation is setup, not the measured indexing work.
+		b.StopTimer()
 		dir := b.TempDir()
 		generateTwoPassFixture(b, dir, classes)
+		b.StartTimer()
 
 		idx, err := NewIndexer(IndexerConfig{
 			RootPath: dir,
@@ -115,6 +121,15 @@ func BenchmarkTwoPassIndexing(b *testing.B) {
 		var memAfter runtime.MemStats
 		runtime.ReadMemStats(&memAfter)
 
+		// Informational only, no thresholds: for the 60-class fixture the
+		// snapshot is O(10^3) rows, the live heap delta is O(1 MB), and total
+		// allocation is O(10 MB), so a regression shows up as an
+		// order-of-magnitude change across runs.
+		snapshotRows, err := store.SnapshotRowCount(idx.storage)
+		if err != nil {
+			b.Fatalf("SnapshotRowCount failed: %v", err)
+		}
+
 		idx.Stop()
 
 		b.ReportMetric(wall.Seconds()*1000, "wall-ms")
@@ -125,10 +140,80 @@ func BenchmarkTwoPassIndexing(b *testing.B) {
 		b.ReportMetric(float64(atomic.LoadInt64(&idx.profileStats.pass1Reruns)), "pass1-reruns")
 		b.ReportMetric(float64(resolved), "resolved-usages")
 		b.ReportMetric(float64(bare), "bare-usages")
+		b.ReportMetric(float64(snapshotRows), "snapshot-rows")
 		heapDelta := int64(memAfter.HeapAlloc) - int64(memBefore.HeapAlloc)
 		if heapDelta < 0 {
 			heapDelta = 0
 		}
 		b.ReportMetric(float64(heapDelta)/1024/1024, "heap-delta-MB")
+		allocBytes := int64(memAfter.TotalAlloc) - int64(memBefore.TotalAlloc)
+		if allocBytes < 0 {
+			allocBytes = 0
+		}
+		b.ReportMetric(float64(allocBytes), "alloc-B")
+	}
+}
+
+// TestIndexerFallsBackToSQLWhenSnapshotTooLarge injects a tiny snapshot row cap
+// so NewSnapshotLookup fails during initial indexing. The indexer must log the
+// failure, keep the full index set, and still reach readiness using SQL lookups.
+func TestIndexerFallsBackToSQLWhenSnapshotTooLarge(t *testing.T) {
+	prev := store.MaxSnapshotRows
+	store.MaxSnapshotRows = 1
+	t.Cleanup(func() { store.MaxSnapshotRows = prev })
+
+	dir := t.TempDir()
+	writePHPFile(t, dir, "A.php", `<?php
+namespace App;
+class A {
+    public function getB(): B {}
+}
+`)
+	writePHPFile(t, dir, "B.php", `<?php
+namespace App;
+class B {
+    public function run(): void {}
+}
+`)
+	caller := writePHPFile(t, dir, "caller.php", `<?php
+namespace App;
+function useIt(A $a) {
+    $a->getB()->run();
+}
+`)
+
+	idx, err := NewIndexer(IndexerConfig{
+		RootPath: dir,
+		DBPath:   filepath.Join(dir, "test.db"),
+	})
+	if err != nil {
+		t.Fatalf("NewIndexer failed: %v", err)
+	}
+	t.Cleanup(idx.Stop)
+
+	if err := idx.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	idx.WaitForReady()
+
+	// (a) The builder really refuses this index at the injected cap.
+	if _, err := store.NewSnapshotLookup(idx.storage); !errors.Is(err, store.ErrSnapshotTooLarge) {
+		t.Fatalf("NewSnapshotLookup error = %v, want ErrSnapshotTooLarge", err)
+	}
+
+	// (b) Readiness was reached through the SQL fallback with a complete
+	// secondary index set, and SQL lookups still resolve cross-file chains.
+	if idx.indexesDropped.Load() {
+		t.Fatal("indexes remained dropped after WaitForReady")
+	}
+	if err := idx.ReindexFile(caller); err != nil {
+		t.Fatalf("ReindexFile failed: %v", err)
+	}
+	names := usageNames(t, idx, caller)
+	if !containsName(names, "App\\A::getB") {
+		t.Fatalf("cross-file method getB not resolved via SQL fallback; usages = %v", names)
+	}
+	if !containsName(names, "App\\B::run") {
+		t.Fatalf("chained method run not resolved via SQL fallback; usages = %v", names)
 	}
 }

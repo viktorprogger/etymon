@@ -93,6 +93,19 @@ PHP code analysis using tree-sitter for AST-based parsing.
 - Embedded query files for symbol extraction
 - Handles nested namespaces and complex use statements
 
+**Process-wide tree-sitter allocator (important)**: importing `pkg/analysis`
+reconfigures tree-sitter's process-global allocator in its `init`
+(`pkg/analysis/tsallocator.go`): it resets it to the libc allocator to avoid the
+C->Go->C transitions of go-tree-sitter's shims. This affects every tree-sitter
+object in the process, and tree-sitter requires one allocator per object for its
+whole lifetime. `pkg/analysis` therefore must not be used in a process that
+already created tree-sitter objects (parsers, trees, queries, languages, ...)
+before the package initialized. An embedder that uses tree-sitter itself must
+import `pkg/analysis` (directly or transitively) before creating any tree-sitter
+object - typically from `main` or the package that owns the tree-sitter setup -
+or must not import it into that process at all. See the package documentation in
+`pkg/analysis/doc.go`.
+
 ### 4. Storage (`pkg/store/`)
 
 SQLite-based persistent storage for symbols and relationships.
@@ -220,14 +233,26 @@ Server → Initialize Response (capabilities)
 
 ### Incremental invalidation
 
-- `Storage.ReindexFilesWithDeltas` captures a file's old declaration signatures and
-  dependency set inside the transaction that replaces them, and returns a `FileDelta`
-  (old/new signatures, old dependencies, body-only flag).
-- `file_deps` doubles as a reverse index: `FilesDependingOnAny` finds the files that
-  must be re-resolved when a class signature changes or disappears.
 - The server's invalidator coalesces reindex requests per file with generation
-  counters and fans a changed owner class out to its dependents. Cascades terminate
-  because a dependent whose signatures did not change schedules nothing further.
+  counters, so a stale queued run is a no-op and a newer run always processes the
+  latest generation.
+- For one file it performs a read-diff-read around the reconcile: it reads the
+  file's symbols and relation fingerprint, captures the current dependents of each
+  owner class, calls `reconcileChangedFile`, then reads symbols and relations
+  again. Dependents are captured before replacement because a removed class loses
+  its reverse edges mid-cascade.
+- Declaration identity is the `store.Signature` built from each symbol (name, kind,
+  and the type-bearing fields: return/declared type, template params/args, parameter
+  types). Diffs are per owner class: an added, removed or type-shape-changed
+  declaration invalidates its owner, while a body-only change leaves every
+  signature equal and schedules nothing further. Cascades therefore terminate.
+- If the relation fingerprint changed (hierarchy, interface, trait use or trait
+  adaptation), all old and new owner classes are invalidated even when no
+  declaration row changed, since dependents must still re-resolve.
+- `file_deps` doubles as a reverse index: `FilesDependingOnAny` finds the files that
+  must be re-resolved for an invalidated owner, both before and after the reconcile.
+- With `PHP_LSP_INCREMENTAL_INVALIDATION=0` the invalidator only reconciles the file
+  and performs no fan-out.
 - On-demand handlers flush the change throttle and wait only for the request's
   paths (`reindexQueue.WaitFor`) instead of the whole workspace. Priority marking
   orders the flushed batch, but the existing goroutine-per-file queue gives

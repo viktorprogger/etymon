@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -57,9 +58,83 @@ func TestChangedOwnerClasses(t *testing.T) {
 		t.Fatalf("unchanged signatures must not invalidate: %v", bodyOnly)
 	}
 
+	templateChanged := append([]store.SymbolInfo(nil), newSyms...)
+	templateChanged[1].TemplateParams = "T"
+	if got := changedOwnerClasses(newSyms, templateChanged); len(got) != 1 || got[0] != "App\\Foo" {
+		t.Fatalf("template param change must invalidate the owner: %v", got)
+	}
+
 	removedFile := changedOwnerClasses(oldSyms, nil)
 	if len(removedFile) != 1 || removedFile[0] != "App\\Foo" {
 		t.Fatalf("deleted file must invalidate every owner: %v", removedFile)
+	}
+}
+
+// failingInvalidationReader fails one read method while the others succeed.
+type failingInvalidationReader struct {
+	symbolsErr     error
+	fingerprintErr error
+	dependentsErr  error
+	symbols        []store.SymbolInfo
+}
+
+func (f *failingInvalidationReader) FindSymbolsByFile(string) ([]store.SymbolInfo, error) {
+	if f.symbolsErr != nil {
+		return nil, f.symbolsErr
+	}
+	return f.symbols, nil
+}
+
+func (f *failingInvalidationReader) FileRelationFingerprint(string) (string, error) {
+	if f.fingerprintErr != nil {
+		return "", f.fingerprintErr
+	}
+	return "fingerprint", nil
+}
+
+func (f *failingInvalidationReader) FilesDependingOnAny([]string) ([]string, error) {
+	if f.dependentsErr != nil {
+		return nil, f.dependentsErr
+	}
+	return nil, nil
+}
+
+func TestInvalidatorAbortsOnReadError(t *testing.T) {
+	boom := errors.New("storage unavailable")
+	owner := []store.SymbolInfo{{Name: "App\\Foo", Kind: "class"}}
+
+	cases := []struct {
+		name   string
+		reader *failingInvalidationReader
+	}{
+		{"old symbols", &failingInvalidationReader{symbolsErr: boom}},
+		{"old relation fingerprint", &failingInvalidationReader{fingerprintErr: boom, symbols: owner}},
+		{"dependents before reindex", &failingInvalidationReader{dependentsErr: boom, symbols: owner}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			queue := newReindexQueue()
+			inv := newInvalidator(&Server{reindexQueue: queue})
+			inv.enabled = true
+			inv.readerFor = func(string) invalidationReader { return tc.reader }
+
+			reconciled := false
+			inv.reconcile = func(string) { reconciled = true }
+			inv.generation["/a.php"] = 1
+
+			inv.run("/a.php")
+
+			if reconciled {
+				t.Fatal("a failed read must abort before reconciliation")
+			}
+			queue.mu.Lock()
+			inflight := len(queue.inflight)
+			queue.mu.Unlock()
+			if inflight != 0 {
+				t.Fatalf("a failed read must schedule nothing, got %d queued paths", inflight)
+			}
+		})
 	}
 }
 
@@ -116,23 +191,4 @@ func TestReindexQueueWaitFor(t *testing.T) {
 		t.Fatal("WaitFor did not wake on completion")
 	}
 	q.Wait()
-}
-
-func TestSymbolSignatureIncludesTemplateFields(t *testing.T) {
-	base := store.SymbolInfo{Kind: "method", ReturnType: "T", ParamTypes: "$x=T"}
-	changed := base
-	changed.ParamTypes = "$x=U"
-	if symbolSignature(base) == symbolSignature(changed) {
-		t.Fatal("symbolSignature must change when parameter types change")
-	}
-	changed = base
-	changed.TemplateParams = "T"
-	if symbolSignature(base) == symbolSignature(changed) {
-		t.Fatal("symbolSignature must change when template params change")
-	}
-	changed = base
-	changed.TemplateArgs = "App\\Collection<T>"
-	if symbolSignature(base) == symbolSignature(changed) {
-		t.Fatal("symbolSignature must change when template args change")
-	}
 }

@@ -110,11 +110,10 @@ func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 		default:
 			continue
 		}
-		nameNode := p.ChildByFieldName("name")
-		if nameNode == nil {
+		name := normalizedVariableName(p.ChildByFieldName("name"), doc.Content)
+		if name == "" {
 			continue
 		}
-		name := nodeText(nameNode, doc.Content)
 
 		var typ Type
 		if typeNode := p.ChildByFieldName("type"); typeNode != nil {

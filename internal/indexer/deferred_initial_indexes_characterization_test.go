@@ -1,46 +1,38 @@
 package indexer
 
 import (
+	"database/sql"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"testing"
+
+	"github.com/viktorprogger/php-etymon/internal/store"
 )
 
-// exp13SecondaryIndexes is the exact set of secondary indexes created by
-// store.Storage.CreateIndexes and dropped by store.Storage.DropIndexes.
-var exp13SecondaryIndexes = []string{
-	"idx_symbols_name",
-	"idx_symbols_kind",
-	"idx_symbols_file",
-	"idx_parent",
-	"idx_child",
-	"idx_implementations_interface",
-	"idx_implementations_class",
-	"idx_usages_symbol",
-	"idx_usages_file",
-	"idx_usages_position",
-	"idx_file_state_path",
-	"idx_file_state_origin",
-	"idx_file_deps_fqcn",
-	"idx_trait_uses_trait",
-	"idx_trait_aliases_method",
-	"idx_symbols_kind_parent_lower",
-	"idx_symbols_kind_name_lower",
-	"idx_usages_symbol_lower",
-	"idx_inheritance_child_lower",
-	"idx_inheritance_parent_lower",
-	"idx_implementations_class_lower",
-	"idx_implementations_interface_lower",
-	"idx_trait_uses_class_lower",
-	"idx_trait_uses_trait_lower",
-	"idx_trait_aliases_class_lower",
-	"idx_file_deps_fqcn_lower",
+// freshSecondaryIndexNames returns the full secondary-index set created by the
+// current schema on a fresh database. It is the expected contract for the
+// indexer lifecycle instead of a hardcoded list that invites blind updates.
+func freshSecondaryIndexNames(t *testing.T) map[string]bool {
+	t.Helper()
+	fresh, err := store.NewStorage(filepath.Join(t.TempDir(), "fresh_schema.db"))
+	if err != nil {
+		t.Fatalf("NewStorage for fresh schema: %v", err)
+	}
+	names := indexNames(t, fresh.DB())
+	if err := fresh.Close(); err != nil {
+		t.Fatalf("close fresh schema storage: %v", err)
+	}
+	if len(names) == 0 {
+		t.Fatal("fresh schema created no secondary indexes")
+	}
+	return names
 }
 
-func exp13IndexNames(t *testing.T, idx *Indexer) map[string]bool {
+func indexNames(t *testing.T, db *sql.DB) map[string]bool {
 	t.Helper()
-	rows, err := idx.storage.DB().Query(
+	rows, err := db.Query(
 		`SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
 	)
 	if err != nil {
@@ -117,15 +109,11 @@ function run%d(Target $t): void {
 		t.Fatal("indexes remained dropped after WaitForReady returned")
 	}
 
-	got := exp13IndexNames(t, idx)
-	for _, name := range exp13SecondaryIndexes {
-		if !got[name] {
-			t.Errorf("secondary index %s missing after WaitForReady; present indexes: %v", name, sortedIndexNames(got))
-		}
-	}
-	if len(got) != len(exp13SecondaryIndexes) {
-		t.Errorf("found %d secondary indexes after WaitForReady, want %d: %v",
-			len(got), len(exp13SecondaryIndexes), sortedIndexNames(got))
+	expected := freshSecondaryIndexNames(t)
+	got := indexNames(t, idx.storage.DB())
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("secondary indexes after WaitForReady:\n got:  %v\n want: %v (fresh schema)",
+			sortedIndexNames(got), sortedIndexNames(expected))
 	}
 
 	// A representative caller must have its Pass 2 usage rows persisted.

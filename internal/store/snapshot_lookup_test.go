@@ -1,9 +1,12 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
@@ -45,7 +48,7 @@ func snapshotSymbol(name string, kind analysis.SymbolKind, parent string, line i
 	}
 }
 
-func snapshotFileSymbols(path, origin string, symbols ...analysis.Symbol) FileSymbols {
+func snapshotFileSymbols(path string, origin Origin, symbols ...analysis.Symbol) FileSymbols {
 	for i := range symbols {
 		symbols[i].FilePath = path
 	}
@@ -54,9 +57,9 @@ func snapshotFileSymbols(path, origin string, symbols ...analysis.Symbol) FileSy
 		MtimeNs:  1,
 		Size:     1,
 		Symbols:  symbols,
-		Origin:   origin,
+		Origin:   origin.String(),
 	}
-	if origin == "stub" {
+	if origin.IsStub() {
 		file.OriginRoot = "/stubs"
 	}
 	return file
@@ -90,6 +93,25 @@ func checkString(t *testing.T, label, got, oracle, want string) {
 	if got != want {
 		t.Errorf("%s: snapshot = %q, want %q", label, got, want)
 	}
+}
+
+func templateArgsText(args analysis.TemplateArgs) string {
+	parts := make([]string, len(args))
+	for i, arg := range args {
+		parts[i] = arg.String()
+	}
+	return strings.Join(parts, ";")
+}
+
+func callParamsText(params []analysis.CallParam) string {
+	parts := make([]string, len(params))
+	for i, param := range params {
+		parts[i] = param.Name
+		if !param.Type.IsUnknown() {
+			parts[i] += "=" + param.Type.String()
+		}
+	}
+	return strings.Join(parts, ";")
 }
 
 func checkStringOK(t *testing.T, label, got string, gotOK bool, oracle string, oracleOK bool, want string, wantOK bool) {
@@ -193,8 +215,8 @@ func TestSnapshotLookupEmptyStorage(t *testing.T) {
 	checkAncestors(t, "Ancestors missing", ancestors, ancestorsOK, oracleAncestors, oracleAncestorsOK, nil)
 
 	checkString(t, "TemplateParamsOf missing", snap.TemplateParamsOf(class).String(), oracle.TemplateParamsOf(class).String(), "")
-	checkString(t, "TemplateArgsOf missing", snap.TemplateArgsOf(class), oracle.TemplateArgsOf(class), "")
-	checkString(t, "ParamTypesOf missing", snap.ParamTypesOf(class), oracle.ParamTypesOf(class), "")
+	checkString(t, "TemplateArgsOf missing", templateArgsText(snap.TemplateArgsOf(class)), templateArgsText(oracle.TemplateArgsOf(class)), "")
+	checkString(t, "ParamTypesOf missing", callParamsText(snap.ParamTypesOf(class)), callParamsText(oracle.ParamTypesOf(class)), "")
 }
 
 func TestSnapshotLookupMembersAndTypes(t *testing.T) {
@@ -577,12 +599,12 @@ func TestSnapshotLookupTemplateAndSignatureAccessors(t *testing.T) {
 		oracleParams := oracle.TemplateParamsOf(symbol).String()
 		checkString(t, "TemplateParamsOf("+symbol+")", gotParams, oracleParams, wantParams)
 
-		gotArgs := snap.TemplateArgsOf(symbol)
-		oracleArgs := oracle.TemplateArgsOf(symbol)
+		gotArgs := templateArgsText(snap.TemplateArgsOf(symbol))
+		oracleArgs := templateArgsText(oracle.TemplateArgsOf(symbol))
 		checkString(t, "TemplateArgsOf("+symbol+")", gotArgs, oracleArgs, wantArgs)
 
-		gotParamTypes := snap.ParamTypesOf(symbol)
-		oracleParamTypes := oracle.ParamTypesOf(symbol)
+		gotParamTypes := callParamsText(snap.ParamTypesOf(symbol))
+		oracleParamTypes := callParamsText(oracle.ParamTypesOf(symbol))
 		checkString(t, "ParamTypesOf("+symbol+")", gotParamTypes, oracleParamTypes, wantParamTypes)
 	}
 
@@ -614,11 +636,11 @@ func TestSnapshotLookupStubPreferenceAndImmutability(t *testing.T) {
 		return s
 	}
 
-	stub := snapshotFileSymbols("/stubs/dup.php", "stub",
+	stub := snapshotFileSymbols("/stubs/dup.php", OriginStub,
 		classWithMeta("Dup\\Thing", 0, "C=Stub", "StubClassArg", "$c=stubClass"),
 		methodWithMeta("Dup\\Thing::work", "Dup\\Thing", 1, "StubReturn", "T=Stub", "StubArg", "$x=stub"),
 	)
-	workspace := snapshotFileSymbols("/ws/dup.php", "workspace",
+	workspace := snapshotFileSymbols("/ws/dup.php", OriginWorkspace,
 		classWithMeta("Dup\\Thing", 50, "C=Workspace", "WsClassArg", "$c=wsClass"),
 		methodWithMeta("Dup\\Thing::work", "Dup\\Thing", 51, "WsReturn", "T=Workspace", "WsArg", "$x=ws"),
 	)
@@ -639,16 +661,16 @@ func TestSnapshotLookupStubPreferenceAndImmutability(t *testing.T) {
 	checkOwner(t, "MethodOwner stub preference", owner, declared, ownerOK, oracleOwner, oracleDeclared, oracleOwnerOK, "Dup\\Thing", "work", true)
 
 	checkString(t, "TemplateParamsOf method stub preference", snap.TemplateParamsOf("Dup\\Thing::work").String(), oracle.TemplateParamsOf("Dup\\Thing::work").String(), "T=Workspace")
-	checkString(t, "TemplateArgsOf method stub preference", snap.TemplateArgsOf("Dup\\Thing::work"), oracle.TemplateArgsOf("Dup\\Thing::work"), "WsArg")
-	checkString(t, "ParamTypesOf method stub preference", snap.ParamTypesOf("Dup\\Thing::work"), oracle.ParamTypesOf("Dup\\Thing::work"), "$x=ws")
+	checkString(t, "TemplateArgsOf method stub preference", templateArgsText(snap.TemplateArgsOf("Dup\\Thing::work")), templateArgsText(oracle.TemplateArgsOf("Dup\\Thing::work")), "WsArg")
+	checkString(t, "ParamTypesOf method stub preference", callParamsText(snap.ParamTypesOf("Dup\\Thing::work")), callParamsText(oracle.ParamTypesOf("Dup\\Thing::work")), "$x=ws")
 
 	checkString(t, "TemplateParamsOf class stub preference", snap.TemplateParamsOf("Dup\\Thing").String(), oracle.TemplateParamsOf("Dup\\Thing").String(), "C=Workspace")
-	checkString(t, "TemplateArgsOf class stub preference", snap.TemplateArgsOf("Dup\\Thing"), oracle.TemplateArgsOf("Dup\\Thing"), "WsClassArg")
-	checkString(t, "ParamTypesOf class stub preference", snap.ParamTypesOf("Dup\\Thing"), oracle.ParamTypesOf("Dup\\Thing"), "$c=wsClass")
+	checkString(t, "TemplateArgsOf class stub preference", templateArgsText(snap.TemplateArgsOf("Dup\\Thing")), templateArgsText(oracle.TemplateArgsOf("Dup\\Thing")), "WsClassArg")
+	checkString(t, "ParamTypesOf class stub preference", callParamsText(snap.ParamTypesOf("Dup\\Thing")), callParamsText(oracle.ParamTypesOf("Dup\\Thing")), "$c=wsClass")
 
 	// The snapshot is immutable: declarations indexed after construction must
 	// not appear in it, while the SQL oracle sees the new state.
-	late := snapshotFileSymbols("/ws/late.php", "workspace",
+	late := snapshotFileSymbols("/ws/late.php", OriginWorkspace,
 		classWithMeta("Dup\\Late", 70, "L=Late", "LateArg", "$l=late"),
 		methodWithMeta("Dup\\Thing::late", "Dup\\Thing", 71, "LateReturn", "", "", ""),
 	)
@@ -691,17 +713,17 @@ func TestSnapshotLookupStubPreferenceAndImmutability(t *testing.T) {
 		t.Errorf("TemplateParamsOf new symbol after reindex: SQL oracle = %q, want \"L=Late\"", got)
 	}
 
-	if got := snap.TemplateArgsOf("Dup\\Late"); got != "" {
+	if got := templateArgsText(snap.TemplateArgsOf("Dup\\Late")); got != "" {
 		t.Errorf("TemplateArgsOf new symbol after snapshot: snapshot = %q, want \"\"", got)
 	}
-	if got := oracle.TemplateArgsOf("Dup\\Late"); got != "LateArg" {
+	if got := templateArgsText(oracle.TemplateArgsOf("Dup\\Late")); got != "LateArg" {
 		t.Errorf("TemplateArgsOf new symbol after reindex: SQL oracle = %q, want \"LateArg\"", got)
 	}
 
-	if got := snap.ParamTypesOf("Dup\\Late"); got != "" {
+	if got := callParamsText(snap.ParamTypesOf("Dup\\Late")); got != "" {
 		t.Errorf("ParamTypesOf new symbol after snapshot: snapshot = %q, want \"\"", got)
 	}
-	if got := oracle.ParamTypesOf("Dup\\Late"); got != "$l=late" {
+	if got := callParamsText(oracle.ParamTypesOf("Dup\\Late")); got != "$l=late" {
 		t.Errorf("ParamTypesOf new symbol after reindex: SQL oracle = %q, want \"$l=late\"", got)
 	}
 
@@ -712,6 +734,151 @@ func TestSnapshotLookupStubPreferenceAndImmutability(t *testing.T) {
 	checkType(t, "MethodReturnType existing entry after reindex", got, ok, oracleGot, oracleOK, "WsReturn", true)
 
 	checkString(t, "TemplateParamsOf existing method after reindex", snap.TemplateParamsOf("Dup\\Thing::work").String(), oracle.TemplateParamsOf("Dup\\Thing::work").String(), "T=Workspace")
-	checkString(t, "TemplateArgsOf existing method after reindex", snap.TemplateArgsOf("Dup\\Thing::work"), oracle.TemplateArgsOf("Dup\\Thing::work"), "WsArg")
-	checkString(t, "ParamTypesOf existing method after reindex", snap.ParamTypesOf("Dup\\Thing::work"), oracle.ParamTypesOf("Dup\\Thing::work"), "$x=ws")
+	checkString(t, "TemplateArgsOf existing method after reindex", templateArgsText(snap.TemplateArgsOf("Dup\\Thing::work")), templateArgsText(oracle.TemplateArgsOf("Dup\\Thing::work")), "WsArg")
+	checkString(t, "ParamTypesOf existing method after reindex", callParamsText(snap.ParamTypesOf("Dup\\Thing::work")), callParamsText(oracle.ParamTypesOf("Dup\\Thing::work")), "$x=ws")
+}
+
+func TestSnapshotLookupDecodesEncodedColumns(t *testing.T) {
+	storage := newSnapshotStorage(t)
+
+	encoded := snapshotSymbol("App\\Encoded", analysis.SymbolKindClass, "", 0)
+	encoded.TemplateArgs = "App\\First<App\\Inner>; ;<;App\\Second"
+	encoded.ParamTypes = "$a=int;;$b=;=;$c=array<string,App\\Foo>"
+	empty := snapshotSymbol("App\\Empty", analysis.SymbolKindClass, "", 1)
+	if err := storage.IndexSymbols([]analysis.Symbol{encoded, empty}); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+
+	snap := mustSnapshot(t, storage)
+	oracle := NewLookup(storage)
+
+	checkString(t, "TemplateArgsOf decoded",
+		templateArgsText(snap.TemplateArgsOf("App\\Encoded")),
+		templateArgsText(oracle.TemplateArgsOf("App\\Encoded")),
+		"App\\First<App\\Inner>;App\\Second")
+	checkString(t, "ParamTypesOf decoded",
+		callParamsText(snap.ParamTypesOf("App\\Encoded")),
+		callParamsText(oracle.ParamTypesOf("App\\Encoded")),
+		"$a=int;$b;$c=array<string,App\\Foo>")
+
+	checkString(t, "TemplateArgsOf empty",
+		templateArgsText(snap.TemplateArgsOf("App\\Empty")),
+		templateArgsText(oracle.TemplateArgsOf("App\\Empty")),
+		"")
+	checkString(t, "ParamTypesOf empty",
+		callParamsText(snap.ParamTypesOf("App\\Empty")),
+		callParamsText(oracle.ParamTypesOf("App\\Empty")),
+		"")
+	if got := snap.TemplateArgsOf("App\\Empty"); got != nil {
+		t.Errorf("TemplateArgsOf empty = %v, want nil", got)
+	}
+	if got := snap.ParamTypesOf("App\\Empty"); got != nil {
+		t.Errorf("ParamTypesOf empty = %v, want nil", got)
+	}
+}
+
+// TestSnapshotLookupRowCap pins the boundary behavior of MaxSnapshotRows: a
+// fixture just under the cap materializes normally, while one row less than
+// the fixture size returns the sentinel before building the maps.
+func TestSnapshotLookupRowCap(t *testing.T) {
+	storage := newSnapshotStorage(t)
+
+	class := snapshotSymbol("App\\Capped", analysis.SymbolKindClass, "", 0)
+	class.Interfaces = []string{"App\\Iface"}
+	symbols := []analysis.Symbol{
+		class,
+		snapshotSymbol("App\\Iface", analysis.SymbolKindInterface, "", 1),
+		snapshotSymbol("App\\Trait", analysis.SymbolKindTrait, "", 2),
+		snapshotSymbol("App\\Capped", analysis.SymbolKindTraitUse, "App\\Trait", 3),
+		snapshotSymbol("App\\Capped::method", analysis.SymbolKindMethod, "App\\Capped", 4),
+	}
+	if err := storage.IndexSymbols(symbols); err != nil {
+		t.Fatalf("IndexSymbols failed: %v", err)
+	}
+
+	rows, err := SnapshotRowCount(storage)
+	if err != nil {
+		t.Fatalf("SnapshotRowCount failed: %v", err)
+	}
+	if rows < 2 {
+		t.Fatalf("fixture has %d snapshot rows, want at least 2", rows)
+	}
+
+	prev := MaxSnapshotRows
+	t.Cleanup(func() { MaxSnapshotRows = prev })
+
+	// Just under the cap: the snapshot is built and reports the same count.
+	MaxSnapshotRows = rows + 1
+	snap, err := NewSnapshotLookup(storage)
+	if err != nil {
+		t.Fatalf("NewSnapshotLookup with cap %d and %d rows: %v", MaxSnapshotRows, rows, err)
+	}
+	if got, limit := snap.RowCount(), MaxSnapshotRows; got != rows || got >= limit {
+		t.Fatalf("RowCount = %d (cap %d), want %d < cap", got, limit, rows)
+	}
+
+	// Over the cap: the sentinel is returned and no snapshot is handed out.
+	MaxSnapshotRows = rows - 1
+	snap, err = NewSnapshotLookup(storage)
+	if !errors.Is(err, ErrSnapshotTooLarge) {
+		t.Fatalf("NewSnapshotLookup over cap error = %v, want ErrSnapshotTooLarge", err)
+	}
+	if snap != nil {
+		t.Fatalf("NewSnapshotLookup over cap returned snapshot %v, want nil", snap)
+	}
+}
+
+// BenchmarkSnapshotLookup measures materializing a snapshot for a fixture of
+// 500 classes, their methods, and trait-use edges. Metrics are informational:
+// the fixture is O(10^3) rows and each row costs hundreds of bytes (about 800
+// measured), so the expected order of magnitude is O(1 MB) per snapshot. The
+// rows metric makes the fixture size explicit instead of relying on a
+// wall-clock threshold.
+func BenchmarkSnapshotLookup(b *testing.B) {
+	storage, err := NewStorage(filepath.Join(b.TempDir(), "snapshot-bench.db"))
+	if err != nil {
+		b.Fatalf("NewStorage failed: %v", err)
+	}
+	defer func() { _ = storage.Close() }()
+
+	const classes = 500
+	symbols := make([]analysis.Symbol, 0, classes*3)
+	for i := 0; i < classes; i++ {
+		class := fmt.Sprintf("Bench\\C%d", i)
+		symbols = append(symbols,
+			snapshotSymbol(class, analysis.SymbolKindClass, "", i),
+			snapshotSymbol(class+"::work", analysis.SymbolKindMethod, class, i),
+		)
+		if i > 0 {
+			symbols = append(symbols, snapshotSymbol(class, analysis.SymbolKindTraitUse, fmt.Sprintf("Bench\\C%d", i-1), i))
+		}
+	}
+	if err := storage.IndexSymbols(symbols); err != nil {
+		b.Fatalf("IndexSymbols failed: %v", err)
+	}
+	rows, err := SnapshotRowCount(storage)
+	if err != nil {
+		b.Fatalf("SnapshotRowCount failed: %v", err)
+	}
+
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap, err := NewSnapshotLookup(storage)
+		if err != nil {
+			b.Fatalf("NewSnapshotLookup failed: %v", err)
+		}
+		if got := snap.RowCount(); got != rows {
+			b.Fatalf("RowCount = %d, want %d", got, rows)
+		}
+	}
+	b.StopTimer()
+
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	b.ReportMetric(float64(rows), "rows")
+	if b.N > 0 {
+		b.ReportMetric(float64(after.TotalAlloc-before.TotalAlloc)/float64(b.N), "snapshot-B/op")
+	}
 }

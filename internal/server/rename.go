@@ -9,6 +9,7 @@ import (
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
+	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -64,7 +65,8 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 
 	idx := s.GetIndexerForFile(filePath)
 	if idx != nil {
-		symbol, err := idx.GetSymbolAtPosition(
+		symbol, err := s.resolveRenameSymbolAtPosition(
+			idx,
 			filePath,
 			int(params.Position.Line),
 			int(params.Position.Character),
@@ -81,6 +83,81 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 	}
 
 	return nil, nil
+}
+
+// resolveRenameSymbolAtPosition resolves the declaration under the cursor.
+// The indexer's nearest-symbol fallback is line-based, so a promoted property
+// and its constructor on the same line can resolve to the constructor. When
+// the cursor is on a `$name` token, prefer the matching member definition.
+func (s *Server) resolveRenameSymbolAtPosition(idx *indexer.Indexer, filePath string, line, character int) (*store.SymbolInfo, error) {
+	symbol, err := idx.GetSymbolAtPosition(filePath, line, character)
+
+	content, contentErr := s.getFileContent(filePath)
+	if contentErr != nil {
+		return symbol, err
+	}
+	member := variableNameAtOffset(content, util.PointToOffset(content, line, character))
+	if member == "" || member == "this" {
+		return symbol, err
+	}
+
+	class := ""
+	if symbol != nil {
+		if symbol.ParentName != "" {
+			class = symbol.ParentName
+		} else if symbol.Kind == string(analysis.SymbolKindClass) ||
+			symbol.Kind == string(analysis.SymbolKindInterface) ||
+			symbol.Kind == string(analysis.SymbolKindTrait) ||
+			symbol.Kind == string(analysis.SymbolKindEnum) {
+			class = symbol.Name
+		}
+	}
+	if class == "" {
+		return symbol, err
+	}
+
+	// Prefer the property's canonical name: FindMemberDefinition prefers a
+	// method when a class has both a method and a property with the same name.
+	def, defErr := idx.FindSymbolByName(class + "::$" + member)
+	if defErr != nil || def == nil {
+		def, defErr = idx.FindMemberDefinition(class, member)
+	}
+	if defErr == nil && def != nil {
+		return def, nil
+	}
+	return symbol, err
+}
+
+// variableNameAtOffset returns the name of the `$name` token containing offset,
+// or "" when offset is not inside such a token.
+func variableNameAtOffset(content []byte, offset int) string {
+	if offset < 0 || offset > len(content) {
+		return ""
+	}
+	isIdent := func(c byte) bool {
+		return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c >= 0x80
+	}
+
+	start := offset
+	if start < len(content) && content[start] == '$' {
+		start++
+	} else {
+		for start > 0 && isIdent(content[start-1]) {
+			start--
+		}
+		if start == 0 || content[start-1] != '$' {
+			return ""
+		}
+	}
+	end := start
+	for end < len(content) && isIdent(content[end]) {
+		end++
+	}
+	if end == start || offset >= end {
+		return ""
+	}
+	return string(content[start:end])
 }
 
 func buildPrepareRenameResponseForSymbol(symbol *store.SymbolInfo) any {
@@ -115,6 +192,11 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 	logger.Debug("GetNamespaceAtPosition result", "namespace", namespace, "error", err)
 
 	if err == nil && namespace != "" {
+		// The flushed batch may have enqueued dependent files; wait for them before
+		// computing the workspace edit so no reference is read from a half-reconciled index.
+		if idx := s.GetIndexerForFile(filePath); idx != nil {
+			s.waitForDependentsOfFile(idx, filePath)
+		}
 		logger.Info("detected namespace rename", "old", namespace, "new", params.NewName)
 		cmdParams := &protocol.ExecuteCommandParams{
 			Command: RenameNamespaceCommand,
@@ -155,7 +237,8 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtPosition(
+	symbol, err := s.resolveRenameSymbolAtPosition(
+		idx,
 		filePath,
 		int(params.Position.Line),
 		int(params.Position.Character),
@@ -165,6 +248,7 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 	}
 
 	if isMemberRenameKind(symbol.Kind) {
+		s.waitForDependentsOfSymbol(idx, symbol.Name)
 		return s.handleMemberRename(ctx, idx, symbol, params.NewName)
 	}
 
@@ -180,6 +264,7 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return nil, err
 	}
 
+	s.waitForDependentsOfSymbol(idx, symbol.Name)
 	refs, err := idx.FindReferences(symbol.Name)
 	if err != nil {
 		return nil, nil

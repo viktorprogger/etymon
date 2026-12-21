@@ -196,6 +196,10 @@ namespace B {
 		[]string{"Thing", "Other", "Lib"})
 }
 
+// CHARACTERIZATION: this test pins current (surprising) behavior, not desired
+// behavior. It must be updated deliberately when semicolon-form namespace
+// handling is fixed.
+//
 // TestExp12SemicolonSiblingNamespaces pins the current semicolon-form behavior:
 // the first non-empty namespace is used for every declaration, including those
 // after a later `namespace B;` switch. Use aliases are still collected from all
@@ -299,6 +303,10 @@ namespace Outer {
 	}
 }
 
+// CHARACTERIZATION: this test pins current (surprising) behavior, not desired
+// behavior. Global declarations falling back to the first namespace is a known
+// quirk; update this test deliberately if it is fixed.
+//
 // TestExp12GlobalNamespaceFallback pins that top-level declarations outside a
 // braced namespace are not left unprefixed: they fall back to the document's
 // first non-empty namespace. A second named block keeps its own prefix, but

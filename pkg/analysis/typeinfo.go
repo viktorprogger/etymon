@@ -119,6 +119,10 @@ type TemplateParams []TemplateParam
 // TemplateBindings maps template names to concrete types.
 type TemplateBindings map[string]Type
 
+// TemplateArgs is the decoded @extends/@implements parent type list of a
+// class-like symbol. The encoded form is a ";"-separated canonical type list.
+type TemplateArgs []Type
+
 // CallParam is one formal parameter's name and declared type.
 type CallParam struct {
 	Name string
@@ -146,6 +150,28 @@ func ParseCallParams(text string) []CallParam {
 			continue
 		}
 		out = append(out, CallParam{Name: name, Type: ParseCanonicalType(typText)})
+	}
+	return out
+}
+
+// ParseTemplateArgs decodes the canonical ";"-separated @extends/@implements
+// parent type list. Empty and invalid entries are skipped.
+func ParseTemplateArgs(text string) TemplateArgs {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	var out TemplateArgs
+	for _, part := range strings.Split(text, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		typ := ParseCanonicalType(part)
+		if typ.IsUnknown() {
+			continue
+		}
+		out = append(out, typ)
 	}
 	return out
 }

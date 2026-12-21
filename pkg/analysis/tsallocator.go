@@ -20,11 +20,22 @@ static void etymon_reset_tree_sitter_allocator(void) {
 */
 import "C"
 
+// init reconfigures tree-sitter's PROCESS-GLOBAL allocator.
+//
+// go-tree-sitter installs C shims that call back into Go for every
+// tree-sitter allocation. tree-sitter's own default (libc) allocator avoids
+// those C->Go->C transitions. Package initialization runs after the imported
+// go-tree-sitter init and before any parser, tree or query exists, so every
+// object created through this package uses the same allocator for its whole
+// life.
+//
+// This is not scoped to this package: it changes the allocator for every
+// tree-sitter object in the process. Do not use pkg/analysis in a process
+// that already created tree-sitter objects before this package initialized -
+// tree-sitter requires one allocator per object for its whole lifetime.
+// Embedders must import pkg/analysis (directly or transitively) before
+// creating any tree-sitter object, or not import it at all. See the package
+// documentation in doc.go.
 func init() {
-	// go-tree-sitter installs C shims that call back into Go for every
-	// tree-sitter allocation. tree-sitter's own default (libc) allocator
-	// avoids those C->Go->C transitions. Package initialization runs after
-	// the imported go-tree-sitter init and before any parser, tree or query
-	// exists, so every object uses the same allocator for its whole life.
 	C.etymon_reset_tree_sitter_allocator()
 }

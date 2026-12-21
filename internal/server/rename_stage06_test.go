@@ -195,6 +195,42 @@ function callIface(I $iface) {
 	}
 }
 
+func TestHandleMemberRenameAbortsOnReferenceLookupError(t *testing.T) {
+	ts := NewTestServer(t)
+	path := filepath.Join(ts.tmpDir, "fn.php")
+	writeFile(t, path, `<?php
+namespace App;
+function helper(): void {}
+`)
+
+	idx := ts.InitIndexer()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	idx.WaitForReady()
+	t.Cleanup(func() { idx.Stop() })
+
+	symbol, err := idx.FindSymbolByName("App\\helper")
+	if err != nil || symbol == nil {
+		t.Fatalf("FindSymbolByName failed: %v, %+v", err, symbol)
+	}
+
+	// Closing the indexer storage forces the reference query to fail. The
+	// rename must surface that failure instead of returning a partial edit.
+	idx.Stop()
+
+	edit, err := ts.handleMemberRename(nil, idx, symbol, "renamed")
+	if err == nil {
+		t.Fatalf("expected handleMemberRename to fail, got edit %+v", edit)
+	}
+	if edit != nil {
+		t.Fatalf("expected no partial workspace edit, got %+v", edit)
+	}
+	if !strings.Contains(err.Error(), "failed to find references for App\\helper") {
+		t.Fatalf("error lacks context: %v", err)
+	}
+}
+
 func TestHandleRenameVariable(t *testing.T) {
 	ts := NewTestServer(t)
 	path := filepath.Join(ts.tmpDir, "v.php")
@@ -343,5 +379,140 @@ class Promoted {
 	edits := collectRenameEdits(t, edit)[path]
 	if len(edits) != 2 {
 		t.Fatalf("expected promoted parameter and $this usage renamed, got %+v", edits)
+	}
+}
+
+// handleRenameAtDeclaration runs HandleRename at the first occurrence of
+// needle and returns the edits grouped by file.
+func handleRenameAtDeclaration(t *testing.T, ts *TestServer, path, src, needle, newName string) map[string][]protocol.TextEdit {
+	t.Helper()
+	edit, err := ts.HandleRename(nil, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(path)},
+			Position:     positionOf(t, src, needle, 1),
+		},
+		NewName: newName,
+	})
+	if err != nil {
+		t.Fatalf("HandleRename failed: %v", err)
+	}
+	return collectRenameEdits(t, edit)
+}
+
+func TestHandleRenamePropertyDeclarationDispatchesToMemberRename(t *testing.T) {
+	ts := NewTestServer(t)
+	path := filepath.Join(ts.tmpDir, "P.php")
+	src := `<?php
+namespace App;
+class P {
+    public int $value = 0;
+    public function run(): void {
+        $this->value = 1;
+        echo $this->value;
+    }
+}
+`
+	writeFile(t, path, src)
+
+	idx := ts.InitIndexer()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	idx.WaitForReady()
+	t.Cleanup(func() { idx.Stop() })
+
+	edits := handleRenameAtDeclaration(t, ts, path, src, "value", "renamed")[path]
+	if len(edits) != 3 {
+		t.Fatalf("expected declaration and two $this usages renamed, got %+v", edits)
+	}
+	counts := map[string]int{}
+	for _, e := range edits {
+		counts[e.NewText]++
+	}
+	if counts["$renamed"] != 1 || counts["renamed"] != 2 {
+		t.Fatalf("unexpected replacements: %+v", counts)
+	}
+}
+
+func TestHandleRenamePromotedPropertyDispatchesToMemberRename(t *testing.T) {
+	ts := NewTestServer(t)
+	path := filepath.Join(ts.tmpDir, "Promoted.php")
+	src := `<?php
+namespace App;
+class Promoted {
+    public function __construct(private int $value) {}
+    public function get(): int { return $this->value; }
+}
+`
+	writeFile(t, path, src)
+
+	idx := ts.InitIndexer()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	idx.WaitForReady()
+	t.Cleanup(func() { idx.Stop() })
+
+	edits := handleRenameAtDeclaration(t, ts, path, src, "value", "amount")[path]
+	if len(edits) != 2 {
+		t.Fatalf("expected promoted parameter and $this usage renamed, got %+v", edits)
+	}
+
+	result, err := ts.HandlePrepareRename(nil, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(path)},
+			Position:     positionOf(t, src, "value", 1),
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandlePrepareRename failed: %v", err)
+	}
+	prepared, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected a prepare-rename result for a promoted property, got %+v", result)
+	}
+	placeholder, _ := prepared["placeholder"].(string)
+	if !strings.HasSuffix(placeholder, "$value") || placeholder == "$value" {
+		t.Fatalf("expected promoted property placeholder, got %+v", prepared)
+	}
+}
+
+func TestHandlePrepareRenamePropertyDeclarationDispatchesToMemberRename(t *testing.T) {
+	ts := NewTestServer(t)
+	path := filepath.Join(ts.tmpDir, "P.php")
+	src := `<?php
+namespace App;
+class P {
+    public int $value = 0;
+    public function run(): void {
+        echo $this->value;
+    }
+}
+`
+	writeFile(t, path, src)
+
+	idx := ts.InitIndexer()
+	if err := idx.Start(); err != nil {
+		t.Fatalf("failed to start indexer: %v", err)
+	}
+	idx.WaitForReady()
+	t.Cleanup(func() { idx.Stop() })
+
+	result, err := ts.HandlePrepareRename(nil, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(path)},
+			Position:     positionOf(t, src, "value", 1),
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandlePrepareRename failed: %v", err)
+	}
+	prepared, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected a prepare-rename result for a property declaration, got %+v", result)
+	}
+	placeholder, _ := prepared["placeholder"].(string)
+	if !strings.HasSuffix(placeholder, "$value") || placeholder == "$value" {
+		t.Fatalf("expected property placeholder, got %+v", prepared)
 	}
 }

@@ -2,12 +2,14 @@ package analysis
 
 import "sort"
 
-// dependencyRecorder implements TypeLookup while recording every name a
-// resolution pass consults. It never resolves anything itself, so the pass
-// exercises the same lookup decisions as a real run.
+// dependencyRecorder implements the full ResolutionLookup contract while
+// recording every name a resolution pass consults. It never resolves anything
+// itself, so the pass exercises the same lookup decisions as a real run.
 type dependencyRecorder struct {
 	deps map[string]struct{}
 }
+
+var _ ResolutionLookup = (*dependencyRecorder)(nil)
 
 func (d *dependencyRecorder) record(name string) {
 	if name != "" {
@@ -41,6 +43,36 @@ func (d *dependencyRecorder) HasProperty(class, property string) bool {
 }
 
 func (d *dependencyRecorder) ParentClass(class string) (string, bool) {
+	d.record(class)
+	return "", false
+}
+
+func (d *dependencyRecorder) Ancestors(class string) ([]string, bool) {
+	d.record(class)
+	return nil, false
+}
+
+func (d *dependencyRecorder) TemplateParamsOf(symbolName string) TemplateParams {
+	d.record(symbolName)
+	return nil
+}
+
+func (d *dependencyRecorder) TemplateArgsOf(symbolName string) TemplateArgs {
+	d.record(symbolName)
+	return nil
+}
+
+func (d *dependencyRecorder) ParamTypesOf(symbolName string) []CallParam {
+	d.record(symbolName)
+	return nil
+}
+
+func (d *dependencyRecorder) MethodOwner(class, member string) (owner, declared string, ok bool) {
+	d.record(class)
+	return "", "", false
+}
+
+func (d *dependencyRecorder) PropertyOwner(class, property string) (string, bool) {
 	d.record(class)
 	return "", false
 }

@@ -38,6 +38,7 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
@@ -109,17 +110,22 @@ func (s *Server) GetIndexerManager() *indexer.Manager {
 	return s.indexerManager
 }
 
-// isStubPath reports whether path belongs to a configured read-only stub root.
-func (s *Server) isStubPath(path string) bool {
+// originForPath classifies path against the configured read-only stub roots.
+func (s *Server) originForPath(path string) store.Origin {
 	if s.config == nil {
-		return false
+		return store.OriginWorkspace
 	}
 	for _, root := range s.config.StubPaths {
 		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
-			return true
+			return store.OriginStub
 		}
 	}
-	return false
+	return store.OriginWorkspace
+}
+
+// isStubPath reports whether path belongs to a configured read-only stub root.
+func (s *Server) isStubPath(path string) bool {
+	return s.originForPath(path).IsStub()
 }
 
 func (s *Server) GetIndexerForFile(filePath string) *indexer.Indexer {

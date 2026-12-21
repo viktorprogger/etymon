@@ -2,8 +2,11 @@ package analysis
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+
+	treesitter "github.com/tree-sitter/go-tree-sitter"
 )
 
 func parseVariablesDoc(t *testing.T, src string) *Document {
@@ -177,5 +180,174 @@ function f($x) {
 	}
 	if len(edits) != 4 {
 		t.Fatalf("curve use-bound variable rename must cover outer and closure, got %d: %+v", len(edits), edits)
+	}
+}
+
+func TestVariableRenameDeclinesPropertyDeclarations(t *testing.T) {
+	src := `<?php
+class P {
+    public int $value = 0;
+    public function __construct(private int $promoted = 1) {}
+    public function run() {
+        $local = 1;
+        echo $local;
+    }
+}
+`
+	doc := parseVariablesDoc(t, src)
+	for _, needle := range []string{"$value", "$promoted"} {
+		offset := offsetOf(t, src, needle, 1) + 1
+		if _, _, _, err := VariableAt(doc, offset); !errors.Is(err, ErrNoVariableAtPosition) {
+			t.Errorf("VariableAt(%s) error = %v, want ErrNoVariableAtPosition", needle, err)
+		}
+		if _, err := CollectVariableRenameEdits(doc, offset, "renamed"); !errors.Is(err, ErrNoVariableAtPosition) {
+			t.Errorf("CollectVariableRenameEdits(%s) error = %v, want ErrNoVariableAtPosition", needle, err)
+		}
+	}
+
+	edits, err := CollectVariableRenameEdits(doc, offsetOf(t, src, "$local", 1)+1, "renamed")
+	if err != nil {
+		t.Fatalf("local variable rename failed: %v", err)
+	}
+	if len(edits) != 2 {
+		t.Fatalf("expected local declaration and use renamed, got %+v", edits)
+	}
+}
+
+// firstNodeOfKind returns the first named node of kind in the subtree rooted
+// at n, in source order.
+func firstNodeOfKind(n *treesitter.Node, kind string) *treesitter.Node {
+	if n == nil {
+		return nil
+	}
+	if n.Kind() == kind {
+		return n
+	}
+	for i := uint(0); i < n.NamedChildCount(); i++ {
+		if found := firstNodeOfKind(n.NamedChild(i), kind); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func TestScopeKindPredicates(t *testing.T) {
+	tests := []struct {
+		kind    string
+		scope   bool
+		named   bool
+		closure bool
+	}{
+		{"function_definition", true, true, false},
+		{"method_declaration", true, true, false},
+		{"anonymous_function", true, false, true},
+		{"arrow_function", true, false, true},
+		{"class_declaration", false, false, false},
+		{"compound_statement", false, false, false},
+	}
+	for _, tt := range tests {
+		if got := isScopeKind(tt.kind); got != tt.scope {
+			t.Errorf("isScopeKind(%q) = %v, want %v", tt.kind, got, tt.scope)
+		}
+		if got := isNamedScopeKind(tt.kind); got != tt.named {
+			t.Errorf("isNamedScopeKind(%q) = %v, want %v", tt.kind, got, tt.named)
+		}
+		if got := isClosureKind(tt.kind); got != tt.closure {
+			t.Errorf("isClosureKind(%q) = %v, want %v", tt.kind, got, tt.closure)
+		}
+	}
+}
+
+func TestClosureUseModel(t *testing.T) {
+	src := `<?php
+$fn = function () use ($a, &$b, $c) { return $a + $b + $c; };
+$arrow = fn() => $a;
+`
+	doc := parseVariablesDoc(t, src)
+	closure := firstNodeOfKind(doc.Tree.RootNode(), "anonymous_function")
+	if closure == nil {
+		t.Fatal("anonymous function not found")
+	}
+	useClause := closureUseClause(closure)
+	if useClause == nil {
+		t.Fatal("use clause not found")
+	}
+	if got := strings.Join(closureUseVariableNames(useClause, doc.Content), ","); got != "$a,$b,$c" {
+		t.Errorf("closure use variables = %q, want %q", got, "$a,$b,$c")
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if !closureUseContains(closure, name, doc.Content) {
+			t.Errorf("closureUseContains(%q) = false, want true", name)
+		}
+	}
+	if closureUseContains(closure, "d", doc.Content) {
+		t.Error("closureUseContains(\"d\") = true, want false")
+	}
+
+	arrow := firstNodeOfKind(doc.Tree.RootNode(), "arrow_function")
+	if arrow == nil {
+		t.Fatal("arrow function not found")
+	}
+	if closureUseClause(arrow) != nil {
+		t.Error("arrow function must not have a use clause")
+	}
+	if names := closureUseVariableNames(closureUseClause(arrow), doc.Content); names != nil {
+		t.Errorf("arrow function use variables = %v, want nil", names)
+	}
+}
+
+func TestScopeIsStatic(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		kind string
+		want bool
+	}{
+		{"plain closure", `<?php $f = function () {};`, "anonymous_function", false},
+		{"static closure", `<?php $f = static function () {};`, "anonymous_function", true},
+		{"static arrow", `<?php $f = static fn() => 1;`, "arrow_function", true},
+		{"instance method", `<?php class C { public function m() {} }`, "method_declaration", false},
+		{"static method", `<?php class C { public static function m() {} }`, "method_declaration", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := parseVariablesDoc(t, tt.src)
+			scope := firstNodeOfKind(doc.Tree.RootNode(), tt.kind)
+			if scope == nil {
+				t.Fatalf("%s not found", tt.kind)
+			}
+			if got := scopeIsStatic(scope); got != tt.want {
+				t.Errorf("scopeIsStatic() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestThisBindingFor(t *testing.T) {
+	tests := []struct {
+		name    string
+		src     string
+		kind    string
+		inClass bool
+		want    thisBinding
+	}{
+		{"closure inherits", `<?php $f = function () {};`, "anonymous_function", true, thisInherited},
+		{"static closure unbound", `<?php $f = static function () {};`, "anonymous_function", true, thisUnbound},
+		{"arrow inherits", `<?php $f = fn() => 1;`, "arrow_function", true, thisInherited},
+		{"method binds class", `<?php class C { public function m() {} }`, "method_declaration", true, thisFromClass},
+		{"static method unbound", `<?php class C { public static function m() {} }`, "method_declaration", true, thisUnbound},
+		{"function outside class unbound", `<?php function f() {}`, "function_definition", false, thisUnbound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := parseVariablesDoc(t, tt.src)
+			scope := firstNodeOfKind(doc.Tree.RootNode(), tt.kind)
+			if scope == nil {
+				t.Fatalf("%s not found", tt.kind)
+			}
+			if got := thisBindingFor(scope, tt.inClass); got != tt.want {
+				t.Errorf("thisBindingFor() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

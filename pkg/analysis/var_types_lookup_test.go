@@ -14,7 +14,11 @@ type fakeLookup struct {
 	parents   map[string]string         // lowercase class -> parent
 	ancestors map[string][]string       // lowercase class -> ancestors
 	templates map[string]TemplateParams // lowercase symbol name -> templates
+	args      map[string]TemplateArgs   // lowercase symbol name -> decoded template arguments
+	params    map[string][]CallParam    // lowercase symbol name -> decoded parameter types
 }
+
+var _ ResolutionLookup = (*fakeLookup)(nil)
 
 func (f *fakeLookup) MethodReturnType(class, member string) (Type, bool) {
 	t, ok := f.methods[strings.ToLower(class+"::"+member)]
@@ -56,6 +60,22 @@ func (f *fakeLookup) Ancestors(class string) ([]string, bool) {
 		return []string{class}, true
 	}
 	return ancestors, true
+}
+
+func (f *fakeLookup) TemplateArgsOf(symbolName string) TemplateArgs {
+	return f.args[strings.ToLower(symbolName)]
+}
+
+func (f *fakeLookup) ParamTypesOf(symbolName string) []CallParam {
+	return f.params[strings.ToLower(symbolName)]
+}
+
+func (f *fakeLookup) MethodOwner(class, member string) (string, string, bool) {
+	return "", "", false
+}
+
+func (f *fakeLookup) PropertyOwner(class, property string) (string, bool) {
+	return "", false
 }
 
 func TestResolveUsageTypesWithLookup(t *testing.T) {
@@ -333,23 +353,25 @@ function run(Holder $holder) {
 }
 
 func TestAncestorBindingsPropagatesTemplateArgs(t *testing.T) {
-	r := &localResolver{
-		lookup: &fakeLookup{
-			templates: map[string]TemplateParams{
-				"app\\collection": {{Name: "T"}},
-			},
-			ancestors: map[string][]string{
-				"app\\collection": {"App\\Collection", "App\\Traversable"},
-			},
+	lookup := &fakeLookup{
+		templates: map[string]TemplateParams{
+			"app\\collection": {{Name: "T"}},
 		},
+		ancestors: map[string][]string{
+			"app\\collection": {"App\\Collection", "App\\Traversable"},
+		},
+	}
+	r := &localResolver{
+		lookup:     lookup,
+		resolution: lookup,
 		classTemplates: map[string]TemplateParams{
 			"app\\intcollection": {{Name: "U"}},
 		},
-		classTemplateArgs: map[string]string{
-			"app\\intcollection": "App\\Collection<App\\Foo>",
+		classTemplateArgs: map[string]TemplateArgs{
+			"app\\intcollection": ParseTemplateArgs("App\\Collection<App\\Foo>"),
 		},
 		templateCache:     map[string]TemplateParams{},
-		templateArgsCache: map[string]string{},
+		templateArgsCache: map[string]TemplateArgs{},
 	}
 
 	bindings := r.ancestorBindings("App\\IntCollection", nil, "App\\Collection")
@@ -357,7 +379,8 @@ func TestAncestorBindingsPropagatesTemplateArgs(t *testing.T) {
 		t.Fatalf("T = %q, want App\\Foo (bindings %+v)", got, bindings)
 	}
 
-	// Explicit receiver arguments win over template_args.
+	// Ancestor template_args are applied after, and override, explicit
+	// receiver arguments.
 	bindings = r.ancestorBindings("App\\IntCollection", []Type{ParseCanonicalType("App\\Bar")}, "App\\Collection")
 	if got := bindings["T"].String(); got != "App\\Foo" {
 		t.Fatalf("template_args binding = %q, want App\\Foo", got)
@@ -382,7 +405,7 @@ func TestBindCallTemplates(t *testing.T) {
 		t.Fatalf("keyed array bindings = %+v", bindings)
 	}
 
-	// A shape that does not match binds nothing.
+	// A scalar argument still binds the template to that scalar type.
 	bindings = bindCallTemplates(templates, ParseCallParams("$x=T"), []callArg{{Type: ParseCanonicalType("string")}})
 	if got := bindings["T"].String(); got != "string" {
 		t.Fatalf("scalar T = %q, want string", got)
@@ -500,5 +523,25 @@ function run() {
 	}
 	if !found {
 		t.Fatalf("partially bound Pair<T,U> did not substitute T; resolved=%v", gotResolved)
+	}
+}
+
+func TestParseTemplateArgs(t *testing.T) {
+	if got := ParseTemplateArgs(""); got != nil {
+		t.Errorf("ParseTemplateArgs(%q) = %v, want nil", "", got)
+	}
+	if got := ParseTemplateArgs(" ; ; "); got != nil {
+		t.Errorf("ParseTemplateArgs(empty parts) = %v, want nil", got)
+	}
+
+	got := ParseTemplateArgs("App\\First<App\\Inner>;;<;App\\Second")
+	want := []string{"App\\First<App\\Inner>", "App\\Second"}
+	if len(got) != len(want) {
+		t.Fatalf("ParseTemplateArgs malformed = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("ParseTemplateArgs[%d] = %q, want %q", i, got[i].String(), want[i])
+		}
 	}
 }

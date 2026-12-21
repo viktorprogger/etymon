@@ -254,7 +254,9 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 			refs, err = idx.FindReferences(decl.Name)
 		}
 		if err != nil {
-			continue
+			// A partial workspace edit would silently miss references, so
+			// abort the whole rename and surface the failure to the client.
+			return nil, fmt.Errorf("failed to find references for %s: %w", decl.Name, err)
 		}
 		for _, ref := range refs {
 			key := fmt.Sprintf("%s:%d:%d:%d:%d", ref.FilePath, ref.Line, ref.Col, ref.EndLine, ref.EndCol)
