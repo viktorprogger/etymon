@@ -29,6 +29,7 @@ type QueryIndex interface {
 	FileRelationFingerprint(filePath string) (string, error)
 	FindSymbolByName(symbolName string) (*store.SymbolInfo, error)
 	GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error)
+	GetSymbolAtExactPosition(filePath string, line, column int) (*store.SymbolInfo, error)
 }
 
 var _ QueryIndex = (*Indexer)(nil)
@@ -111,7 +112,43 @@ func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error)
 }
 
 func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
-	logger.Debug("GetSymbolAtPosition called", "filePath", filePath, "line", line, "column", column)
+	symbol, err := i.GetSymbolAtExactPosition(filePath, line, column)
+	if err == nil {
+		return symbol, nil
+	}
+
+	// Refactoring entry points (code actions, move class) are often invoked
+	// with the cursor anywhere in a declaration, so keep a coarse line-based
+	// fallback here. Navigation handlers use GetSymbolAtExactPosition instead.
+	symbols, err := i.storage.GetSymbolsByFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get symbols for file: %w", err)
+	}
+	if len(symbols) == 0 {
+		return nil, fmt.Errorf("no symbol found near position %d:%d", line, column)
+	}
+
+	var closestSymbol *store.SymbolInfo
+	minDistance := 1000000
+	targetLine := line + 1 // DB lines are 1-based, LSP lines are 0-based
+	for idx := range symbols {
+		distance := abs(symbols[idx].Line - targetLine)
+		if distance < minDistance {
+			minDistance = distance
+			closestSymbol = &symbols[idx]
+		}
+	}
+
+	logger.Debug("found closest symbol", "symbolName", closestSymbol.Name, "distance", minDistance)
+	return closestSymbol, nil
+}
+
+// GetSymbolAtExactPosition resolves the usage or declaration under the
+// position and returns an error when nothing covers it. It never guesses:
+// returning a nearby declaration would make go-to-definition jump to an
+// unrelated symbol.
+func (i *Indexer) GetSymbolAtExactPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
+	logger.Debug("GetSymbolAtExactPosition called", "filePath", filePath, "line", line, "column", column)
 
 	// First check if we're on a usage - if so, find the definition
 	usageSymbol, err := i.getUsageAtPosition(filePath, line, column)
@@ -125,41 +162,34 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 				return def, nil
 			}
 		}
-		// Found a usage, now get the definition
 		def, err := i.storage.FindDefinition(usageSymbol.SymbolName)
 		if err == nil && def != nil {
 			return def, nil
 		}
-		// If definition not found, fall through to original logic
+		return nil, fmt.Errorf("usage %s has no definition", usageSymbol.SymbolName)
 	}
 
-	// If not on a usage, look for declarations in this file only
+	// Not on a usage: accept only a declaration whose name range covers the
+	// position.
 	symbols, err := i.storage.GetSymbolsByFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get symbols for file: %w", err)
 	}
-
-	logger.Debug("found symbols in file", "count", len(symbols))
-
-	// Find symbol closest to the requested line
-	var closestSymbol *store.SymbolInfo
-	minDistance := 1000000
-
+	dbLine := line + 1 // DB lines are 1-based, LSP lines are 0-based
 	for idx := range symbols {
-		distance := abs(symbols[idx].Line - (line + 1)) // Convert 0-based LSP line to 1-based DB line
-		logger.Debug("checking symbol", "symbolName", symbols[idx].Name, "symbolLine", symbols[idx].Line, "targetLine", line+1, "distance", distance)
-		if distance < minDistance {
-			minDistance = distance
-			closestSymbol = &symbols[idx]
+		s := &symbols[idx]
+		if dbLine < s.Line || dbLine > s.EndLine {
+			continue
 		}
+		if dbLine == s.Line && column < s.Col {
+			continue
+		}
+		if dbLine == s.EndLine && column > s.EndCol {
+			continue
+		}
+		return s, nil
 	}
-
-	if closestSymbol == nil {
-		return nil, fmt.Errorf("no symbol found near position %d:%d", line, column)
-	}
-
-	logger.Debug("found closest symbol", "symbolName", closestSymbol.Name, "distance", minDistance)
-	return closestSymbol, nil
+	return nil, fmt.Errorf("no symbol at position %d:%d", line, column)
 }
 
 func (i *Indexer) getUsageAtPosition(filePath string, line, column int) (*store.UsageInfo, error) {

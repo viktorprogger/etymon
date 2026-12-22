@@ -118,7 +118,7 @@ func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.Definition
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtPosition(
+	symbol, err := idx.GetSymbolAtExactPosition(
 		filePath,
 		int(params.Position.Line),
 		int(params.Position.Character),
@@ -159,7 +159,7 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtPosition(
+	symbol, err := idx.GetSymbolAtExactPosition(
 		filePath,
 		int(params.Position.Line),
 		int(params.Position.Character),
@@ -210,7 +210,7 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtPosition(
+	symbol, err := idx.GetSymbolAtExactPosition(
 		filePath,
 		int(params.Position.Line),
 		int(params.Position.Character),

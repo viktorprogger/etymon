@@ -99,7 +99,7 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 // and its constructor on the same line can resolve to the constructor. When
 // the cursor is on a `$name` token, prefer the matching member definition.
 func (s *Server) resolveRenameSymbolAtPosition(idx *indexer.Indexer, filePath string, line, character int) (*store.SymbolInfo, error) {
-	symbol, err := idx.GetSymbolAtPosition(filePath, line, character)
+	symbol, err := idx.GetSymbolAtExactPosition(filePath, line, character)
 
 	content, contentErr := s.getFileContent(filePath)
 	if contentErr != nil {
