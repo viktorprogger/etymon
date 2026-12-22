@@ -163,9 +163,22 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 			}
 			if typ, ok := r.methodReturn(named.Name, method); ok {
 				if owner, _ := r.methodOwner(named.Name, method); owner != "" {
-					bindings = mergeTemplateBindings(bindings, r.ancestorBindings(named.Name, named.Args, owner))
-					callTemplates := append(append(TemplateParams{}, r.templateParamsOf(owner)...), r.templateParamsOf(owner+"::"+method)...)
-					bindings = mergeTemplateBindings(bindings, bindCallTemplates(callTemplates, r.paramTypesOf(owner+"::"+method), args))
+					// The generic signature may live on an ancestor declaration; an
+					// implementation often repeats only the native hint. Only adopt it
+					// when the concrete return type carries no useful information,
+					// never to override a concrete return.
+					source := owner
+					if genericPlaceholder(typ) {
+						source = r.genericCallSource(named.Name, method, owner)
+					}
+					bindings = mergeTemplateBindings(bindings, r.ancestorBindings(named.Name, named.Args, source))
+					callTemplates := append(append(TemplateParams{}, r.templateParamsOf(source)...), r.templateParamsOf(source+"::"+method)...)
+					bindings = mergeTemplateBindings(bindings, bindCallTemplates(callTemplates, r.paramTypesOf(source+"::"+method), args))
+					if !strings.EqualFold(source, owner) {
+						if sourceType, ok := r.methodReturn(source, method); ok {
+							typ = sourceType
+						}
+					}
 				}
 				out = unionTypes(out, typ.Substitute(bindings))
 			}

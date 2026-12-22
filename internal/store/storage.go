@@ -14,7 +14,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 17
+const IndexFormatVersion = 19
 
 //go:embed schema.sql
 var schemaSQL string

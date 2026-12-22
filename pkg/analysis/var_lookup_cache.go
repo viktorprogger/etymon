@@ -62,6 +62,39 @@ func (r *localResolver) propertyOwner(class, property string) string {
 	return res.name
 }
 
+// ancestorNames returns class followed by everything it reaches through
+// inheritance, interfaces and trait uses, nearest first.
+func (r *localResolver) ancestorNames(class string) []string {
+	if r.lookup == nil || r.resolution == nil {
+		return nil
+	}
+	r.recordDep(class)
+	ancestors, ok := r.resolution.Ancestors(class)
+	if !ok {
+		return nil
+	}
+	return ancestors
+}
+
+// genericCallSource returns the class whose declaration supplies the generic
+// signature of a method call. A method that declares no template parameters
+// itself can still be generic through an ancestor declaration, as when a class
+// implements a generic interface method without repeating its PHPDoc.
+func (r *localResolver) genericCallSource(receiver, method, owner string) string {
+	if len(r.templateParamsOf(owner+"::"+method)) > 0 {
+		return owner
+	}
+	for _, ancestor := range r.ancestorNames(receiver) {
+		if strings.EqualFold(ancestor, owner) {
+			continue
+		}
+		if len(r.templateParamsOf(ancestor+"::"+method)) > 0 {
+			return ancestor
+		}
+	}
+	return owner
+}
+
 // isTraversable reports whether class reaches Traversable, Iterator, or
 // IteratorAggregate through the indexed ancestor graph.
 func (r *localResolver) isTraversable(class string) bool {

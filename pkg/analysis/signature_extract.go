@@ -12,15 +12,22 @@ func signatureReturnType(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 	if decl == nil {
 		return Type{}
 	}
+	var native Type
 	if n := decl.ChildByFieldName("return_type"); n != nil {
-		return ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
+		native = ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
 	}
 	if comment := precedingDocComment(decl, doc); comment != "" {
-		if v := phpDocTagValue(comment, "@return"); v != "" {
-			return parseDocTypeWithTemplates(v, ns, selfClass, templateNamesFor(decl, doc))
+		templates := templateNamesFor(decl, doc)
+		// A docblock can carry several claims (@return object plus
+		// @psalm-return T); union them instead of letting the first win.
+		docType := phpDocUnionType(comment, templates, ns, selfClass, "@return", "@psalm-return", "@phpstan-return")
+		// A PHPDoc type that mentions a template parameter carries the generic
+		// signature; the native hint cannot express it (e.g. object vs T).
+		if native.IsUnknown() || typeReferencesTemplate(docType, templates) {
+			return docType
 		}
 	}
-	return Type{}
+	return native
 }
 
 // signatureDeclaredType extracts the type of a property or promoted
@@ -29,15 +36,18 @@ func signatureDeclaredType(decl *treesitter.Node, doc *Document, ns *NamespaceIn
 	if decl == nil {
 		return Type{}
 	}
+	var native Type
 	if n := decl.ChildByFieldName("type"); n != nil {
-		return ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
+		native = ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
 	}
 	if comment := precedingDocComment(decl, doc); comment != "" {
-		if v := phpDocTagValue(comment, "@var"); v != "" {
-			return parseDocTypeWithTemplates(v, ns, selfClass, templateNamesFor(decl, doc))
+		templates := templateNamesFor(decl, doc)
+		docType := phpDocUnionType(comment, templates, ns, selfClass, "@var", "@psalm-var", "@phpstan-var")
+		if native.IsUnknown() || typeReferencesTemplate(docType, templates) {
+			return docType
 		}
 	}
-	return Type{}
+	return native
 }
 
 // templateNamesFor collects template names declared on the declaration and on
@@ -119,8 +129,8 @@ func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 		if typeNode := p.ChildByFieldName("type"); typeNode != nil {
 			typ = ParseTypeExpr(nodeText(typeNode, doc.Content), ns, selfClass)
 		}
-		if typ.IsUnknown() {
-			typ = docParams[name]
+		if docType := docParams[name]; !docType.IsUnknown() && (typ.IsUnknown() || typeReferencesTemplate(docType, templates)) {
+			typ = docType
 		}
 		if defaultNode := p.ChildByFieldName("default_value"); defaultNode != nil && typ.IsUnknown() {
 			// The default expression is not resolved here; keep the parameter
@@ -143,10 +153,17 @@ func phpDocParamTypes(comment string, ns *NamespaceInfo, selfClass string, templ
 		line = strings.TrimPrefix(line, "/**")
 		line = strings.TrimSuffix(line, "*/")
 		line = strings.TrimSpace(strings.TrimPrefix(line, "*"))
-		if !strings.HasPrefix(line, "@param") {
+		tag := ""
+		for _, candidate := range []string{"@param", "@psalm-param", "@phpstan-param"} {
+			if strings.HasPrefix(line, candidate) {
+				tag = candidate
+				break
+			}
+		}
+		if tag == "" {
 			continue
 		}
-		rest := strings.TrimSpace(line[len("@param"):])
+		rest := strings.TrimSpace(line[len(tag):])
 		if rest == "" {
 			continue
 		}
@@ -171,9 +188,17 @@ func phpDocParamTypes(comment string, ns *NamespaceInfo, selfClass string, templ
 		if idx := strings.IndexAny(remaining, " \t"); idx >= 0 {
 			name = remaining[:idx]
 		}
-		if !typ.IsUnknown() {
-			out[name] = typ
+		if typ.IsUnknown() {
+			continue
 		}
+		// Keep the generic claim over a plain one regardless of tag order;
+		// between equally specific claims the first one wins.
+		if existing, ok := out[name]; ok {
+			if typeReferencesTemplate(existing, templates) || !typeReferencesTemplate(typ, templates) {
+				continue
+			}
+		}
+		out[name] = typ
 	}
 	return out
 }
@@ -213,6 +238,42 @@ func precedingDocComment(decl *treesitter.Node, doc *Document) string {
 		return ""
 	}
 	return ""
+}
+
+// phpDocUnionType unions the types of every matching tag, so aliases with
+// different specificity (@return object and @psalm-return T) are combined
+// rather than one silently winning.
+func phpDocUnionType(comment string, templates map[string]bool, ns *NamespaceInfo, selfClass string, tags ...string) Type {
+	var out Type
+	for _, tag := range tags {
+		v := phpDocTagValue(comment, tag)
+		if v == "" {
+			continue
+		}
+		out = unionTypes(out, parseDocTypeWithTemplates(v, ns, selfClass, templates))
+	}
+	return out
+}
+
+// typeReferencesTemplate reports whether t mentions one of the declared
+// template parameters, directly or inside generic arguments.
+func typeReferencesTemplate(t Type, templates map[string]bool) bool {
+	if len(templates) == 0 {
+		return false
+	}
+	for _, conjunct := range t.Union {
+		for _, m := range conjunct.Members {
+			if !m.Builtin && len(m.Args) == 0 && templates[m.Name] {
+				return true
+			}
+			for _, arg := range m.Args {
+				if typeReferencesTemplate(arg, templates) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // phpDocTagValue returns the value of the first tag occurrence in a doc

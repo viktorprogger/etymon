@@ -115,15 +115,55 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 	case "assignment_expression":
 		return r.exprType(n.ChildByFieldName("right"))
 	case "class_constant_access_expression":
-		for i := uint(0); i < n.NamedChildCount(); i++ {
-			ch := n.NamedChild(i)
-			if ch.Kind() == "name" || ch.Kind() == "qualified_name" {
-				class := resolveQualifiedName(nodeText(ch, r.doc.Content), r.ns)
-				r.recordDep(class)
-				return namedClassType(class)
+		// Named children are the scope and the constant. The scope can be a
+		// class name, a relative scope (self/static/parent) or an expression
+		// such as $obj.
+		scope := n.NamedChild(0)
+		isClassConstant := false
+		for i := uint(1); i < n.NamedChildCount(); i++ {
+			if ch := n.NamedChild(i); ch != nil && nodeText(ch, r.doc.Content) == "class" {
+				isClassConstant = true
 			}
 		}
-		return Type{}
+		var classes []string
+		if scope != nil {
+			switch scope.Kind() {
+			case "name", "qualified_name":
+				classes = append(classes, resolveQualifiedName(nodeText(scope, r.doc.Content), r.ns))
+			case "relative_scope":
+				switch nodeText(scope, r.doc.Content) {
+				case "self", "static":
+					if r.class != "" {
+						classes = append(classes, r.class)
+					}
+				case "parent":
+					if parent := r.parentClass(); parent != "" {
+						classes = append(classes, parent)
+					}
+				}
+			case "variable_name":
+				typ := r.exprType(scope)
+				if target, ok := classStringTarget(typ); ok {
+					classes = append(classes, target)
+				} else {
+					classes = append(classes, typ.TopLevelClassNames()...)
+				}
+			}
+		}
+		var out Type
+		for _, class := range classes {
+			if class == "" {
+				continue
+			}
+			r.recordDep(class)
+			if isClassConstant {
+				// Foo::class is class-string<Foo>, not Foo itself.
+				out = unionTypes(out, classStringType(class))
+			} else {
+				out = unionTypes(out, namedClassType(class))
+			}
+		}
+		return out
 	}
 
 	return Type{}
@@ -132,6 +172,34 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 // elementType interprets generic arguments of a container.
 func (r *localResolver) elementType(t Type) Type {
 	return t.ElementTypeWith(r.isTraversable)
+}
+
+// classStringType is class-string<T> for one named class T.
+func classStringType(class string) Type {
+	return Type{Union: []Conjunct{{Members: []NamedType{{
+		Name:    "class-string",
+		Builtin: true,
+		Args:    []Type{namedClassType(class)},
+	}}}}}
+}
+
+// genericPlaceholder reports whether t carries no useful member information:
+// it is unknown or every member is a bare object/mixed.
+func genericPlaceholder(t Type) bool {
+	if t.IsUnknown() {
+		return true
+	}
+	for _, conjunct := range t.Union {
+		for _, m := range conjunct.Members {
+			if !m.Builtin || len(m.Args) != 0 {
+				return false
+			}
+			if m.Name != "object" && m.Name != "mixed" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // classStringTarget extracts T from class-string<T> when T is exactly one
