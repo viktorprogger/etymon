@@ -1045,7 +1045,8 @@ func (s *Storage) isMethodSymbol(memberName string) bool {
 	return err == nil
 }
 
-// FindUsageAtPosition finds the usage record at the given 1-based (line, col) position.
+// FindUsageAtPosition finds the usage record at the given position: 1-based line,
+// 0-based column (the same coordinates stored for usages).
 // Returns nil, nil if no usage is found at the position.
 //
 // This is a user-facing position query, so usages located in stub files are

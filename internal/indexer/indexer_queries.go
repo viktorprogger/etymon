@@ -163,8 +163,8 @@ func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store
 }
 
 func (i *Indexer) getUsageAtPosition(filePath string, line, column int) (*store.UsageInfo, error) {
-	// LSP coordinates are 0-based; DB stores 1-based
-	return i.storage.FindUsageAtPosition(filePath, line+1, column+1)
+	// LSP coordinates are 0-based. The DB stores 1-based lines but 0-based columns.
+	return i.storage.FindUsageAtPosition(filePath, line+1, column)
 }
 
 func splitMemberName(name string) (string, string, bool) {
