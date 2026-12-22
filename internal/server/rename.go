@@ -77,7 +77,16 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 				symbol.Kind == string(analysis.SymbolKindEnum) ||
 				symbol.Kind == string(analysis.SymbolKindTrait) ||
 				isMemberRenameKind(symbol.Kind) {
-				return buildPrepareRenameResponseForSymbol(symbol), nil
+				// The resolved symbol is the declaration, which can live in
+				// another file (a trait, a vendor class). prepareRename must
+				// answer with the token under the cursor in this document, or
+				// the client moves the cursor to the declaration.
+				if content, contentErr := s.getFileContent(filePath); contentErr == nil {
+					if r, text, ok := identifierRangeAtPosition(content, int(params.Position.Line), int(params.Position.Character)); ok {
+						return map[string]any{"range": r, "placeholder": text}, nil
+					}
+				}
+				return nil, nil
 			}
 		}
 	}
@@ -160,19 +169,55 @@ func variableNameAtOffset(content []byte, offset int) string {
 	return string(content[start:end])
 }
 
-func buildPrepareRenameResponseForSymbol(symbol *store.SymbolInfo) any {
-	if symbol == nil {
-		return nil
+// identifierRangeAtPosition returns the identifier token under the cursor and
+// its text. It accepts a leading `$`, namespace separators and unicode bytes,
+// so it covers variables, properties, methods and class names alike.
+func identifierRangeAtPosition(content []byte, line, col int) (protocol.Range, string, bool) {
+	offset := util.PointToOffset(content, line, col)
+	if offset < 0 || offset > len(content) {
+		return protocol.Range{}, "", false
+	}
+	isIdent := func(c byte) bool {
+		return c == '_' || c == '\\' ||
+			(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c >= 0x80
 	}
 
-	placeholder := shortSymbolName(symbol.Name)
-	return map[string]any{
-		"range": protocol.Range{
-			Start: protocol.Position{Line: uint32(symbol.Line - 1), Character: uint32(symbol.Col)},       //nolint:gosec // symbol positions from tree-sitter are non-negative
-			End:   protocol.Position{Line: uint32(symbol.EndLine - 1), Character: uint32(symbol.EndCol)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-		},
-		"placeholder": placeholder,
+	// A cursor placed just after a token still belongs to it.
+	if offset == len(content) || !isIdent(content[offset]) {
+		if offset == 0 || !isIdent(content[offset-1]) {
+			return protocol.Range{}, "", false
+		}
+		offset--
 	}
+
+	start := offset
+	for start > 0 && isIdent(content[start-1]) {
+		start--
+	}
+	if start > 0 && content[start-1] == '$' {
+		start--
+	}
+	end := offset + 1
+	for end < len(content) && isIdent(content[end]) {
+		end++
+	}
+	for start < end && content[start] == '\\' {
+		start++
+	}
+	for end > start && content[end-1] == '\\' {
+		end--
+	}
+	if start == end {
+		return protocol.Range{}, "", false
+	}
+
+	sl, sc := util.OffsetToPoint(content, start)
+	el, ec := util.OffsetToPoint(content, end)
+	return protocol.Range{
+		Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // offsets are non-negative
+		End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // offsets are non-negative
+	}, string(content[start:end]), true
 }
 
 func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {

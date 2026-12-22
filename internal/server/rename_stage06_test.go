@@ -472,8 +472,10 @@ class Promoted {
 		t.Fatalf("expected a prepare-rename result for a promoted property, got %+v", result)
 	}
 	placeholder, _ := prepared["placeholder"].(string)
-	if !strings.HasSuffix(placeholder, "$value") || placeholder == "$value" {
-		t.Fatalf("expected promoted property placeholder, got %+v", prepared)
+	// The placeholder is the token under the cursor, not the qualified symbol:
+	// clients prefill the rename input with it.
+	if placeholder != "$value" {
+		t.Fatalf("expected promoted property placeholder %q, got %+v", "$value", prepared)
 	}
 }
 
@@ -512,7 +514,7 @@ class P {
 		t.Fatalf("expected a prepare-rename result for a property declaration, got %+v", result)
 	}
 	placeholder, _ := prepared["placeholder"].(string)
-	if !strings.HasSuffix(placeholder, "$value") || placeholder == "$value" {
-		t.Fatalf("expected property placeholder, got %+v", prepared)
+	if placeholder != "$value" {
+		t.Fatalf("expected property placeholder %q, got %+v", "$value", prepared)
 	}
 }
