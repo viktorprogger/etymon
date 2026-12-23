@@ -109,6 +109,127 @@ type PhpDocEdit struct {
 	Text  string
 }
 
+var templateTags = []string{
+	"@template", "@template-covariant", "@template-contravariant",
+	"@phpstan-template", "@psalm-template",
+}
+
+// ExtractTemplateParams parses @template declarations from a docblock.
+// Variance modifiers are accepted and ignored; bounds written with "of" or
+// "as" are kept in the declared order.
+func ExtractTemplateParams(comment string) TemplateParams {
+	type entry struct {
+		name  string
+		bound string
+	}
+	var entries []entry
+	declared := make(map[string]bool)
+
+	for _, line := range strings.Split(comment, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "/**")
+		line = strings.TrimSuffix(line, "*/")
+		line = strings.TrimSpace(strings.TrimPrefix(line, "*"))
+		for _, tag := range templateTags {
+			if !strings.HasPrefix(line, tag) {
+				continue
+			}
+			rest := line[len(tag):]
+			if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+				continue
+			}
+			rest = strings.TrimSpace(rest)
+			if rest == "" {
+				break
+			}
+			namesPart := rest
+			bound := ""
+			if idx := strings.Index(rest, " of "); idx >= 0 {
+				namesPart = strings.TrimSpace(rest[:idx])
+				bound = strings.TrimSpace(rest[idx+len(" of "):])
+			} else if idx := strings.Index(rest, " as "); idx >= 0 {
+				namesPart = strings.TrimSpace(rest[:idx])
+				bound = strings.TrimSpace(rest[idx+len(" as "):])
+			} else if idx := strings.IndexAny(rest, " \t"); idx >= 0 {
+				namesPart = strings.TrimSpace(rest[:idx])
+			}
+			for _, name := range strings.Split(namesPart, ",") {
+				name = strings.TrimSpace(name)
+				if name == "" {
+					continue
+				}
+				entries = append(entries, entry{name: name, bound: bound})
+				declared[name] = true
+			}
+			break
+		}
+	}
+
+	byName := make(map[string]int)
+	out := make(TemplateParams, 0, len(entries))
+	for _, e := range entries {
+		param := TemplateParam{Name: e.name}
+		if e.bound != "" {
+			param.Bound = ParseTypeExprWithTemplates(e.bound, nil, "", declared)
+		}
+		if idx, ok := byName[e.name]; ok {
+			out[idx] = param
+			continue
+		}
+		byName[e.name] = len(out)
+		out = append(out, param)
+	}
+	return out
+}
+
+var templateArgsTags = []string{
+	"@extends", "@implements",
+	"@template-extends", "@template-implements",
+	"@phpstan-extends", "@phpstan-implements",
+	"@psalm-extends", "@psalm-implements",
+}
+
+// ExtractTemplateArgs parses @extends/@implements declarations into the
+// canonical ";"-separated form stored per class-like symbol. Declared template
+// names are preserved while the rest of each type resolves against ns.
+func ExtractTemplateArgs(comment string, ns *NamespaceInfo, selfClass string) string {
+	if strings.TrimSpace(comment) == "" {
+		return ""
+	}
+	params := ExtractTemplateParams(comment)
+	declared := make(map[string]bool, len(params))
+	for _, param := range params {
+		declared[param.Name] = true
+	}
+
+	var parts []string
+	for _, line := range strings.Split(comment, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "/**")
+		line = strings.TrimSuffix(line, "*/")
+		line = strings.TrimSpace(strings.TrimPrefix(line, "*"))
+		for _, tag := range templateArgsTags {
+			if !strings.HasPrefix(line, tag) {
+				continue
+			}
+			rest := line[len(tag):]
+			if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+				continue
+			}
+			rest = strings.TrimSpace(rest)
+			if rest == "" {
+				break
+			}
+			typ := ParseTypeExprWithTemplates(rest, ns, selfClass, declared)
+			if !typ.IsUnknown() {
+				parts = append(parts, typ.String())
+			}
+			break
+		}
+	}
+	return strings.Join(parts, ";")
+}
+
 func FindPhpDocEditsForSymbol(content []byte, oldFullName, newFullName string) []PhpDocEdit {
 	oldFullName = strings.TrimPrefix(strings.TrimSpace(oldFullName), "\\")
 	newFullName = strings.TrimPrefix(strings.TrimSpace(newFullName), "\\")
@@ -180,6 +301,95 @@ func FindPhpDocEditsForSymbol(content []byte, oldFullName, newFullName string) [
 		}
 		return "", false
 	})
+}
+
+// FindPhpDocEditsForMember finds member references in PHPDoc: Class::old,
+// \Class::old, Class::old(), and $this->old. Only the member token is edited.
+func FindPhpDocEditsForMember(content []byte, oldClass, oldName, newName string) []PhpDocEdit {
+	oldClass = strings.TrimPrefix(strings.TrimSpace(oldClass), "\\")
+	oldName = strings.TrimSpace(oldName)
+	newName = strings.TrimSpace(newName)
+	if len(content) == 0 || oldClass == "" || oldName == "" || newName == "" {
+		return nil
+	}
+	shortClass := oldClass
+	if i := strings.LastIndex(oldClass, "\\"); i >= 0 {
+		shortClass = oldClass[i+1:]
+	}
+
+	classPrefixes := []string{oldClass, "\\" + oldClass}
+	if shortClass != oldClass {
+		classPrefixes = append(classPrefixes, shortClass, "\\"+shortClass)
+	}
+
+	isIdent := func(c byte) bool {
+		return c == '_' || c == '\\' ||
+			(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80
+	}
+
+	type localRange struct{ start, end int }
+	var ranges []localRange
+	seen := map[localRange]bool{}
+	addRange := func(start, end int) {
+		r := localRange{start, end}
+		if seen[r] {
+			return
+		}
+		seen[r] = true
+		ranges = append(ranges, r)
+	}
+
+	scanBlock := func(block []byte, blockStart int) {
+		findPattern := func(pattern string, memberOffset int) {
+			for idx := 0; ; {
+				found := bytes.Index(block[idx:], []byte(pattern))
+				if found < 0 {
+					return
+				}
+				found += idx
+				beforeOK := found == 0 || !isIdent(block[found-1])
+				after := found + len(pattern)
+				afterOK := after >= len(block) || !isIdent(block[after])
+				// For a short class prefix, a preceding backslash means this is
+				// part of a longer qualified name.
+				if strings.HasPrefix(pattern, shortClass+"::") || strings.HasPrefix(pattern, "$this->") {
+					beforeOK = found == 0 || (!isIdent(block[found-1]) && block[found-1] != '\\')
+				}
+				if beforeOK && afterOK {
+					start := blockStart + found + memberOffset
+					addRange(start, start+len(oldName))
+				}
+				idx = found + 1
+			}
+		}
+
+		for _, prefix := range classPrefixes {
+			findPattern(prefix+"::"+oldName, len(prefix)+2)
+		}
+		findPattern("$this->"+oldName, len("$this->"))
+	}
+
+	idx := 0
+	for {
+		start := bytes.Index(content[idx:], []byte("/**"))
+		if start < 0 {
+			break
+		}
+		start += idx
+		end := bytes.Index(content[start+3:], []byte("*/"))
+		if end < 0 {
+			break
+		}
+		end = start + 3 + end + 2
+		scanBlock(content[start:end], start)
+		idx = end
+	}
+
+	out := make([]PhpDocEdit, 0, len(ranges))
+	for _, r := range ranges {
+		out = append(out, PhpDocEdit{Start: r.start, End: r.end, Text: newName})
+	}
+	return out
 }
 
 func FindPhpDocEditsForNamespaceBase(content []byte, oldBase, newBase string) []PhpDocEdit {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
+	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
@@ -21,14 +23,20 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
+	if s.isStubPath(filePath) {
+		return nil, nil
+	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
-	namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Position.Line), int(params.Position.Character))
+	conv := newPositionConverter(s)
+	line, character := conv.toBytePosition(filePath, params.Position)
+
+	namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, line, character)
 	if err == nil && namespace != "" {
 		logger.Debug("cursor on namespace", "namespace", namespace)
 
-		content, err := s.docMgr.GetContent(params.TextDocument.URI, filePath)
+		content, err := s.getFileContent(filePath)
 		if err != nil {
 			return nil, err
 		}
@@ -37,30 +45,52 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 		if ok {
 			sl, sc := util.OffsetToPoint(content, nsStart)
 			el, ec := util.OffsetToPoint(content, nsEnd)
+			r := conv.rangeToLSP(filePath, protocol.Range{
+				Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
+				End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
+			})
 
 			return map[string]any{
-				"range": protocol.Range{
-					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-				},
+				"range":       r,
 				"placeholder": namespace,
 			}, nil
 		}
 	}
 
+	if name, r, ok := s.variableAtPosition(filePath, line, character); ok {
+		if !analysis.IsRenameableVariable(name) {
+			return nil, nil
+		}
+		return map[string]any{
+			"range":       conv.rangeToLSP(filePath, r),
+			"placeholder": "$" + name,
+		}, nil
+	}
+
 	idx := s.GetIndexerForFile(filePath)
 	if idx != nil {
-		symbol, err := idx.GetSymbolAtPosition(
+		symbol, err := s.resolveRenameSymbolAtPosition(
+			idx,
 			filePath,
-			int(params.Position.Line),
-			int(params.Position.Character),
+			line,
+			character,
 		)
 		if err == nil && symbol != nil {
 			if symbol.Kind == string(analysis.SymbolKindClass) ||
 				symbol.Kind == string(analysis.SymbolKindInterface) ||
 				symbol.Kind == string(analysis.SymbolKindEnum) ||
-				symbol.Kind == string(analysis.SymbolKindTrait) {
-				return buildPrepareRenameResponseForSymbol(symbol), nil
+				symbol.Kind == string(analysis.SymbolKindTrait) ||
+				isMemberRenameKind(symbol.Kind) {
+				// The resolved symbol is the declaration, which can live in
+				// another file (a trait, a vendor class). prepareRename must
+				// answer with the token under the cursor in this document, or
+				// the client moves the cursor to the declaration.
+				if content, contentErr := s.getFileContent(filePath); contentErr == nil {
+					if r, text, ok := identifierRangeAtPosition(content, line, character); ok {
+						return map[string]any{"range": conv.rangeToLSP(filePath, r), "placeholder": text}, nil
+					}
+				}
+				return nil, nil
 			}
 		}
 	}
@@ -68,19 +98,130 @@ func (s *Server) HandlePrepareRename(ctx *glsp.Context, params *protocol.Prepare
 	return nil, nil
 }
 
-func buildPrepareRenameResponseForSymbol(symbol *store.SymbolInfo) any {
-	if symbol == nil {
-		return nil
+// resolveRenameSymbolAtPosition resolves the declaration under the cursor.
+// The indexer's nearest-symbol fallback is line-based, so a promoted property
+// and its constructor on the same line can resolve to the constructor. When
+// the cursor is on a `$name` token, prefer the matching member definition.
+func (s *Server) resolveRenameSymbolAtPosition(idx *indexer.Indexer, filePath string, line, character int) (*store.SymbolInfo, error) {
+	symbol, err := idx.GetSymbolAtExactPosition(filePath, line, character)
+
+	content, contentErr := s.getFileContent(filePath)
+	if contentErr != nil {
+		return symbol, err
+	}
+	member := variableNameAtOffset(content, util.PointToOffset(content, line, character))
+	if member == "" || member == "this" {
+		return symbol, err
 	}
 
-	placeholder := shortSymbolName(symbol.Name)
-	return map[string]any{
-		"range": protocol.Range{
-			Start: protocol.Position{Line: uint32(symbol.Line - 1), Character: uint32(symbol.Col)},       //nolint:gosec // symbol positions from tree-sitter are non-negative
-			End:   protocol.Position{Line: uint32(symbol.EndLine - 1), Character: uint32(symbol.EndCol)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-		},
-		"placeholder": placeholder,
+	class := ""
+	if symbol != nil {
+		if symbol.ParentName != "" {
+			class = symbol.ParentName
+		} else if symbol.Kind == string(analysis.SymbolKindClass) ||
+			symbol.Kind == string(analysis.SymbolKindInterface) ||
+			symbol.Kind == string(analysis.SymbolKindTrait) ||
+			symbol.Kind == string(analysis.SymbolKindEnum) {
+			class = symbol.Name
+		}
 	}
+	if class == "" {
+		return symbol, err
+	}
+
+	// Prefer the property's canonical name: FindMemberDefinition prefers a
+	// method when a class has both a method and a property with the same name.
+	def, defErr := idx.FindSymbolByName(class + "::$" + member)
+	if defErr != nil || def == nil {
+		def, defErr = idx.FindMemberDefinition(class, member)
+	}
+	if defErr == nil && def != nil {
+		return def, nil
+	}
+	return symbol, err
+}
+
+// variableNameAtOffset returns the name of the `$name` token containing offset,
+// or "" when offset is not inside such a token.
+func variableNameAtOffset(content []byte, offset int) string {
+	if offset < 0 || offset > len(content) {
+		return ""
+	}
+	isIdent := func(c byte) bool {
+		return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c >= 0x80
+	}
+
+	start := offset
+	if start < len(content) && content[start] == '$' {
+		start++
+	} else {
+		for start > 0 && isIdent(content[start-1]) {
+			start--
+		}
+		if start == 0 || content[start-1] != '$' {
+			return ""
+		}
+	}
+	end := start
+	for end < len(content) && isIdent(content[end]) {
+		end++
+	}
+	if end == start || offset >= end {
+		return ""
+	}
+	return string(content[start:end])
+}
+
+// identifierRangeAtPosition returns the identifier token under the cursor and
+// its text. It accepts a leading `$`, namespace separators and unicode bytes,
+// so it covers variables, properties, methods and class names alike.
+func identifierRangeAtPosition(content []byte, line, col int) (protocol.Range, string, bool) {
+	offset := util.PointToOffset(content, line, col)
+	if offset < 0 || offset > len(content) {
+		return protocol.Range{}, "", false
+	}
+	isIdent := func(c byte) bool {
+		return c == '_' || c == '\\' ||
+			(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c >= 0x80
+	}
+
+	// A cursor placed just after a token still belongs to it.
+	if offset == len(content) || !isIdent(content[offset]) {
+		if offset == 0 || !isIdent(content[offset-1]) {
+			return protocol.Range{}, "", false
+		}
+		offset--
+	}
+
+	start := offset
+	for start > 0 && isIdent(content[start-1]) {
+		start--
+	}
+	if start > 0 && content[start-1] == '$' {
+		start--
+	}
+	end := offset + 1
+	for end < len(content) && isIdent(content[end]) {
+		end++
+	}
+	for start < end && content[start] == '\\' {
+		start++
+	}
+	for end > start && content[end-1] == '\\' {
+		end--
+	}
+	if start == end {
+		return protocol.Range{}, "", false
+	}
+
+	sl, sc := util.OffsetToPoint(content, start)
+	el, ec := util.OffsetToPoint(content, end)
+	return protocol.Range{
+		Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // offsets are non-negative
+		End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // offsets are non-negative
+	}, string(content[start:end]), true
 }
 
 func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
@@ -90,20 +231,31 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert URI to path: %w", err)
 	}
+	if s.isStubPath(filePath) {
+		return nil, nil
+	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
-	namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Position.Line), int(params.Position.Character))
+	conv := newPositionConverter(s)
+	line, character := conv.toBytePosition(filePath, params.Position)
+
+	namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, line, character)
 	logger.Debug("GetNamespaceAtPosition result", "namespace", namespace, "error", err)
 
 	if err == nil && namespace != "" {
+		// The flushed batch may have enqueued dependent files; wait for them before
+		// computing the workspace edit so no reference is read from a half-reconciled index.
+		if idx := s.GetIndexerForFile(filePath); idx != nil {
+			s.waitForDependentsOfFile(idx, filePath)
+		}
 		logger.Info("detected namespace rename", "old", namespace, "new", params.NewName)
 		cmdParams := &protocol.ExecuteCommandParams{
 			Command: RenameNamespaceCommand,
 			Arguments: []any{
 				params.TextDocument.URI,
-				float64(params.Position.Line),
-				float64(params.Position.Character),
+				float64(line),
+				float64(character),
 				params.NewName,
 			},
 		}
@@ -125,19 +277,31 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return wsEdit, nil
 	}
 
-	logger.Debug("not a namespace rename, checking for symbol rename")
+	logger.Debug("not a namespace rename, checking for variable/symbol rename")
+	if edit, err := s.renameVariableAtPosition(conv, filePath, line, character, params.NewName); err == nil {
+		return edit, nil
+	} else if !errors.Is(err, analysis.ErrNoVariableAtPosition) {
+		return nil, err
+	}
+
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtPosition(
+	symbol, err := s.resolveRenameSymbolAtPosition(
+		idx,
 		filePath,
-		int(params.Position.Line),
-		int(params.Position.Character),
+		line,
+		character,
 	)
 	if err != nil {
 		return nil, nil
+	}
+
+	if isMemberRenameKind(symbol.Kind) {
+		s.waitForDependentsOfSymbol(idx, symbol.Name)
+		return s.handleMemberRename(ctx, idx, symbol, params.NewName, conv)
 	}
 
 	if symbol.Kind != string(analysis.SymbolKindClass) &&
@@ -152,12 +316,16 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return nil, err
 	}
 
+	s.waitForDependentsOfSymbol(idx, symbol.Name)
 	refs, err := idx.FindReferences(symbol.Name)
 	if err != nil {
 		return nil, nil
 	}
 
-	edit := s.buildRenameWorkspaceEdit(symbol.FilePath, symbol, refs, newFullName, newShortName)
+	edit, err := s.buildRenameWorkspaceEdit(conv, symbol.FilePath, symbol, refs, newFullName, newShortName)
+	if err != nil {
+		return nil, err
+	}
 
 	logger.Debug("workspace edit generated", "documentChanges", len(edit.DocumentChanges))
 	for i, dc := range edit.DocumentChanges {
@@ -208,12 +376,13 @@ func shortSymbolName(fullName string) string {
 }
 
 func (s *Server) buildRenameWorkspaceEdit(
+	conv *positionConverter,
 	definitionFile string,
 	definitionSymbol *store.SymbolInfo,
 	references []store.UsageInfo,
 	newFullName string,
 	newShortName string,
-) *protocol.WorkspaceEdit {
+) (*protocol.WorkspaceEdit, error) {
 	fileContents := map[string][]byte{}
 	readContent := func(path string) ([]byte, error) {
 		if b, ok := fileContents[path]; ok {
@@ -227,36 +396,18 @@ func (s *Server) buildRenameWorkspaceEdit(
 		return b, nil
 	}
 
-	byFile := map[string][]protocol.TextEdit{}
-
-	// Track edits to avoid duplicates at the file level
-	editTracker := make(map[string]map[string]bool) // path -> rangeKey -> exists
+	var occurrences []renameOccurrence
 
 	addEdit := func(path string, r protocol.Range, newText string) {
-		uriStr := util.PathToURI(path)
-
-		// Create a unique key for this edit to avoid duplicates
-		rangeKey := fmt.Sprintf("%d:%d-%d:%d:%s", r.Start.Line, r.Start.Character, r.End.Line, r.End.Character, newText)
-
-		// Check if we already have this edit for this file
-		if fileEdits, exists := editTracker[uriStr]; exists {
-			if fileEdits[rangeKey] {
-				// Duplicate edit, skip
-				return
-			}
-		} else {
-			editTracker[uriStr] = make(map[string]bool)
-		}
-
-		// Mark this edit as seen and add it
-		editTracker[uriStr][rangeKey] = true
-		byFile[uriStr] = append(byFile[uriStr], protocol.TextEdit{Range: r, NewText: newText})
+		occurrences = append(occurrences, renameOccurrence{
+			path:  path,
+			start: r.Start,
+			end:   r.End,
+			text:  newText,
+		})
 	}
 
-	declRange := protocol.Range{
-		Start: protocol.Position{Line: uint32(definitionSymbol.Line - 1), Character: uint32(definitionSymbol.Col)},       //nolint:gosec // symbol positions from tree-sitter are non-negative
-		End:   protocol.Position{Line: uint32(definitionSymbol.EndLine - 1), Character: uint32(definitionSymbol.EndCol)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-	}
+	declRange := conv.storedRange(definitionFile, definitionSymbol.Line, definitionSymbol.Col, definitionSymbol.EndLine, definitionSymbol.EndCol)
 	addEdit(definitionFile, declRange, newShortName)
 
 	aliasByFile := map[string]map[string]string{}
@@ -324,69 +475,33 @@ func (s *Server) buildRenameWorkspaceEdit(
 			}
 		}
 
-		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},       //nolint:gosec // symbol positions from tree-sitter are non-negative
-			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-		}
-		addEdit(path, r, replacement)
+		addEdit(path, conv.storedRange(path, ref.Line, ref.Col, ref.EndLine, ref.EndCol), replacement)
 
 		// Also process group use clauses for this file
 		groupLocs := analysis.FindGroupUseClauseNameRanges(content, definitionSymbol.Name)
 		for _, loc := range groupLocs {
-			startOff := loc[0]
-			endOff := loc[1]
-			sl, sc := util.OffsetToPoint(content, startOff)
-			el, ec := util.OffsetToPoint(content, endOff)
-			r := protocol.Range{
-				Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-				End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-			}
-			addEdit(path, r, newShortName)
+			addEdit(path, conv.offsetRange(path, loc[0], loc[1]), newShortName)
 		}
 
 		// Also process PHPDoc references for this file
 		phpdocEdits := analysis.FindPhpDocEditsForSymbol(content, definitionSymbol.Name, newFullName)
 		for _, edit := range phpdocEdits {
-			sl, sc := util.OffsetToPoint(content, edit.Start)
-			el, ec := util.OffsetToPoint(content, edit.End)
-
-			r := protocol.Range{
-				Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-				End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // symbol positions from tree-sitter are non-negative
-			}
-			addEdit(path, r, edit.Text)
+			addEdit(path, conv.offsetRange(path, edit.Start, edit.End), edit.Text)
 		}
 	}
 
-	docChanges := make([]any, 0, len(byFile)+1)
-
-	// Add TextDocumentEdit operations FIRST (important for file rename compatibility)
-	for uriStr, edits := range byFile {
-		logger.Debug("adding TextDocumentEdit", "uri", uriStr, "edits", len(edits))
-		if uriStr == util.PathToURI(definitionFile) {
-			logger.Debug("main file TextDocumentEdit", "edits", len(edits))
-			for i, edit := range edits {
-				logger.Debug("main file edit", "index", i, "range", fmt.Sprintf("%v:%v-%v:%v",
-					edit.Range.Start.Line, edit.Range.Start.Character,
-					edit.Range.End.Line, edit.Range.End.Character),
-					"newText", fmt.Sprintf("%q", edit.NewText))
-			}
-		}
-		docChanges = append(docChanges, protocol.TextDocumentEdit{
-			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
-				TextDocumentIdentifier: protocol.TextDocumentIdentifier{
-					URI: uriStr,
-				},
-			},
-			Edits: toAnySlice(edits),
-		})
+	// The shared builder sorts edits per file (descending) and rejects
+	// overlaps, which a client cannot apply reliably.
+	edit, err := buildRenameWorkspaceEdit(occurrences)
+	if err != nil {
+		return nil, err
 	}
 
 	// Add RenameFile operation LAST (after text edits are applied)
 	if shouldRenameFile(definitionSymbol, newShortName) {
 		newFilePath := generateNewFilePath(definitionFile, definitionSymbol.Name, newShortName)
 		if newFilePath != "" && newFilePath != definitionFile {
-			docChanges = append(docChanges, protocol.RenameFile{
+			edit.DocumentChanges = append(edit.DocumentChanges, protocol.RenameFile{
 				Kind:   "rename",
 				OldURI: util.PathToURI(definitionFile),
 				NewURI: util.PathToURI(newFilePath),
@@ -394,9 +509,7 @@ func (s *Server) buildRenameWorkspaceEdit(
 		}
 	}
 
-	return &protocol.WorkspaceEdit{
-		DocumentChanges: toAnySlice(docChanges),
-	}
+	return edit, nil
 }
 
 // shouldRenameFile determines if the file should be renamed based on the symbol name change

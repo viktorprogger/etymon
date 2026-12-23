@@ -44,6 +44,9 @@ type Document struct {
 	Path    string
 	Content []byte
 	Tree    *treesitter.Tree
+
+	nsOnce sync.Once
+	nsInfo *NamespaceInfo
 }
 
 func Parse(ctx context.Context, content []byte, path string) (*Document, error) {
