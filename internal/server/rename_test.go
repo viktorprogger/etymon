@@ -110,7 +110,10 @@ func TestBuildRenameWorkspaceEdit_IncludesFileRenameAndQualifiedReplacement(t *t
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, references, "A\\Bar", "Bar")
+	edit, err := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, references, "A\\Bar", "Bar")
+	if err != nil {
+		t.Fatalf("buildRenameWorkspaceEdit: %v", err)
+	}
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -195,7 +198,10 @@ func TestBuildRenameWorkspaceEdit_UseAsAliasNotRenamedInCode(t *testing.T) {
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, references, "A\\Bar", "Bar")
+	edit, err := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, references, "A\\Bar", "Bar")
+	if err != nil {
+		t.Fatalf("buildRenameWorkspaceEdit: %v", err)
+	}
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -258,7 +264,10 @@ func TestBuildRenameWorkspaceEdit_RenameKinds_ProduceDeclarationEdit(t *testing.
 				EndCol:   strings.Index(content, "Foo") + len("Foo"),
 			}
 
-			edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, nil, "A\\Bar", "Bar")
+			edit, err := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, nil, "A\\Bar", "Bar")
+			if err != nil {
+				t.Fatalf("buildRenameWorkspaceEdit: %v", err)
+			}
 			if edit == nil {
 				t.Fatalf("expected edit")
 			}
@@ -355,7 +364,10 @@ func TestBuildRenameWorkspaceEdit_UseAndShortNameUsage_Renamed(t *testing.T) {
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "A\\Bar", "Bar")
+	edit, err := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "A\\Bar", "Bar")
+	if err != nil {
+		t.Fatalf("buildRenameWorkspaceEdit: %v", err)
+	}
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -458,7 +470,10 @@ func TestBuildRenameWorkspaceEdit_UseWithExplicitAlias_AliasNotRenamed(t *testin
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "A\\Bar", "Bar")
+	edit, err := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "A\\Bar", "Bar")
+	if err != nil {
+		t.Fatalf("buildRenameWorkspaceEdit: %v", err)
+	}
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -558,7 +573,10 @@ func TestBuildRenameWorkspaceEdit_FullyQualifiedNewName_Propagates(t *testing.T)
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "Other\\Baz", "Baz")
+	edit, err := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "Other\\Baz", "Baz")
+	if err != nil {
+		t.Fatalf("buildRenameWorkspaceEdit: %v", err)
+	}
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -875,5 +893,29 @@ class UserService {
 
 	if !foundInterfaceInService {
 		t.Error("Expected to find UserInterface references in service file")
+	}
+}
+
+// The class path used to emit edits in reference order with no overlap check;
+// a client cannot apply overlapping edits reliably.
+func TestBuildRenameWorkspaceEdit_RejectsOverlappingReferences(t *testing.T) {
+	ts := NewTestServer(t)
+	filePath := filepath.Join(ts.TmpDir(), "Foo.php")
+	content := "<?php\nnamespace A;\nclass Foo {}\n"
+	if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	definition := &store.SymbolInfo{
+		Name: "A\\Foo", Kind: "class", FilePath: filePath,
+		Line: 3, Col: 6, EndLine: 3, EndCol: 9,
+	}
+	references := []store.UsageInfo{
+		{SymbolName: "A\\Foo", FilePath: filePath, Line: 3, Col: 6, EndLine: 3, EndCol: 9},
+		{SymbolName: "A\\Foo", FilePath: filePath, Line: 3, Col: 7, EndLine: 3, EndCol: 10},
+	}
+
+	if _, err := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, references, "A\\Bar", "Bar"); err == nil {
+		t.Fatal("expected overlapping edits to be rejected")
 	}
 }

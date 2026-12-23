@@ -322,7 +322,10 @@ func (s *Server) HandleRename(ctx *glsp.Context, params *protocol.RenameParams) 
 		return nil, nil
 	}
 
-	edit := s.buildRenameWorkspaceEdit(conv, symbol.FilePath, symbol, refs, newFullName, newShortName)
+	edit, err := s.buildRenameWorkspaceEdit(conv, symbol.FilePath, symbol, refs, newFullName, newShortName)
+	if err != nil {
+		return nil, err
+	}
 
 	logger.Debug("workspace edit generated", "documentChanges", len(edit.DocumentChanges))
 	for i, dc := range edit.DocumentChanges {
@@ -379,7 +382,7 @@ func (s *Server) buildRenameWorkspaceEdit(
 	references []store.UsageInfo,
 	newFullName string,
 	newShortName string,
-) *protocol.WorkspaceEdit {
+) (*protocol.WorkspaceEdit, error) {
 	fileContents := map[string][]byte{}
 	readContent := func(path string) ([]byte, error) {
 		if b, ok := fileContents[path]; ok {
@@ -393,30 +396,15 @@ func (s *Server) buildRenameWorkspaceEdit(
 		return b, nil
 	}
 
-	byFile := map[string][]protocol.TextEdit{}
-
-	// Track edits to avoid duplicates at the file level
-	editTracker := make(map[string]map[string]bool) // path -> rangeKey -> exists
+	var occurrences []renameOccurrence
 
 	addEdit := func(path string, r protocol.Range, newText string) {
-		uriStr := util.PathToURI(path)
-
-		// Create a unique key for this edit to avoid duplicates
-		rangeKey := fmt.Sprintf("%d:%d-%d:%d:%s", r.Start.Line, r.Start.Character, r.End.Line, r.End.Character, newText)
-
-		// Check if we already have this edit for this file
-		if fileEdits, exists := editTracker[uriStr]; exists {
-			if fileEdits[rangeKey] {
-				// Duplicate edit, skip
-				return
-			}
-		} else {
-			editTracker[uriStr] = make(map[string]bool)
-		}
-
-		// Mark this edit as seen and add it
-		editTracker[uriStr][rangeKey] = true
-		byFile[uriStr] = append(byFile[uriStr], protocol.TextEdit{Range: r, NewText: newText})
+		occurrences = append(occurrences, renameOccurrence{
+			path:  path,
+			start: r.Start,
+			end:   r.End,
+			text:  newText,
+		})
 	}
 
 	declRange := conv.storedRange(definitionFile, definitionSymbol.Line, definitionSymbol.Col, definitionSymbol.EndLine, definitionSymbol.EndCol)
@@ -502,35 +490,18 @@ func (s *Server) buildRenameWorkspaceEdit(
 		}
 	}
 
-	docChanges := make([]any, 0, len(byFile)+1)
-
-	// Add TextDocumentEdit operations FIRST (important for file rename compatibility)
-	for uriStr, edits := range byFile {
-		logger.Debug("adding TextDocumentEdit", "uri", uriStr, "edits", len(edits))
-		if uriStr == util.PathToURI(definitionFile) {
-			logger.Debug("main file TextDocumentEdit", "edits", len(edits))
-			for i, edit := range edits {
-				logger.Debug("main file edit", "index", i, "range", fmt.Sprintf("%v:%v-%v:%v",
-					edit.Range.Start.Line, edit.Range.Start.Character,
-					edit.Range.End.Line, edit.Range.End.Character),
-					"newText", fmt.Sprintf("%q", edit.NewText))
-			}
-		}
-		docChanges = append(docChanges, protocol.TextDocumentEdit{
-			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
-				TextDocumentIdentifier: protocol.TextDocumentIdentifier{
-					URI: uriStr,
-				},
-			},
-			Edits: toAnySlice(edits),
-		})
+	// The shared builder sorts edits per file (descending) and rejects
+	// overlaps, which a client cannot apply reliably.
+	edit, err := buildRenameWorkspaceEdit(occurrences)
+	if err != nil {
+		return nil, err
 	}
 
 	// Add RenameFile operation LAST (after text edits are applied)
 	if shouldRenameFile(definitionSymbol, newShortName) {
 		newFilePath := generateNewFilePath(definitionFile, definitionSymbol.Name, newShortName)
 		if newFilePath != "" && newFilePath != definitionFile {
-			docChanges = append(docChanges, protocol.RenameFile{
+			edit.DocumentChanges = append(edit.DocumentChanges, protocol.RenameFile{
 				Kind:   "rename",
 				OldURI: util.PathToURI(definitionFile),
 				NewURI: util.PathToURI(newFilePath),
@@ -538,9 +509,7 @@ func (s *Server) buildRenameWorkspaceEdit(
 		}
 	}
 
-	return &protocol.WorkspaceEdit{
-		DocumentChanges: toAnySlice(docChanges),
-	}
+	return edit, nil
 }
 
 // shouldRenameFile determines if the file should be renamed based on the symbol name change
