@@ -913,6 +913,18 @@ func ShouldSkipDirectory(path string) bool {
 	return false
 }
 
+// FileContent returns a file's current content through the configured reader,
+// falling back to disk. It is a read-only convenience for consumers that need
+// the text behind indexed byte positions.
+func (i *Indexer) FileContent(filePath string) ([]byte, error) {
+	if i.fileContentReader != nil {
+		if content, err := i.fileContentReader(filePath); err == nil {
+			return content, nil
+		}
+	}
+	return os.ReadFile(filePath)
+}
+
 func (i *Indexer) shouldIndexFile(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".php"

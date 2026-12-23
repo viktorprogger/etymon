@@ -11,10 +11,10 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
-// multibyteTokenPosition returns the byte-based LSP position and byte offset of
-// the nth occurrence of needle, plus the rune-based column of the same token.
-// The fixture is expected to contain multi-byte content before the token on the
-// same line, so the byte and rune columns differ.
+// multibyteTokenPosition returns the UTF-16 LSP position of the nth occurrence
+// of needle, the token's byte offset, and its byte column. The fixture is
+// expected to contain multi-byte content before the token on the same line, so
+// the byte and UTF-16 columns differ.
 func multibyteTokenPosition(t *testing.T, content, needle string, nth int) (protocol.Position, int, int) {
 	t.Helper()
 	idx := -1
@@ -28,43 +28,42 @@ func multibyteTokenPosition(t *testing.T, content, needle string, nth int) (prot
 	lineStart := strings.LastIndex(content[:idx], "\n") + 1
 	line := strings.Count(content[:idx], "\n")
 	byteCol := idx - lineStart
-	runeCol := utf8.RuneCountInString(content[lineStart:idx])
-	return protocol.Position{Line: uint32(line), Character: uint32(byteCol)}, idx, runeCol //nolint:gosec // test fixture positions
+	lspCol := utf8.RuneCountInString(content[lineStart:idx])                              // BMP fixture: runes == UTF-16 units
+	return protocol.Position{Line: uint32(line), Character: uint32(lspCol)}, idx, byteCol //nolint:gosec // test fixture positions
 }
 
-// assertByteBasedPosition pins that the LSP character is a byte column: the
-// byte column round-trips to the token offset through util.PointToOffset, while
-// the rune-based column does not.
-func assertByteBasedPosition(t *testing.T, content []byte, pos protocol.Position, runeCol, tokenOffset int) {
+// assertUTF16Position pins that LSP positions are UTF-16 columns: the client
+// position round-trips to the token offset, while the byte column differs on
+// lines with multi-byte content before the token.
+func assertUTF16Position(t *testing.T, content []byte, pos protocol.Position, byteCol, tokenOffset int) {
 	t.Helper()
-	if int(pos.Character) == runeCol {
-		t.Fatalf("fixture must place multi-byte content before the token: byte col %d == rune col %d", pos.Character, runeCol)
+	if int(pos.Character) == byteCol {
+		t.Fatalf("fixture must place multi-byte content before the token: UTF-16 col %d == byte col %d", pos.Character, byteCol)
 	}
-	if got := util.PointToOffset(content, int(pos.Line), int(pos.Character)); got != tokenOffset {
-		t.Fatalf("PointToOffset(byte position %d:%d) = %d, want token offset %d", pos.Line, pos.Character, got, tokenOffset)
+	if got := util.LSPToOffset(content, int(pos.Line), int(pos.Character)); got != tokenOffset {
+		t.Fatalf("LSPToOffset(%d:%d) = %d, want token offset %d", pos.Line, pos.Character, got, tokenOffset)
 	}
-	if got := util.PointToOffset(content, int(pos.Line), runeCol); got == tokenOffset {
-		t.Fatalf("rune-based column %d must not map to token offset %d", runeCol, tokenOffset)
+	if got := util.PointToOffset(content, int(pos.Line), byteCol); got != tokenOffset {
+		t.Fatalf("PointToOffset(byte column %d) = %d, want token offset %d", byteCol, got, tokenOffset)
 	}
-	line, col := util.OffsetToPoint(content, tokenOffset)
+	line, col := util.OffsetToLSP(content, tokenOffset)
 	if line != int(pos.Line) || col != int(pos.Character) {
-		t.Fatalf("OffsetToPoint(%d) = %d:%d, want %d:%d", tokenOffset, line, col, pos.Line, pos.Character)
+		t.Fatalf("OffsetToLSP(%d) = %d:%d, want %d:%d", tokenOffset, line, col, pos.Line, pos.Character)
 	}
 }
 
-// editOffset converts an LSP edit range back to byte offsets using the same
-// byte-based position mapping the server uses.
+// editOffset converts an LSP edit range back to byte offsets.
 func editOffset(t *testing.T, content []byte, e protocol.TextEdit) (int, int) {
 	t.Helper()
-	start := util.PointToOffset(content, int(e.Range.Start.Line), int(e.Range.Start.Character))
-	end := util.PointToOffset(content, int(e.Range.End.Line), int(e.Range.End.Character))
+	start := util.LSPToOffset(content, int(e.Range.Start.Line), int(e.Range.Start.Character))
+	end := util.LSPToOffset(content, int(e.Range.End.Line), int(e.Range.End.Character))
 	if start < 0 || end < 0 || start > end {
 		t.Fatalf("invalid edit range %+v", e.Range)
 	}
 	return start, end
 }
 
-func TestRenamePositionsAreByteBasedWithMultibytePrefix(t *testing.T) {
+func TestRenamePositionsUseUTF16WithMultibytePrefix(t *testing.T) {
 	t.Run("variable rename", func(t *testing.T) {
 		ts := NewTestServer(t)
 		path := filepath.Join(ts.tmpDir, "v.php")
@@ -76,8 +75,8 @@ function f() {
 `
 		writeFile(t, path, src)
 		content := []byte(src)
-		pos, tokenOffset, runeCol := multibyteTokenPosition(t, src, "$value", 1)
-		assertByteBasedPosition(t, content, pos, runeCol, tokenOffset)
+		pos, tokenOffset, byteCol := multibyteTokenPosition(t, src, "$value", 1)
+		assertUTF16Position(t, content, pos, byteCol, tokenOffset)
 
 		edit, err := ts.HandleRename(nil, &protocol.RenameParams{
 			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
@@ -125,8 +124,8 @@ class P {
 `
 		writeFile(t, path, src)
 		content := []byte(src)
-		pos, tokenOffset, runeCol := multibyteTokenPosition(t, src, "$value", 1)
-		assertByteBasedPosition(t, content, pos, runeCol, tokenOffset)
+		pos, tokenOffset, byteCol := multibyteTokenPosition(t, src, "$value", 1)
+		assertUTF16Position(t, content, pos, byteCol, tokenOffset)
 
 		idx := ts.InitIndexer()
 		if err := idx.Start(); err != nil {

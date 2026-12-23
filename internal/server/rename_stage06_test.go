@@ -183,7 +183,7 @@ function callIface(I $iface) {
 			*pointer = &protocol.MessageActionItem{Title: "Rename method and all overrides"}
 		}
 	}}
-	edit, err = ts.handleMemberRename(familyCtx, idx, symbol, "persist")
+	edit, err = ts.handleMemberRename(familyCtx, idx, symbol, "persist", newPositionConverter(ts.Server))
 	if err != nil {
 		t.Fatalf("family rename failed: %v", err)
 	}
@@ -219,7 +219,7 @@ function helper(): void {}
 	// rename must surface that failure instead of returning a partial edit.
 	idx.Stop()
 
-	edit, err := ts.handleMemberRename(nil, idx, symbol, "renamed")
+	edit, err := ts.handleMemberRename(nil, idx, symbol, "renamed", newPositionConverter(ts.Server))
 	if err == nil {
 		t.Fatalf("expected handleMemberRename to fail, got edit %+v", edit)
 	}
@@ -333,7 +333,7 @@ class P {
 		t.Fatalf("FindMemberDefinition failed: %v, %+v", err, symbol)
 	}
 
-	edit, err := ts.handleMemberRename(nil, idx, symbol, "renamed")
+	edit, err := ts.handleMemberRename(nil, idx, symbol, "renamed", newPositionConverter(ts.Server))
 	if err != nil {
 		t.Fatalf("handleMemberRename failed: %v", err)
 	}
@@ -372,7 +372,7 @@ class Promoted {
 	if err != nil || symbol == nil {
 		t.Fatalf("promoted property not indexed: %v, %+v", err, symbol)
 	}
-	edit, err := ts.handleMemberRename(nil, idx, symbol, "amount")
+	edit, err := ts.handleMemberRename(nil, idx, symbol, "amount", newPositionConverter(ts.Server))
 	if err != nil {
 		t.Fatalf("handleMemberRename failed: %v", err)
 	}

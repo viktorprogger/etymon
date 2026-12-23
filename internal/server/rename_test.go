@@ -110,7 +110,7 @@ func TestBuildRenameWorkspaceEdit_IncludesFileRenameAndQualifiedReplacement(t *t
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(filePath, definition, references, "A\\Bar", "Bar")
+	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, references, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -195,7 +195,7 @@ func TestBuildRenameWorkspaceEdit_UseAsAliasNotRenamedInCode(t *testing.T) {
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(filePath, definition, references, "A\\Bar", "Bar")
+	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, references, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -258,7 +258,7 @@ func TestBuildRenameWorkspaceEdit_RenameKinds_ProduceDeclarationEdit(t *testing.
 				EndCol:   strings.Index(content, "Foo") + len("Foo"),
 			}
 
-			edit := ts.buildRenameWorkspaceEdit(filePath, definition, nil, "A\\Bar", "Bar")
+			edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), filePath, definition, nil, "A\\Bar", "Bar")
 			if edit == nil {
 				t.Fatalf("expected edit")
 			}
@@ -355,7 +355,7 @@ func TestBuildRenameWorkspaceEdit_UseAndShortNameUsage_Renamed(t *testing.T) {
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
+	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -458,7 +458,7 @@ func TestBuildRenameWorkspaceEdit_UseWithExplicitAlias_AliasNotRenamed(t *testin
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "A\\Bar", "Bar")
+	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "A\\Bar", "Bar")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}
@@ -558,7 +558,7 @@ func TestBuildRenameWorkspaceEdit_FullyQualifiedNewName_Propagates(t *testing.T)
 		},
 	}
 
-	edit := ts.buildRenameWorkspaceEdit(defPath, definition, refs, "Other\\Baz", "Baz")
+	edit := ts.buildRenameWorkspaceEdit(newPositionConverter(ts.Server), defPath, definition, refs, "Other\\Baz", "Baz")
 	if edit == nil {
 		t.Fatalf("expected edit")
 	}

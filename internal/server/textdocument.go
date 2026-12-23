@@ -118,32 +118,19 @@ func (s *Server) HandleDefinition(ctx *glsp.Context, params *protocol.Definition
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtExactPosition(
-		filePath,
-		int(params.Position.Line),
-		int(params.Position.Character),
-	)
+	conv := newPositionConverter(s)
+	line, character := conv.toBytePosition(filePath, params.Position)
+	symbol, err := idx.GetSymbolAtExactPosition(filePath, line, character)
 	if err != nil {
 		logger.Debug("failed to get symbol at position", "error", err)
 		return nil, nil
 	}
 	s.waitForDependentsOfSymbol(idx, symbol.Name)
 
-	location := protocol.Location{
-		URI: util.PathToURI(symbol.FilePath),
-		Range: protocol.Range{
-			Start: protocol.Position{
-				Line:      uint32(symbol.Line - 1), //nolint:gosec // LSP positions are non-negative
-				Character: uint32(symbol.Col),      //nolint:gosec // LSP positions are non-negative
-			},
-			End: protocol.Position{
-				Line:      uint32(symbol.EndLine - 1), //nolint:gosec // LSP positions are non-negative
-				Character: uint32(symbol.EndCol),      //nolint:gosec // LSP positions are non-negative
-			},
-		},
-	}
-
-	return location, nil
+	return protocol.Location{
+		URI:   util.PathToURI(symbol.FilePath),
+		Range: conv.storedRange(symbol.FilePath, symbol.Line, symbol.Col, symbol.EndLine, symbol.EndCol),
+	}, nil
 }
 
 func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceParams) ([]protocol.Location, error) {
@@ -159,11 +146,9 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtExactPosition(
-		filePath,
-		int(params.Position.Line),
-		int(params.Position.Character),
-	)
+	conv := newPositionConverter(s)
+	line, character := conv.toBytePosition(filePath, params.Position)
+	symbol, err := idx.GetSymbolAtExactPosition(filePath, line, character)
 	if err != nil {
 		logger.Debug("failed to get symbol at position", "error", err)
 		return nil, nil
@@ -178,20 +163,10 @@ func (s *Server) HandleReferences(ctx *glsp.Context, params *protocol.ReferenceP
 
 	locations := make([]protocol.Location, 0, len(references))
 	for _, ref := range references {
-		location := protocol.Location{
-			URI: util.PathToURI(ref.FilePath),
-			Range: protocol.Range{
-				Start: protocol.Position{
-					Line:      uint32(ref.Line - 1), //nolint:gosec // LSP positions are non-negative
-					Character: uint32(ref.Col),      //nolint:gosec // LSP positions are non-negative
-				},
-				End: protocol.Position{
-					Line:      uint32(ref.EndLine - 1), //nolint:gosec // LSP positions are non-negative
-					Character: uint32(ref.EndCol),      //nolint:gosec // LSP positions are non-negative
-				},
-			},
-		}
-		locations = append(locations, location)
+		locations = append(locations, protocol.Location{
+			URI:   util.PathToURI(ref.FilePath),
+			Range: conv.storedRange(ref.FilePath, ref.Line, ref.Col, ref.EndLine, ref.EndCol),
+		})
 	}
 
 	return locations, nil
@@ -210,11 +185,9 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 		return nil, fmt.Errorf("indexer not initialized")
 	}
 
-	symbol, err := idx.GetSymbolAtExactPosition(
-		filePath,
-		int(params.Position.Line),
-		int(params.Position.Character),
-	)
+	conv := newPositionConverter(s)
+	line, character := conv.toBytePosition(filePath, params.Position)
+	symbol, err := idx.GetSymbolAtExactPosition(filePath, line, character)
 	if err != nil {
 		logger.Debug("failed to get symbol at position", "error", err)
 		return nil, nil
@@ -229,20 +202,10 @@ func (s *Server) HandleImplementation(ctx *glsp.Context, params *protocol.Implem
 
 	locations := make([]protocol.Location, 0, len(implementations))
 	for _, impl := range implementations {
-		location := protocol.Location{
-			URI: util.PathToURI(impl.FilePath),
-			Range: protocol.Range{
-				Start: protocol.Position{
-					Line:      uint32(impl.Line - 1), //nolint:gosec // LSP positions are non-negative
-					Character: uint32(impl.Col),      //nolint:gosec // LSP positions are non-negative
-				},
-				End: protocol.Position{
-					Line:      uint32(impl.EndLine - 1), //nolint:gosec // LSP positions are non-negative
-					Character: uint32(impl.EndCol),      //nolint:gosec // LSP positions are non-negative
-				},
-			},
-		}
-		locations = append(locations, location)
+		locations = append(locations, protocol.Location{
+			URI:   util.PathToURI(impl.FilePath),
+			Range: conv.storedRange(impl.FilePath, impl.Line, impl.Col, impl.EndLine, impl.EndCol),
+		})
 	}
 
 	return locations, nil

@@ -52,10 +52,9 @@ func positionAt(content []byte, offset int) protocol.Position {
 	return protocol.Position{Line: uint32(line), Character: uint32(col)} //nolint:gosec // offsets are non-negative
 }
 
-func symbolNameRange(symbol *store.SymbolInfo) (protocol.Position, protocol.Position) {
-	start := protocol.Position{Line: uint32(symbol.Line - 1), Character: uint32(symbol.Col)}     //nolint:gosec // symbol positions are non-negative
-	end := protocol.Position{Line: uint32(symbol.EndLine - 1), Character: uint32(symbol.EndCol)} //nolint:gosec // symbol positions are non-negative
-	return start, end
+func symbolNameRange(conv *positionConverter, symbol *store.SymbolInfo) (protocol.Position, protocol.Position) {
+	r := conv.storedRange(symbol.FilePath, symbol.Line, symbol.Col, symbol.EndLine, symbol.EndCol)
+	return r.Start, r.End
 }
 
 // buildRenameWorkspaceEdit groups occurrences by file, sorts them descending,
@@ -171,7 +170,7 @@ func (s *Server) declarationIsPrivate(decl store.SymbolInfo) bool {
 
 // handleMemberRename renames a method, property, or function declaration and
 // its references. The override family is only edited when the client chooses it.
-func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, symbol *store.SymbolInfo, newName string) (*protocol.WorkspaceEdit, error) {
+func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, symbol *store.SymbolInfo, newName string, conv *positionConverter) (*protocol.WorkspaceEdit, error) {
 	newName = strings.TrimSpace(newName)
 	isProperty := symbol.Kind == string(analysis.SymbolKindProperty)
 	if isProperty {
@@ -231,7 +230,7 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 			continue
 		}
 		declSeen[key] = true
-		start, end := symbolNameRange(&decl)
+		start, end := symbolNameRange(conv, &decl)
 		text := newName
 		if isProperty && strings.HasPrefix(memberShortName(decl.Name), "$") {
 			text = "$" + newName
@@ -264,10 +263,11 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 				continue
 			}
 			refSeen[key] = true
+			r := conv.storedRange(ref.FilePath, ref.Line, ref.Col, ref.EndLine, ref.EndCol)
 			occurrences = append(occurrences, renameOccurrence{
 				path:  ref.FilePath,
-				start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},       //nolint:gosec // usage positions are non-negative
-				end:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}, //nolint:gosec // usage positions are non-negative
+				start: r.Start,
+				end:   r.End,
 				text:  newName,
 			})
 		}
@@ -300,10 +300,11 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 		}
 		if isFunction {
 			for _, edit := range analysis.FindPhpDocEditsForSymbol(content, symbol.Name, newName) {
+				r := conv.offsetRange(path, edit.Start, edit.End)
 				occurrences = append(occurrences, renameOccurrence{
 					path:  path,
-					start: positionAt(content, edit.Start),
-					end:   positionAt(content, edit.End),
+					start: r.Start,
+					end:   r.End,
 					text:  edit.Text,
 				})
 			}
@@ -311,10 +312,11 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 		}
 		for _, owner := range memberOwners {
 			for _, edit := range analysis.FindPhpDocEditsForMember(content, owner, strings.TrimPrefix(member, "$"), newName) {
+				r := conv.offsetRange(path, edit.Start, edit.End)
 				occurrences = append(occurrences, renameOccurrence{
 					path:  path,
-					start: positionAt(content, edit.Start),
-					end:   positionAt(content, edit.End),
+					start: r.Start,
+					end:   r.End,
 					text:  edit.Text,
 				})
 			}
@@ -349,7 +351,7 @@ func (s *Server) variableAtPosition(filePath string, line, col int) (string, pro
 }
 
 // renameVariableAtPosition renames one variable within its lexical scope.
-func (s *Server) renameVariableAtPosition(filePath string, line, col int, newName string) (*protocol.WorkspaceEdit, error) {
+func (s *Server) renameVariableAtPosition(conv *positionConverter, filePath string, line, col int, newName string) (*protocol.WorkspaceEdit, error) {
 	content, err := s.getFileContent(filePath)
 	if err != nil {
 		return nil, err
@@ -372,10 +374,11 @@ func (s *Server) renameVariableAtPosition(filePath string, line, col int, newNam
 
 	occurrences := make([]renameOccurrence, 0, len(edits))
 	for _, edit := range edits {
+		r := conv.offsetRange(filePath, edit.Start, edit.End)
 		occurrences = append(occurrences, renameOccurrence{
 			path:  filePath,
-			start: positionAt(content, edit.Start),
-			end:   positionAt(content, edit.End),
+			start: r.Start,
+			end:   r.End,
 			text:  edit.Text,
 		})
 	}

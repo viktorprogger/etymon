@@ -27,6 +27,9 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 
 	s.syncPendingChanges()
 
+	// Decode the client position once; commands receive byte positions.
+	line, character := newPositionConverter(s).toBytePosition(filePath, params.Range.Start)
+
 	idx := s.GetIndexerForFile(filePath)
 	if idx == nil {
 		return []protocol.CodeAction{}, nil
@@ -60,8 +63,8 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 			defer wg.Done()
 			symbol, err := idx.GetSymbolAtPosition(
 				filePath,
-				int(params.Range.Start.Line),
-				int(params.Range.Start.Character),
+				line,
+				character,
 			)
 			if err != nil || symbol == nil {
 				return
@@ -91,8 +94,8 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 				Kind:  &[]protocol.CodeActionKind{"refactor.move"}[0],
 				Data: map[string]any{
 					"uri":       params.TextDocument.URI,
-					"line":      params.Range.Start.Line,
-					"character": params.Range.Start.Character,
+					"line":      line,
+					"character": character,
 					"command":   internalMoveClassAction,
 				},
 			}
@@ -104,7 +107,7 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, int(params.Range.Start.Line), int(params.Range.Start.Character))
+			namespace, err := s.getNamespaceAtPosition(params.TextDocument.URI, filePath, line, character)
 			if err != nil || namespace == "" {
 				return
 			}
@@ -113,8 +116,8 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 				Kind:  &[]protocol.CodeActionKind{"refactor.rename"}[0],
 				Data: map[string]any{
 					"uri":       params.TextDocument.URI,
-					"line":      params.Range.Start.Line,
-					"character": params.Range.Start.Character,
+					"line":      line,
+					"character": character,
 					"command":   internalRenameNamespaceAction,
 					"namespace": namespace,
 				},

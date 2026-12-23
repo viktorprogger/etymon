@@ -43,6 +43,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 	}
 
 	lenses := make([]protocol.CodeLens, 0, len(symbols))
+	lensContents := make(map[string][]byte, 4)
 	for _, sym := range symbols {
 		// Skip symbols that don't need code lens
 		if sym.Kind != analysis.SymbolKindClass &&
@@ -136,7 +137,59 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 		})
 	}
 
+	convertCodeLensPositions(lenses, docPath, func(path string) []byte {
+		if cached, ok := lensContents[path]; ok {
+			return cached
+		}
+		fileContent, err := idx.FileContent(path)
+		if err != nil {
+			lensContents[path] = nil
+			return nil
+		}
+		lensContents[path] = fileContent
+		return fileContent
+	})
+
 	return lenses, nil
+}
+
+// convertCodeLensPositions re-encodes byte-based positions as LSP UTF-16
+// positions. Lenses carry the symbol position in the current document and
+// locations that may span other files.
+func convertCodeLensPositions(lenses []protocol.CodeLens, docPath string, contentFor func(string) []byte) {
+	toLSP := func(path string, pos protocol.Position) protocol.Position {
+		content := contentFor(path)
+		if content == nil {
+			return pos
+		}
+		line, char := util.BytePositionToLSP(content, int(pos.Line), int(pos.Character))
+		return protocol.Position{Line: uint32(line), Character: uint32(char)} //nolint:gosec // positions are non-negative
+	}
+	rangeToLSP := func(path string, r protocol.Range) protocol.Range {
+		return protocol.Range{Start: toLSP(path, r.Start), End: toLSP(path, r.End)}
+	}
+
+	for i := range lenses {
+		lenses[i].Range = rangeToLSP(docPath, lenses[i].Range)
+		cmd := lenses[i].Command
+		if cmd == nil {
+			continue
+		}
+		for j, arg := range cmd.Arguments {
+			switch v := arg.(type) {
+			case protocol.Position:
+				cmd.Arguments[j] = toLSP(docPath, v)
+			case []protocol.Location:
+				for k := range v {
+					path, err := util.URIToPath(v[k].URI)
+					if err != nil {
+						continue
+					}
+					v[k].Range = rangeToLSP(path, v[k].Range)
+				}
+			}
+		}
+	}
 }
 
 func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange protocol.Range, command string) *protocol.CodeLens {
