@@ -360,12 +360,6 @@ func (t Type) ElementTypeWith(isTraversable func(string) bool) Type {
 				default:
 					return Type{}
 				}
-			case "class-string":
-				if len(m.Args) != 1 {
-					return Type{}
-				}
-				// Propagated as a type, never consumed by foreach.
-				elem = m.Args[0]
 			default:
 				return Type{}
 			}

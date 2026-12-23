@@ -207,3 +207,34 @@ function outside(): void {
 		}
 	}
 }
+
+// A class-string is a string: indexing it yields a string character, not the
+// class it names, so a member call on the result must stay unresolved.
+func TestClassStringIsNotAnElementType(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+class Payload { public function m(): void {} }
+function run() {
+    $c = Payload::class;
+    $x = $c[0];
+    $x->m();
+}
+`)
+	doc, err := Parse(context.Background(), src, "classstringelem.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	resolved := ResolveUsageTypes(doc, symbols, &fakeLookup{})
+	gotResolved, _ := classifyUsages(resolved)
+	for _, name := range gotResolved {
+		if name == "App\\Payload::m" {
+			t.Fatalf("indexing a class-string produced the class type; resolved = %v", gotResolved)
+		}
+	}
+}

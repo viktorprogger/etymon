@@ -170,7 +170,9 @@ func TestElementAndKeyType(t *testing.T) {
 		{"list<App\\Foo>", "App\\Foo", "int"},
 		{"iterable<App\\Foo>", "App\\Foo", ""},
 		{"iterable<string,App\\Foo>", "App\\Foo", "string"},
-		{"class-string<App\\Foo>", "App\\Foo", ""},
+		// class-string is a string: indexing yields a character, and foreach
+		// over a string is invalid, so it is not a container.
+		{"class-string<App\\Foo>", "", ""},
 		{"array<int,list<App\\Foo>>", "list<App\\Foo>", "int"},
 		{"App\\Collection<App\\Foo>", "App\\Foo", ""},
 		{"App\\NotIterable<App\\Foo>", "", ""},
