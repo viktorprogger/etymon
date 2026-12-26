@@ -93,20 +93,78 @@ PHP code analysis using tree-sitter for AST-based parsing.
 - Embedded query files for symbol extraction
 - Handles nested namespaces and complex use statements
 
+**Process-wide tree-sitter allocator (important)**: importing `pkg/analysis`
+reconfigures tree-sitter's process-global allocator in its `init`
+(`pkg/analysis/tsallocator.go`): it resets it to the libc allocator to avoid the
+C->Go->C transitions of go-tree-sitter's shims. This affects every tree-sitter
+object in the process, and tree-sitter requires one allocator per object for its
+whole lifetime. `pkg/analysis` therefore must not be used in a process that
+already created tree-sitter objects (parsers, trees, queries, languages, ...)
+before the package initialized. An embedder that uses tree-sitter itself must
+import `pkg/analysis` (directly or transitively) before creating any tree-sitter
+object - typically from `main` or the package that owns the tree-sitter setup -
+or must not import it into that process at all. See the package documentation in
+`pkg/analysis/doc.go`.
+
 ### 4. Storage (`pkg/store/`)
 
 SQLite-based persistent storage for symbols and relationships.
 
 **Schema**:
-- `symbols`: Symbol definitions with positions
-- `usages`: Symbol references
+- `symbols`: Symbol definitions with positions, return types, and declared property types
+- `usages`: Symbol references (bare names or validated `FQCN::member` names), guarded by a unique positional index `(file_path, line, col, end_line, end_col, symbol_name)`
 - `inheritance`: Class inheritance relationships
 - `implementations`: Interface implementations
+- `trait_uses`: Class/trait membership created by trait use declarations
+- `trait_aliases`: Trait method adaptations (`as` aliases, visibility changes, `insteadof` exclusions)
+- `file_deps`: File-to-FQCN dependency edges for two-pass scheduling
+- `file_state`: file mtime/size plus `origin` (`workspace` or `stub`) and `origin_root`; stub files are read-only, Pass 1 only, and never returned as user-facing reference positions
+
+**Type resolution**:
+- Pass 1 parses, extracts, and stores declarations and usages, records the
+  names the file depends on (`file_deps`), and registers completion with the
+  two-pass scheduler.
+- Pass 2 runs only after every direct and transitive dependency finished Pass 1;
+  the scheduler tolerates dependency cycles and releases dependencies that can
+  never complete (vendor or missing classes) once Pass 1 is sealed. Pass 2
+  re-extracts the file, resolves receivers first from local scope and then
+  through the index (ancestors over inheritance, implementations, and trait
+  use), and replaces the file's usage rows in one transaction.
+- Navigation reads the same `usages` index: position lookup uses the indexed file/line
+  range and picks the smallest enclosing range; `FindAllReferences` expands a member
+  across ancestors and descendants; member usages resolve to their declaration through
+  `FindMemberDefinition`.
+- A usage becomes `FQCN::member` only when the receiver resolves to exactly one
+  candidate class and the member exists there. Ambiguous or unknown receivers
+  keep the bare name, so no usage is bound to an unrelated symbol.
+- Template declarations from `@template` (and the phpstan/psalm/covariant forms) are stored
+  canonically in `symbols.template_params` (`T;U=array<int,Foo>`). Substitution replaces
+  template references with concrete arguments, drops unbound or recursive references to
+  unknown, and is bounded by a depth limit so a template name is never returned.
+- Receiver generic arguments bind a class's template parameters before a member return type
+  is substituted (`Collection<Foo>` makes `first(): T` return `Foo`). `@extends`/`@implements`
+  arguments are stored in `symbols.template_args` and propagated through the ancestor graph,
+  so `class IntCollection extends Collection<Foo>` gives `first(): Foo` too. Constructor and
+  call argument shapes are matched against `symbols.param_types` to bind method and function
+  templates. `class-string<T>`
+  receivers resolve `new $cls()` and `$cls::member()` to exactly `T`, never its descendants.
+- Generic arguments are interpreted for containers: `array`, `list`, `iterable`, and
+  `class-string` expose element and key types; `foreach` targets and array access bind
+  through them. A single-argument class generic yields an element only when the class
+  reaches `Traversable`, `Iterator`, or `IteratorAggregate` in the ancestor graph.
+- Trait method lookup applies adaptations: an alias name resolves to the
+  aliased trait method, `insteadof` excludes the losing trait for the original
+  name, and a private alias is not visible from a descendant. Alias chains are
+  followed with a visited set. Properties and constants are not aliased.
+- `ReindexFile` runs Pass 1 synchronously, flushes the batch, registers with the
+  scheduler, and waits for its Pass 2 generation. A file that changed between
+  passes is rerun through Pass 1 a bounded number of times; a failing Pass 2 is
+  retried a bounded number of times and then keeps its previous usage rows.
 
 **Design Decisions**:
 - Single SQLite connection (no connection pool)
 - Indexed queries for fast lookups
-- Schema versioning for migrations
+- Schema versioning for migrations (`IndexFormatVersion`); a version change recreates the index
 - Transactional batch inserts
 
 ### 5. Configuration (`internal/config/`)
@@ -172,6 +230,35 @@ Indexer.Start (background indexing)
   ↓
 Server → Initialize Response (capabilities)
 ```
+
+### Incremental invalidation
+
+- The server's invalidator coalesces reindex requests per file with generation
+  counters, so a stale queued run is a no-op and a newer run always processes the
+  latest generation.
+- For one file it performs a read-diff-read around the reconcile: it reads the
+  file's symbols and relation fingerprint, captures the current dependents of each
+  owner class, calls `reconcileChangedFile`, then reads symbols and relations
+  again. Dependents are captured before replacement because a removed class loses
+  its reverse edges mid-cascade.
+- Declaration identity is the `store.Signature` built from each symbol (name, kind,
+  and the type-bearing fields: return/declared type, template params/args, parameter
+  types). Diffs are per owner class: an added, removed or type-shape-changed
+  declaration invalidates its owner, while a body-only change leaves every
+  signature equal and schedules nothing further. Cascades therefore terminate.
+- If the relation fingerprint changed (hierarchy, interface, trait use or trait
+  adaptation), all old and new owner classes are invalidated even when no
+  declaration row changed, since dependents must still re-resolve.
+- `file_deps` doubles as a reverse index: `FilesDependingOnAny` finds the files that
+  must be re-resolved for an invalidated owner, both before and after the reconcile.
+- With `PHP_LSP_INCREMENTAL_INVALIDATION=0` the invalidator only reconciles the file
+  and performs no fan-out.
+- On-demand handlers flush the change throttle and wait only for the request's
+  paths (`reindexQueue.WaitFor`) instead of the whole workspace. Priority marking
+  orders the flushed batch, but the existing goroutine-per-file queue gives
+  best-effort, not strict, execution order.
+- Workspace-root removal and shutdown drain queued reindex and Pass 2 work before
+  an indexer and its database are closed.
 
 ### 2. Document Synchronization
 
@@ -256,9 +343,10 @@ Indexer.ReindexFile (update index)
 
 ### Goroutines
 
-- **Indexer workers**: Configurable number of workers (default: 4)
+- **Indexer workers**: Configurable number of workers (default: 4); they run Pass 1
+- **Pass 2 executors**: One per worker, fed by the dependency scheduler
 - **File reindexing**: Spawned on didOpen and didSave
-- **Initial indexing**: Background goroutine with progress reporting
+- **Initial indexing**: Background goroutine with progress reporting; `indexingReady` closes when Pass 1 finishes, the scheduler idle channel when Pass 2 finishes
 
 ## Performance Considerations
 

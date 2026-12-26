@@ -251,8 +251,8 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 	if oldNS != strings.Trim(newNS, "\\") {
 		start, end, found := analysis.ExtractNamespaceNameByteRange(oldContent)
 		if found {
-			sl, sc := util.OffsetToPoint(oldContent, start)
-			el, ec := util.OffsetToPoint(oldContent, end)
+			sl, sc := util.OffsetToLSP(oldContent, start)
+			el, ec := util.OffsetToLSP(oldContent, end)
 			addEdit(oldPath, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newNS) //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 	}
@@ -260,8 +260,8 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 	if className != newClassName {
 		start, end, found := analysis.ExtractFirstClassNameByteRange(oldContent)
 		if found {
-			sl, sc := util.OffsetToPoint(oldContent, start)
-			el, ec := util.OffsetToPoint(oldContent, end)
+			sl, sc := util.OffsetToLSP(oldContent, start)
+			el, ec := util.OffsetToLSP(oldContent, end)
 			addEdit(oldPath, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newClassName) //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 		}
 	}
@@ -327,8 +327,7 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 			}
 		}
 
-		r := protocol.Range{Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)}, End: protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
-		addEdit(path, r, replacement)
+		addEdit(path, storedRangeToLSP(content, ref.Line, ref.Col, ref.EndLine, ref.EndCol), replacement)
 	}
 
 	for _, ref := range refs {
@@ -341,8 +340,8 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 		for _, loc := range groupLocs {
 			startOff := loc[0]
 			endOff := loc[1]
-			sl, sc := util.OffsetToPoint(content, startOff)
-			el, ec := util.OffsetToPoint(content, endOff)
+			sl, sc := util.OffsetToLSP(content, startOff)
+			el, ec := util.OffsetToLSP(content, endOff)
 			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(path, r, newClassName)
 		}
@@ -356,8 +355,8 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 		}
 		phpdocEdits := analysis.FindPhpDocEditsForSymbol(content, oldFullName, newFullName)
 		for _, edit := range phpdocEdits {
-			sl, sc := util.OffsetToPoint(content, edit.Start)
-			el, ec := util.OffsetToPoint(content, edit.End)
+			sl, sc := util.OffsetToLSP(content, edit.Start)
+			el, ec := util.OffsetToLSP(content, edit.End)
 			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(path, r, edit.Text)
 		}
@@ -393,8 +392,8 @@ func (fo *FileOperations) HandleFileRename(oldPath, newPath string) (*protocol.W
 			for _, candidate := range []string{oldFullName, newFullName} {
 				locs := analysis.FindSimpleUseDeclarationByteRanges(content, candidate)
 				for _, loc := range locs {
-					sl, sc := util.OffsetToPoint(content, loc[0])
-					el, ec := util.OffsetToPoint(content, loc[1])
+					sl, sc := util.OffsetToLSP(content, loc[0])
+					el, ec := util.OffsetToLSP(content, loc[1])
 					r := protocol.Range{
 						Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 						End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
@@ -494,8 +493,8 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 		if strings.Trim(oldNS, "\\") != strings.Trim(newNS, "\\") {
 			start, end, found := analysis.ExtractNamespaceNameByteRange(oldContent)
 			if found {
-				sl, sc := util.OffsetToPoint(oldContent, start)
-				el, ec := util.OffsetToPoint(oldContent, end)
+				sl, sc := util.OffsetToLSP(oldContent, start)
+				el, ec := util.OffsetToLSP(oldContent, end)
 				addEdit(oldFile, protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}}, newNS) //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			}
 		}
@@ -528,8 +527,7 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 					replacement = "\\" + replacement
 				}
 			}
-			r := protocol.Range{Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)}, End: protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
-			addEdit(path, r, replacement)
+			addEdit(path, storedRangeToLSP(content, ref.Line, ref.Col, ref.EndLine, ref.EndCol), replacement)
 		}
 	}
 
@@ -551,6 +549,17 @@ func (fo *FileOperations) HandleFolderRename(oldPath, newPath string) (*protocol
 		})
 	}
 	return &protocol.WorkspaceEdit{DocumentChanges: toAnySlice(docChanges)}, nil
+}
+
+// storedRangeToLSP converts a stored range (1-based line, byte columns) to an
+// LSP range using content for UTF-16 columns.
+func storedRangeToLSP(content []byte, line, col, endLine, endCol int) protocol.Range {
+	sl, sc := util.BytePositionToLSP(content, line-1, col)
+	el, ec := util.BytePositionToLSP(content, endLine-1, endCol)
+	return protocol.Range{
+		Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // positions are non-negative
+		End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // positions are non-negative
+	}
 }
 
 // GetMoveClassInfo returns metadata about a class at the given position, for use in the Move Class code action.
@@ -892,9 +901,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		byPath[filepath.Clean(path)] = append(byPath[filepath.Clean(path)], protocol.TextEdit{Range: r, NewText: newText})
 	}
 
-	offsetToPoint := func(fileB []byte, off int) (int, int) {
-		sl, sc := util.OffsetToPoint(fileB, off)
-		return sl, sc
+	offsetToLSP := func(fileB []byte, off int) (int, int) {
+		return util.OffsetToLSP(fileB, off)
 	}
 
 	addDeleteLineEdit := func(path string, startOffset int, endOffset int) {
@@ -905,8 +913,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		if ferr != nil {
 			return
 		}
-		sl, sc := offsetToPoint(fileB, startOffset)
-		el, ec := offsetToPoint(fileB, endOffset)
+		sl, sc := offsetToLSP(fileB, startOffset)
+		el, ec := offsetToLSP(fileB, endOffset)
 		r := protocol.Range{
 			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
@@ -919,7 +927,7 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		if ferr != nil {
 			return
 		}
-		sl, sc := offsetToPoint(fileB, off)
+		sl, sc := offsetToLSP(fileB, off)
 		r := protocol.Range{
 			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			End:   protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
@@ -937,8 +945,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 
 		locs := analysis.FindNamespaceBaseReplacements(fileB, oldBase)
 		for _, loc := range locs {
-			sl, sc := offsetToPoint(fileB, loc[0])
-			el, ec := offsetToPoint(fileB, loc[1])
+			sl, sc := offsetToLSP(fileB, loc[0])
+			el, ec := offsetToLSP(fileB, loc[1])
 			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(p, r, newBase)
 		}
@@ -946,8 +954,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 		relLocs, newRel := analysis.FindGroupUseClauseRelativeBaseRanges(fileB, oldBase, newBase)
 		if len(relLocs) > 0 && newRel != "" {
 			for _, loc := range relLocs {
-				sl, sc := offsetToPoint(fileB, loc[0])
-				el, ec := offsetToPoint(fileB, loc[1])
+				sl, sc := offsetToLSP(fileB, loc[0])
+				el, ec := offsetToLSP(fileB, loc[1])
 				r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 				addEdit(p, r, newRel)
 			}
@@ -955,8 +963,8 @@ func (fo *FileOperations) RenameNamespace(uri string, line, char int, newNSRaw s
 
 		phpDocEdits := analysis.FindPhpDocEditsForNamespaceBase(fileB, oldBase, newBase)
 		for _, e := range phpDocEdits {
-			sl, sc := offsetToPoint(fileB, e.Start)
-			el, ec := offsetToPoint(fileB, e.End)
+			sl, sc := offsetToLSP(fileB, e.Start)
+			el, ec := offsetToLSP(fileB, e.End)
 			r := protocol.Range{Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, End: protocol.Position{Line: uint32(el), Character: uint32(ec)}} //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			addEdit(p, r, e.Text)
 		}
@@ -1485,8 +1493,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		if cerr != nil {
 			return
 		}
-		sl, sc := util.OffsetToPoint(content, startOffset)
-		el, ec := util.OffsetToPoint(content, endOffset)
+		sl, sc := util.OffsetToLSP(content, startOffset)
+		el, ec := util.OffsetToLSP(content, endOffset)
 		r := protocol.Range{
 			Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 			End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
@@ -1509,8 +1517,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		if shouldUpdateNamespace {
 			start, end, ok := analysis.ExtractNamespaceNameByteRange(defContent)
 			if ok {
-				sl, sc := util.OffsetToPoint(defContent, start)
-				el, ec := util.OffsetToPoint(defContent, end)
+				sl, sc := util.OffsetToLSP(defContent, start)
+				el, ec := util.OffsetToLSP(defContent, end)
 				r := protocol.Range{
 					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
@@ -1562,8 +1570,8 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		if dc, derr := readContent(oldDefinitionFile); derr == nil {
 			start, end, ok := analysis.ExtractFirstClassNameByteRange(dc)
 			if ok {
-				sl, sc := util.OffsetToPoint(dc, start)
-				el, ec := util.OffsetToPoint(dc, end)
+				sl, sc := util.OffsetToLSP(dc, start)
+				el, ec := util.OffsetToLSP(dc, end)
 				r := protocol.Range{
 					Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
 					End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
@@ -1739,12 +1747,42 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		if cerr != nil {
 			return
 		}
+		// In a file that will live in the target namespace after the move,
+		// removeRedundantUseInTargetNamespace deletes simple (unaliased) uses
+		// of the moved class. Skip the name update for those clauses so the
+		// workspace edit never contains a replacement nested inside a deletion.
+		removesOldSimpleUse := false
+		if !noOpMove && strings.TrimSpace(newNamespace) != "" {
+			fileNS := strings.TrimSpace(getNamespace(path))
+			if filepath.Clean(path) == filepath.Clean(oldDefinitionFile) {
+				fileNS = strings.TrimSpace(newNamespace)
+			}
+			removesOldSimpleUse = fileNS == strings.TrimSpace(newNamespace)
+		}
+		var removedOldUseDecls [][2]int
+		if removesOldSimpleUse && definitionSymbol != nil {
+			removedOldUseDecls = analysis.FindSimpleUseDeclarationByteRanges(content, definitionSymbol.Name)
+		}
+		isRemoved := func(loc [2]int) bool {
+			for _, decl := range removedOldUseDecls {
+				if loc[0] >= decl[0] && loc[1] <= decl[1] {
+					return true
+				}
+			}
+			return false
+		}
 		locs := analysis.FindUseClauseNameRanges(content, definitionSymbol.Name)
 		for _, loc := range locs {
+			if isRemoved(loc) {
+				continue
+			}
 			addReplaceOffsetEdit(path, loc[0], loc[1], newFullName)
 		}
 		groupLocs := analysis.FindGroupUseClauseNameRanges(content, definitionSymbol.Name)
 		for _, loc := range groupLocs {
+			if oldShortName == newShortName {
+				continue
+			}
 			addReplaceOffsetEdit(path, loc[0], loc[1], newShortName)
 		}
 	}
@@ -1934,6 +1972,15 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 			return
 		}
 		aliasMap := getAliasMap(path)
+		// An unaliased import of the moved symbol is rewritten to newFullName by
+		// updateSimpleUse and keeps binding the same short name. Do not add a
+		// second use statement for the new full name in that case.
+		if oldFullName != "" && oldFullName != newFullName && oldShortName == newShortName {
+			if resolved, ok := aliasMap[oldShortName]; ok &&
+				strings.TrimPrefix(strings.TrimSpace(resolved), "\\") == strings.TrimPrefix(oldFullName, "\\") {
+				return
+			}
+		}
 		if resolved, ok := aliasMap[newShortName]; ok && resolved != "" && resolved != oldFullName {
 			if !analysis.PhpDocHasTypeReference(content, oldFullName) {
 				return
@@ -2098,10 +2145,21 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		}
 
 		replacement := newShortName
+		editRange := storedRangeToLSP(content, ref.Line, ref.Col, ref.EndLine, ref.EndCol)
 		if strings.Contains(oldText, "\\") {
 			replacement = newFullName
 			if strings.HasPrefix(oldText, "\\") {
-				replacement = "\\" + replacement
+				// Keep the leading separator in place and replace only the
+				// canonical name span, matching FindFullyQualifiedNameRanges so
+				// both detection paths produce identical edits.
+				if start+1 <= end {
+					sl, sc := util.OffsetToLSP(content, start+1)
+					el, ec := util.OffsetToLSP(content, end)
+					editRange = protocol.Range{
+						Start: protocol.Position{Line: uint32(sl), Character: uint32(sc)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+						End:   protocol.Position{Line: uint32(el), Character: uint32(ec)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
+					}
+				}
 			}
 		} else {
 			if oldShortName == newShortName {
@@ -2116,11 +2174,7 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 			}
 		}
 
-		r := protocol.Range{
-			Start: protocol.Position{Line: uint32(ref.Line - 1), Character: uint32(ref.Col)},       //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
-			End:   protocol.Position{Line: uint32(ref.EndLine - 1), Character: uint32(ref.EndCol)}, //nolint:gosec // protocol.Position requires uint32; tree-sitter values are non-negative
-		}
-		addEdit(path, r, replacement)
+		addEdit(path, editRange, replacement)
 	}
 
 	for path, need := range needsShortRefUse {
@@ -2140,23 +2194,103 @@ func (fo *FileOperations) buildMoveClassWorkspaceEdit(
 		}
 		edits := analysis.FindPhpDocEditsForSymbol(content, oldFullName, newFullName)
 		for _, e := range edits {
-			addReplaceOffsetEdit(path, e.Start, e.End, e.Text)
+			start := e.Start
+			text := e.Text
+			// Preserve a leading namespace separator instead of replacing it,
+			// matching updateFullyQualified/reference edits so equivalent
+			// replacements collapse during deduplication.
+			if start >= 0 && start < len(content) && content[start] == '\\' && strings.HasPrefix(text, "\\") {
+				start++
+				text = strings.TrimPrefix(text, "\\")
+			}
+			addReplaceOffsetEdit(path, start, e.End, text)
 		}
 	}
 
 	documentChanges := make([]any, 0, len(byFile)+1)
-	for uriStr, edits := range byFile {
-		sort.Slice(edits, func(i, j int) bool {
-			if edits[i].Range.Start.Line != edits[j].Range.Start.Line {
-				return edits[i].Range.Start.Line < edits[j].Range.Start.Line
+	uris := make([]string, 0, len(byFile))
+	for uriStr := range byFile {
+		uris = append(uris, uriStr)
+	}
+	sort.Strings(uris)
+	type editKey struct {
+		startLine, startChar uint32
+		endLine, endChar     uint32
+		newText              string
+	}
+	posLess := func(a, b protocol.Position) bool {
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Character < b.Character
+	}
+	rangeContains := func(outer, inner protocol.Range) bool {
+		return !posLess(inner.Start, outer.Start) && !posLess(outer.End, inner.End)
+	}
+	rangeOverlaps := func(a, b protocol.Range) bool {
+		return posLess(a.Start, b.End) && posLess(b.Start, a.End)
+	}
+	for _, uriStr := range uris {
+		rawEdits := byFile[uriStr]
+		// Deduplicate identical edits first: several move-class paths
+		// (indexed references, fully-qualified scans, PHPDoc scans, group-use
+		// helpers) can legitimately discover the same replacement.
+		deduped := make([]protocol.TextEdit, 0, len(rawEdits))
+		seen := make(map[editKey]struct{}, len(rawEdits))
+		for _, e := range rawEdits {
+			key := editKey{
+				startLine: e.Range.Start.Line,
+				startChar: e.Range.Start.Character,
+				endLine:   e.Range.End.Line,
+				endChar:   e.Range.End.Character,
+				newText:   e.NewText,
 			}
-			return edits[i].Range.Start.Character < edits[j].Range.Start.Character
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			deduped = append(deduped, e)
+		}
+		sort.SliceStable(deduped, func(i, j int) bool {
+			if deduped[i].Range.Start.Line != deduped[j].Range.Start.Line {
+				return deduped[i].Range.Start.Line < deduped[j].Range.Start.Line
+			}
+			if deduped[i].Range.Start.Character != deduped[j].Range.Start.Character {
+				return deduped[i].Range.Start.Character < deduped[j].Range.Start.Character
+			}
+			if deduped[i].Range.End.Line != deduped[j].Range.End.Line {
+				return deduped[i].Range.End.Line < deduped[j].Range.End.Line
+			}
+			return deduped[i].Range.End.Character < deduped[j].Range.End.Character
 		})
+		// Merge containment when both edits produce the same replacement text
+		// (for example a deletion emitted once for the declaration line and
+		// once for the declaration node). The wider replacement supersedes the
+		// narrower one.
+		merged := make([]protocol.TextEdit, 0, len(deduped))
+		for _, e := range deduped {
+			if n := len(merged); n > 0 {
+				prev := merged[n-1]
+				if prev.NewText == e.NewText && rangeContains(prev.Range, e.Range) {
+					continue
+				}
+				if prev.NewText == e.NewText && rangeContains(e.Range, prev.Range) {
+					merged[n-1] = e
+					continue
+				}
+			}
+			merged = append(merged, e)
+		}
+		for i := 1; i < len(merged); i++ {
+			if rangeOverlaps(merged[i-1].Range, merged[i].Range) {
+				return nil, fmt.Errorf("overlapping move-class edits in %s: %+v and %+v", uriStr, merged[i-1], merged[i])
+			}
+		}
 		documentChanges = append(documentChanges, protocol.TextDocumentEdit{
 			TextDocument: protocol.OptionalVersionedTextDocumentIdentifier{
 				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: uriStr},
 			},
-			Edits: toAnySlice(edits),
+			Edits: toAnySlice(merged),
 		})
 	}
 

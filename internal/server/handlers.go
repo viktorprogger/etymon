@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -148,19 +149,56 @@ func (s *Server) HandleDidChangeWorkspaceFolders(ctx *glsp.Context, params *prot
 	}
 
 	mgr := s.GetIndexerManager()
-	if mgr == nil {
-		return nil
-	}
 
+	removedPaths := make([]string, 0, len(params.Event.Removed))
 	for _, folder := range params.Event.Removed {
 		path, err := util.URIToPath(folder.URI)
 		if err != nil {
 			logger.Warn("failed to convert removed folder URI", "uri", folder.URI, "error", err)
 			continue
 		}
+		removedPaths = append(removedPaths, path)
+	}
+
+	if len(removedPaths) > 0 {
+		var currentRoots []string
+		if mgr != nil {
+			currentRoots = mgr.GetRoots()
+		} else if s.config != nil {
+			currentRoots = s.config.WorkspaceRoots
+		}
+		// Only documents that were under a removed root and are not covered by
+		// any remaining root lose their diagnostics; tracking is preserved so the
+		// still-open document keeps managing later didChange/didClose events.
+		s.clearDocumentDiagnosticsForRemovedRoots(ctx, removedPaths, workspaceRootsExcluding(currentRoots, removedPaths))
+	}
+
+	removedAny := false
+	for _, path := range removedPaths {
+		if mgr == nil {
+			continue
+		}
 		s.removeWatchedRoot(path)
+		s.invalidateCodeLensCacheUnderRoot(path)
+		// Stop and unregister the removed root before draining queued work so
+		// tasks blocked in WaitForReady are released and late work for this root
+		// cannot write to its closed storage.
 		mgr.RemoveRoot(path)
+		removedAny = true
 		logger.Info("workspace folder removed", "path", path)
+	}
+
+	if removedAny {
+		// Flush pending changes (a no-op once stopping), then drain queued
+		// reindex and cascade work, including work submitted while waiting.
+		s.syncPendingChanges()
+		if s.reindexQueue != nil {
+			s.reindexQueue.Wait()
+		}
+	}
+
+	if mgr == nil {
+		return nil
 	}
 
 	for _, folder := range params.Event.Added {
@@ -178,6 +216,32 @@ func (s *Server) HandleDidChangeWorkspaceFolders(ctx *glsp.Context, params *prot
 	}
 
 	return nil
+}
+
+// workspaceRootsExcluding returns roots that are not equal to any removed root,
+// comparing cleaned paths so equivalent spellings match.
+func workspaceRootsExcluding(roots, removed []string) []string {
+	if len(roots) == 0 {
+		return nil
+	}
+	removedSet := make(map[string]struct{}, len(removed))
+	for _, root := range removed {
+		if root == "" {
+			continue
+		}
+		removedSet[filepath.Clean(root)] = struct{}{}
+	}
+	remaining := make([]string, 0, len(roots))
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if _, gone := removedSet[filepath.Clean(root)]; gone {
+			continue
+		}
+		remaining = append(remaining, root)
+	}
+	return remaining
 }
 
 func getRootPath(params *protocol.InitializeParams) (string, error) {

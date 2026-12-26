@@ -43,6 +43,7 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 	}
 
 	lenses := make([]protocol.CodeLens, 0, len(symbols))
+	lensContents := make(map[string][]byte, 4)
 	for _, sym := range symbols {
 		// Skip symbols that don't need code lens
 		if sym.Kind != analysis.SymbolKindClass &&
@@ -88,31 +89,10 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 			lenses = append(lenses, *extendsLens)
 		}
 
-		refs, err := idx.FindReferences(sym.Name)
+		refs, err := idx.FindAllReferences(sym.Name)
 		if err != nil {
 			logger.Error("failed to find references", "symbol", sym.Name, "error", err)
 			continue
-		}
-
-		// For methods, also collect usages from descendant classes.
-		// $this->method() in a child class is indexed as ChildClass::method, not ParentClass::method.
-		if sym.Kind == analysis.SymbolKindMethod && sym.ParentName != "" {
-			methodName := sym.Name
-			if i := strings.Index(sym.Name, "::"); i >= 0 {
-				methodName = sym.Name[i+2:]
-			}
-			extraRefs := collectDescendantMethodRefs(idx, sym.ParentName, methodName, nil)
-			seen := make(map[[3]any]struct{}, len(refs))
-			for _, r := range refs {
-				seen[[3]any{r.FilePath, r.Line, r.Col}] = struct{}{}
-			}
-			for _, r := range extraRefs {
-				key := [3]any{r.FilePath, r.Line, r.Col}
-				if _, ok := seen[key]; !ok {
-					seen[key] = struct{}{}
-					refs = append(refs, r)
-				}
-			}
 		}
 
 		count := len(refs)
@@ -157,7 +137,59 @@ func BuildCodeLens(idx *indexer.Indexer, docPath string, content []byte) ([]prot
 		})
 	}
 
+	convertCodeLensPositions(lenses, docPath, func(path string) []byte {
+		if cached, ok := lensContents[path]; ok {
+			return cached
+		}
+		fileContent, err := idx.FileContent(path)
+		if err != nil {
+			lensContents[path] = nil
+			return nil
+		}
+		lensContents[path] = fileContent
+		return fileContent
+	})
+
 	return lenses, nil
+}
+
+// convertCodeLensPositions re-encodes byte-based positions as LSP UTF-16
+// positions. Lenses carry the symbol position in the current document and
+// locations that may span other files.
+func convertCodeLensPositions(lenses []protocol.CodeLens, docPath string, contentFor func(string) []byte) {
+	toLSP := func(path string, pos protocol.Position) protocol.Position {
+		content := contentFor(path)
+		if content == nil {
+			return pos
+		}
+		line, char := util.BytePositionToLSP(content, int(pos.Line), int(pos.Character))
+		return protocol.Position{Line: uint32(line), Character: uint32(char)} //nolint:gosec // positions are non-negative
+	}
+	rangeToLSP := func(path string, r protocol.Range) protocol.Range {
+		return protocol.Range{Start: toLSP(path, r.Start), End: toLSP(path, r.End)}
+	}
+
+	for i := range lenses {
+		lenses[i].Range = rangeToLSP(docPath, lenses[i].Range)
+		cmd := lenses[i].Command
+		if cmd == nil {
+			continue
+		}
+		for j, arg := range cmd.Arguments {
+			switch v := arg.(type) {
+			case protocol.Position:
+				cmd.Arguments[j] = toLSP(docPath, v)
+			case []protocol.Location:
+				for k := range v {
+					path, err := util.URIToPath(v[k].URI)
+					if err != nil {
+						continue
+					}
+					v[k].Range = rangeToLSP(path, v[k].Range)
+				}
+			}
+		}
+	}
 }
 
 func buildImplementsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange protocol.Range, command string) *protocol.CodeLens {
@@ -465,32 +497,4 @@ func buildExtendsLens(idx *indexer.Indexer, sym analysis.Symbol, lensRange proto
 		Range:   lensRange,
 		Command: &cmd,
 	}
-}
-
-// collectDescendantMethodRefs recursively finds usages of methodName stored under descendant
-// class names (e.g. ChildClass::methodName), to account for $this->method() calls that are
-// indexed under the enclosing class rather than the declaring class.
-func collectDescendantMethodRefs(idx *indexer.Indexer, className, methodName string, visited map[string]struct{}) []store.UsageInfo {
-	if visited == nil {
-		visited = make(map[string]struct{})
-	}
-	if _, ok := visited[className]; ok {
-		return nil
-	}
-	visited[className] = struct{}{}
-
-	children, err := idx.FindChildren(className)
-	if err != nil || len(children) == 0 {
-		return nil
-	}
-
-	var refs []store.UsageInfo
-	for _, child := range children {
-		childRefs, err := idx.FindReferences(child.Name + "::" + methodName)
-		if err == nil {
-			refs = append(refs, childRefs...)
-		}
-		refs = append(refs, collectDescendantMethodRefs(idx, child.Name, methodName, visited)...)
-	}
-	return refs
 }

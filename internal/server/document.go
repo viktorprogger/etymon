@@ -84,8 +84,9 @@ func applyRangedChange(content []byte, evt protocol.TextDocumentContentChangeEve
 		return []byte(evt.Text)
 	}
 
-	start := util.PointToOffset(content, int(evt.Range.Start.Line), int(evt.Range.Start.Character))
-	end := util.PointToOffset(content, int(evt.Range.End.Line), int(evt.Range.End.Character))
+	// Client positions are UTF-16 columns; the document is byte indexed.
+	start := util.LSPToOffset(content, int(evt.Range.Start.Line), int(evt.Range.Start.Character))
+	end := util.LSPToOffset(content, int(evt.Range.End.Line), int(evt.Range.End.Character))
 	if start < 0 || end < 0 || start > end || end > len(content) {
 		return content
 	}

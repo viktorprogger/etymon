@@ -6,10 +6,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
 	"github.com/viktorprogger/php-etymon/internal/indexer"
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func TestBuildCodeLens_NilIndexer(t *testing.T) {
@@ -356,6 +358,114 @@ func assertDefaultLensCommandShape(t *testing.T, l protocol.CodeLens) {
 	if l.Command.Command != editorShowReferencesCommand {
 		t.Fatalf("lens %q: expected command %q for default client, got %q",
 			l.Command.Title, editorShowReferencesCommand, l.Command.Command)
+	}
+}
+
+// codelensUTF16Emoji is a non-BMP rune (1 rune, 4 UTF-8 bytes, 2 UTF-16 code
+// units); after it on the same line a token's byte, rune and UTF-16 columns all
+// differ, so a BMP-only or rune-counting conversion cannot pass.
+const codelensUTF16Emoji = "😀"
+
+// codelensUTF16TokenColumn returns the UTF-16 start column and byte column of
+// the first occurrence of token on line, asserting the non-BMP precondition.
+func codelensUTF16TokenColumn(t *testing.T, src []byte, line int, token string) (uint32, int) {
+	t.Helper()
+	lineBytes := util.LineBytes(src, line)
+	byteCol := strings.Index(string(lineBytes), token)
+	if byteCol < 0 {
+		t.Fatalf("token %q not found on line %d of %q", token, line, lineBytes)
+	}
+	runeCol := utf8.RuneCount(lineBytes[:byteCol])
+	utf16Col := util.ByteColumnToUTF16(lineBytes, byteCol)
+	if utf16Col == byteCol || utf16Col == runeCol || byteCol == runeCol {
+		t.Fatalf("precondition failed: token %q on line %d must follow a non-BMP emoji so byte(%d), rune(%d) and UTF-16(%d) columns differ",
+			token, line, byteCol, runeCol, utf16Col)
+	}
+	return uint32(utf16Col), byteCol //nolint:gosec // test fixture columns are small
+}
+
+// TestBuildCodeLens_UTF16_RangeAndCallerLocation checks that the lens range and
+// symbol position are UTF-16 encoded and that show-references caller locations
+// are encoded against the caller file's own content rather than the declaration
+// file's line.
+func TestBuildCodeLens_UTF16_RangeAndCallerLocation(t *testing.T) {
+	root := t.TempDir()
+	idx := startLensIndexer(t, root)
+
+	declPath := filepath.Join(root, "decl.php")
+	callerPath := filepath.Join(root, "caller.php")
+	declSrc := []byte("<?php\nnamespace App;\n/* " + codelensUTF16Emoji + codelensUTF16Emoji + " */ class Greeter {}\n")
+	callerSrc := []byte("<?php\nnamespace App;\n/* " + codelensUTF16Emoji + codelensUTF16Emoji + codelensUTF16Emoji + codelensUTF16Emoji + codelensUTF16Emoji + " */ function build(): void { $x = new Greeter(); }\n")
+	writeAndIndexLensFile(t, idx, declPath, declSrc)
+	writeAndIndexLensFile(t, idx, callerPath, callerSrc)
+
+	const declLine, callerLine = 2, 2
+	declUTF16, _ := codelensUTF16TokenColumn(t, declSrc, declLine, "Greeter")
+	callerUTF16, callerByte := codelensUTF16TokenColumn(t, callerSrc, callerLine, "Greeter")
+
+	// Guard that caller locations must be encoded against the caller file's own
+	// content: reusing the declaration line's emoji prefix yields another column.
+	if wrong := util.ByteColumnToUTF16(util.LineBytes(declSrc, declLine), callerByte); wrong == int(callerUTF16) {
+		t.Fatalf("fixture error: caller column %d would match encoding against declaration line content", callerUTF16)
+	}
+
+	lenses, err := BuildCodeLens(idx, declPath, declSrc)
+	if err != nil {
+		t.Fatalf("BuildCodeLens error: %v", err)
+	}
+
+	classWant := protocol.Position{Line: declLine, Character: declUTF16}
+	var classLens *protocol.CodeLens
+	for i := range lenses {
+		l := lenses[i]
+		if l.Command == nil {
+			continue
+		}
+		if pos, ok := l.Command.Arguments[1].(protocol.Position); ok && pos == classWant {
+			classLens = &lenses[i]
+			break
+		}
+	}
+	if classLens == nil {
+		t.Fatalf("no usage lens found for class Greeter at UTF-16 position %+v, lenses: %+v", classWant, lenses)
+	}
+	assertDefaultLensCommandShape(t, *classLens)
+
+	wantRange := protocol.Range{
+		Start: classWant,
+		End:   protocol.Position{Line: declLine, Character: declUTF16 + uint32(len("Greeter"))},
+	}
+	if classLens.Range != wantRange {
+		t.Fatalf("lens range = %+v, want UTF-16 range %+v", classLens.Range, wantRange)
+	}
+	if got := classLens.Command.Arguments[0].(string); got != util.PathToURI(declPath) {
+		t.Fatalf("lens source URI = %q, want %q", got, util.PathToURI(declPath))
+	}
+
+	locations, ok := classLens.Command.Arguments[2].([]protocol.Location)
+	if !ok {
+		t.Fatalf("lens locations = %T, want []protocol.Location", classLens.Command.Arguments[2])
+	}
+	if len(locations) != 1 {
+		t.Fatalf("expected 1 usage location for Greeter, got %d: %+v", len(locations), locations)
+	}
+	wantLoc := protocol.Location{
+		URI: util.PathToURI(callerPath),
+		Range: protocol.Range{
+			Start: protocol.Position{Line: callerLine, Character: callerUTF16},
+			End:   protocol.Position{Line: callerLine, Character: callerUTF16 + uint32(len("Greeter"))},
+		},
+	}
+	if locations[0] != wantLoc {
+		t.Fatalf("usage location = %+v, want caller UTF-16 location %+v (caller byte column %d)",
+			locations[0], wantLoc, callerByte)
+	}
+
+	// Decode the caller location back onto the exact token bytes in callerSrc.
+	start := util.LSPToOffset(callerSrc, int(wantLoc.Range.Start.Line), int(wantLoc.Range.Start.Character))
+	end := util.LSPToOffset(callerSrc, int(wantLoc.Range.End.Line), int(wantLoc.Range.End.Character))
+	if start < 0 || end < start || end > len(callerSrc) || string(callerSrc[start:end]) != "Greeter" {
+		t.Fatalf("usage location decodes to offsets %d..%d, want exact token %q", start, end, "Greeter")
 	}
 }
 

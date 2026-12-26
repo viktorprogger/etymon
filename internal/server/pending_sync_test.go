@@ -288,3 +288,43 @@ func TestCodeLens_FlushesPendingChangesAndInvalidatesStaleCache(t *testing.T) {
 	assert.NotEqual(t, consoleRange.Start.Line, locs[0].Range.Start.Line,
 		"console disk usage line must not override the open editor buffer")
 }
+
+// TestRename_WaitsForPendingDependentChanges pins the contract that an on-demand rename waits for
+// dependent files enqueued by the flushed change batch, so FindReferences never reads the index
+// while a dependent file with unsaved editor changes is still being reconciled.
+func TestRename_WaitsForPendingDependentChanges(t *testing.T) {
+	fx := writePendingSyncFixture(t)
+
+	ts := initializeWatchTestServer(t, fx.root)
+	waitForInitialTargetUsage(t, ts, fx)
+
+	initialRange := targetUsageRange(t, pendingSyncInitialUse)
+	openRange := targetUsageRange(t, pendingSyncEditedUse)
+	consoleRange := targetUsageRange(t, pendingSyncConsoleUse)
+	require.NotEqual(t, initialRange.Start.Line, openRange.Start.Line,
+		"fixture bug: didChange buffer must move the usage off the initially indexed line")
+	require.NotEqual(t, consoleRange.Start.Line, openRange.Start.Line,
+		"fixture bug: console disk edit must move the usage off the open buffer line")
+
+	// Deterministic: no debounce flush can fire while the request below runs.
+	freezeChangeThrottle(ts)
+	openAndEditUseFile(t, ts, fx.usePath)
+
+	// Ask immediately, without waiting for any debounce/reindex.
+	edit, err := ts.HandleRename(nil, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: util.PathToURI(fx.defPath)},
+			Position:     protocol.Position{Line: 2, Character: 6}, // `Target` in `class Target {}`
+		},
+		NewName: "Renamed",
+	})
+	require.NoError(t, err)
+
+	useEdits := collectRenameEdits(t, edit)[fx.usePath]
+	require.Len(t, useEdits, 1,
+		"expected exactly one rename edit in the open usage file, got %+v", useEdits)
+	assert.Equal(t, openRange, useEdits[0].Range,
+		"rename must see the open editor buffer's latest usage range (LSP line %d), not the stale indexed (line %d) or console disk (line %d) positions; got %+v",
+		openRange.Start.Line, initialRange.Start.Line, consoleRange.Start.Line, useEdits[0])
+	assert.Equal(t, "Renamed", useEdits[0].NewText)
+}

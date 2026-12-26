@@ -26,6 +26,8 @@ package server
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +38,7 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/fileops"
 	"github.com/viktorprogger/php-etymon/internal/indexer"
 	"github.com/viktorprogger/php-etymon/internal/logger"
+	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
@@ -64,8 +67,10 @@ type Server struct {
 	psr4Cache      *fileops.PSR4Cache
 	codeLensCache  *codeLensCache
 	reindexQueue   *reindexQueue
+	invalidator    *invalidator
 	changeThrottle *changeThrottle
 	fileWatcher    *fileWatcher
+	diagnostics    *documentDiagnostics
 	stopped        bool
 }
 
@@ -76,7 +81,9 @@ func New(cfg *config.Config) *Server {
 		psr4Cache:     fileops.NewPSR4Cache(),
 		codeLensCache: newCodeLensCache(),
 		reindexQueue:  newReindexQueue(),
+		diagnostics:   newDocumentDiagnostics(),
 	}
+	s.invalidator = newInvalidator(s)
 	s.changeThrottle = newChangeThrottle(150*time.Millisecond, s.flushChangedFiles)
 	return s
 }
@@ -105,17 +112,65 @@ func (s *Server) GetIndexerManager() *indexer.Manager {
 	return s.indexerManager
 }
 
+// originForPath classifies path against the configured read-only stub roots.
+func (s *Server) originForPath(path string) store.Origin {
+	if s.config == nil {
+		return store.OriginWorkspace
+	}
+	for _, root := range s.config.StubPaths {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return store.OriginStub
+		}
+	}
+	return store.OriginWorkspace
+}
+
+// isStubPath reports whether path belongs to a configured read-only stub root.
+func (s *Server) isStubPath(path string) bool {
+	return s.originForPath(path).IsStub()
+}
+
 func (s *Server) GetIndexerForFile(filePath string) *indexer.Indexer {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.indexerManager == nil {
+	mgr := s.indexerManager
+	s.mu.RUnlock()
+	if mgr == nil {
 		return nil
 	}
-	idx := s.indexerManager.GetIndexerForFile(filePath)
+	idx := mostSpecificIndexerForFile(mgr, filePath)
 	if idx == nil {
-		logger.Warn("no indexer found for file", "path", filePath, "roots", s.indexerManager.GetRoots())
+		idx = mgr.GetIndexerForFile(filePath)
+	}
+	if idx == nil {
+		logger.Warn("no indexer found for file", "path", filePath, "roots", mgr.GetRoots())
 	}
 	return idx
+}
+
+// mostSpecificIndexerForFile resolves the indexer owning filePath by selecting
+// the most specific containing workspace root. Manager.GetIndexerForFile
+// iterates a map, which is nondeterministic when one workspace root is nested
+// inside another. Returns nil when no containing root matches so callers can
+// fall back to the manager's worktree-aware lookup.
+func mostSpecificIndexerForFile(mgr *indexer.Manager, filePath string) *indexer.Indexer {
+	bestLen := -1
+	var best *indexer.Indexer
+	for _, root := range mgr.GetRoots() {
+		if !fileWithinRoot(root, filePath) {
+			continue
+		}
+		cleaned := filepath.Clean(root)
+		if len(cleaned) <= bestLen {
+			continue
+		}
+		idx := mgr.GetIndexerForRoot(root)
+		if idx == nil {
+			continue
+		}
+		best = idx
+		bestLen = len(cleaned)
+	}
+	return best
 }
 
 // GetRootForFile returns the workspace root that contains filePath, falling back to config.RootPath.
@@ -165,16 +220,56 @@ func (s *Server) isStopped() bool {
 //
 // It must only be called from on-demand request handlers: never from reindexQueue work or from a
 // changeThrottle flush callback, and never while holding a lock those paths need.
-func (s *Server) syncPendingChanges() {
+func (s *Server) syncPendingChanges(paths ...string) {
 	if s.isStopped() {
 		return
+	}
+	if s.invalidator != nil && len(paths) > 0 {
+		s.invalidator.Prioritize(paths...)
 	}
 	if s.changeThrottle != nil {
 		s.changeThrottle.FlushNow()
 	}
-	if s.reindexQueue != nil {
-		s.reindexQueue.Wait()
+	if s.reindexQueue == nil {
+		return
 	}
+	// Wait for all queued work rather than only the requested paths. Flushing
+	// can create new reverse dependencies that the pre-change graph did not
+	// contain, and an in-flight task for an edge that has since disappeared
+	// from the index must still finish before the request reads the index.
+	// Wait also drains work submitted by cascades while it is blocked.
+	s.reindexQueue.Wait()
+}
+
+// waitForDependents blocks until queued reindex work for files depending on
+// owners is done. It complements per-request waiting: the request document may
+// be clean while a dependent file has pending edits that change the answer.
+// The queue is drained rather than filtered through the current reverse
+// dependency graph because an in-flight task may belong to a pre-change
+// dependency edge that the index has already dropped.
+func (s *Server) waitForDependents(idx *indexer.Indexer, owners []string) {
+	if s.reindexQueue == nil || idx == nil || len(owners) == 0 {
+		return
+	}
+	s.reindexQueue.Wait()
+}
+
+// waitForDependentsOfSymbol waits for dependents of the class owning symbolName.
+func (s *Server) waitForDependentsOfSymbol(idx *indexer.Indexer, symbolName string) {
+	owner := symbolName
+	if i := strings.Index(owner, "::"); i >= 0 {
+		owner = owner[:i]
+	}
+	s.waitForDependents(idx, []string{owner})
+}
+
+// waitForDependentsOfFile waits for dependents of every class declared in filePath.
+func (s *Server) waitForDependentsOfFile(idx *indexer.Indexer, filePath string) {
+	symbols, err := idx.FindSymbolsByFile(filePath)
+	if err != nil {
+		return
+	}
+	s.waitForDependents(idx, symbolOwnerClasses(symbols))
 }
 
 // flushChangedFiles runs on the unified change throttle after OS watcher and LSP document
@@ -184,9 +279,13 @@ func (s *Server) flushChangedFiles(paths []string) {
 		return
 	}
 
+	if s.invalidator != nil {
+		paths = s.invalidator.Prioritized(paths)
+	}
+
 	seen := make(map[string]struct{}, len(paths))
 	for _, filePath := range paths {
-		if filePath == "" {
+		if filePath == "" || s.isStubPath(filePath) {
 			continue
 		}
 		if _, dup := seen[filePath]; dup {
@@ -198,6 +297,10 @@ func (s *Server) flushChangedFiles(paths []string) {
 		if idx == nil {
 			continue
 		}
+		if s.invalidator != nil {
+			s.invalidator.Schedule(filePath, false)
+			continue
+		}
 		s.reindexQueue.Submit(filePath, func() {
 			s.reconcileChangedFile(idx, filePath)
 		})
@@ -205,6 +308,9 @@ func (s *Server) flushChangedFiles(paths []string) {
 }
 
 func (s *Server) reconcileChangedFile(idx *indexer.Indexer, filePath string) {
+	if s.isStubPath(filePath) {
+		return
+	}
 	idx.WaitForReady()
 	if s.isStopped() {
 		return
@@ -258,11 +364,41 @@ func (s *Server) Shutdown() error {
 	if s.changeThrottle != nil {
 		s.changeThrottle.Stop()
 	}
+	// Stop the indexers first: this wakes any queued task blocked in
+	// WaitForReady during a never-started or in-progress initial scan and drains
+	// in-flight single-file reindex operations before storage closes. Queued
+	// work is then drained; server callbacks observe the stopped server and
+	// indexer calls return errors before touching closed storage.
 	if mgr := s.GetIndexerManager(); mgr != nil {
 		mgr.Stop()
 	}
+	if s.reindexQueue != nil {
+		s.reindexQueue.Wait()
+	}
 	s.codeLensCache.clear()
 	return nil
+}
+
+// invalidateCodeLensCacheUnderRoot removes cached code lenses for files inside
+// root. The containment test is path-boundary safe so a root-shared path prefix
+// such as "/work/app-sibling" is not treated as living under "/work/app".
+func (s *Server) invalidateCodeLensCacheUnderRoot(root string) {
+	if s.codeLensCache == nil || root == "" {
+		return
+	}
+	cleanedRoot := filepath.Clean(root)
+
+	s.codeLensCache.mu.Lock()
+	defer s.codeLensCache.mu.Unlock()
+	for path, entry := range s.codeLensCache.cache {
+		if !fileWithinRoot(cleanedRoot, path) {
+			continue
+		}
+		if entry != nil && entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(s.codeLensCache.cache, path)
+	}
 }
 
 func BoolPtr(b bool) *bool {
@@ -348,6 +484,7 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 		DBPath:            cfg.DBPath,
 		FileContentReader: s.getFileContent,
 		ProgressCallback:  progressCallback,
+		StubPaths:         cfg.StubPaths,
 	}
 
 	mgr, err := indexer.NewManager(mgrConfig)
@@ -363,6 +500,14 @@ func (s *Server) InitializeIndexer(ctx *glsp.Context, progressCallback func(int,
 	// abort LSP initialization entirely.
 	if err := s.startFileWatcher(); err != nil {
 		logger.Warn("failed to start file watcher; continuing without filesystem watching", "error", err)
+	}
+
+	// Always clear stale stub rows, including when stub paths were removed from
+	// the configuration entirely: disabling stubs must drop their indexed files.
+	for _, idx := range mgr.GetAllIndexers() {
+		if err := idx.ClearStubsNotUnder(cfg.StubPaths); err != nil {
+			logger.Warn("failed to clear stale stub files", "error", err)
+		}
 	}
 
 	return mgr.Start()

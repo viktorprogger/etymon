@@ -2,6 +2,8 @@ package analysis
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -443,5 +445,506 @@ func TestExtractNamespaceNameByteRange(t *testing.T) {
 	}
 	if got := string(src[start:end]); got != "App\\Models" {
 		t.Fatalf("unexpected namespace text: %q", got)
+	}
+}
+
+func TestExtractSymbolsTreeSitter_TraitAdaptations(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+trait A { public function foo() {} public function baz() {} }
+trait B { public function foo() {} }
+trait C { public function foo() {} }
+
+class C {
+    use A, B, C {
+        A::foo insteadof B, C;
+        B::foo as bar;
+        A::baz as private;
+        B::foo as public baz2;
+        A::foo as private alias3;
+    }
+}
+`)
+
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	type row struct {
+		trait    string
+		method   string
+		alias    string
+		vis      string
+		excluded bool
+	}
+	got := make(map[row]bool)
+	for _, s := range symbols {
+		if s.Kind != SymbolKindTraitAlias {
+			continue
+		}
+		if s.Name != "App\\C" {
+			t.Fatalf("alias row has wrong class: %q", s.Name)
+		}
+		got[row{s.ParentName, s.MethodName, s.AliasName, s.Visibility, s.Excluded}] = true
+	}
+
+	want := []row{
+		{"App\\A", "foo", "", "", false},
+		{"App\\B", "foo", "", "", true},
+		{"App\\C", "foo", "", "", true},
+		{"App\\B", "foo", "bar", "", false},
+		{"App\\A", "baz", "", "private", false},
+		{"App\\B", "foo", "baz2", "public", false},
+		{"App\\A", "foo", "alias3", "private", false},
+	}
+	for _, r := range want {
+		if !got[r] {
+			t.Errorf("missing alias row %+v; got %v", r, got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("unexpected extra alias rows: got %d, want %d (%v)", len(got), len(want), got)
+	}
+}
+
+func TestExtractSymbolsTreeSitter_MalformedTraitAdaptationDoesNotPanic(t *testing.T) {
+	src := []byte(`<?php
+class C {
+    use A {
+        A::foo as;
+    }
+}
+`)
+	doc, err := Parse(context.Background(), src, "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+	if _, err := ExtractSymbolsTreeSitter(doc); err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+}
+
+type extractedTraitAdaptation struct {
+	trait      string
+	method     string
+	alias      string
+	visibility string
+	excluded   bool
+}
+
+func extractTraitAdaptationsForTest(t *testing.T, src string) []extractedTraitAdaptation {
+	t.Helper()
+	doc, err := Parse(context.Background(), []byte(src), "test.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	var rows []extractedTraitAdaptation
+	for _, s := range symbols {
+		if s.Kind != SymbolKindTraitAlias {
+			continue
+		}
+		rows = append(rows, extractedTraitAdaptation{
+			trait:      s.ParentName,
+			method:     s.MethodName,
+			alias:      s.AliasName,
+			visibility: s.Visibility,
+			excluded:   s.Excluded,
+		})
+	}
+	return rows
+}
+
+func assertExtractedTraitAdaptations(t *testing.T, got, want []extractedTraitAdaptation) {
+	t.Helper()
+	counts := make(map[extractedTraitAdaptation]int, len(got))
+	for _, row := range got {
+		counts[row]++
+	}
+	for _, row := range want {
+		if counts[row] == 0 {
+			t.Errorf("missing trait adaptation row %+v; got %+v", row, got)
+		}
+		counts[row]--
+	}
+	if len(got) != len(want) {
+		t.Errorf("got %d trait adaptation rows, want %d: got %+v, want %+v", len(got), len(want), got, want)
+	}
+}
+
+func TestExtractSymbolsTreeSitter_UnqualifiedTraitAliasKeepsEmptyParent(t *testing.T) {
+	cases := []struct {
+		name   string
+		clause string
+		want   extractedTraitAdaptation
+	}{
+		{
+			name:   "rename",
+			clause: "foo as bar;",
+			want:   extractedTraitAdaptation{method: "foo", alias: "bar"},
+		},
+		{
+			name:   "visibility",
+			clause: "foo as private;",
+			want:   extractedTraitAdaptation{method: "foo", visibility: "private"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "<?php\nnamespace App;\n\ntrait A { public function foo() {} }\n\nclass C {\n    use A {\n        " + tc.clause + "\n    }\n}\n"
+			got := extractTraitAdaptationsForTest(t, src)
+			assertExtractedTraitAdaptations(t, got, []extractedTraitAdaptation{tc.want})
+		})
+	}
+}
+
+func TestExtractSymbolsTreeSitter_MalformedTraitInsteadofDoesNotEmitTrailingNamespace(t *testing.T) {
+	src := `<?php
+namespace App;
+
+class C {
+    use A {
+        A::foo insteadof ;
+    }
+}
+`
+	rows := extractTraitAdaptationsForTest(t, src)
+	for _, row := range rows {
+		if strings.HasSuffix(row.trait, "\\") {
+			t.Errorf("malformed insteadof emitted bogus trait parent %q in row %+v", row.trait, row)
+		}
+	}
+}
+
+func TestExtractSymbolsTreeSitter_InsteadofMultiTraitList(t *testing.T) {
+	src := `<?php
+namespace App;
+
+trait A { public function foo() {} }
+trait B { public function foo() {} }
+trait D { public function foo() {} }
+trait E { public function foo() {} }
+
+class C {
+    use A, B, D, E {
+        A::foo insteadof B, D, E;
+    }
+}
+`
+	got := extractTraitAdaptationsForTest(t, src)
+	assertExtractedTraitAdaptations(t, got, []extractedTraitAdaptation{
+		{trait: "App\\A", method: "foo"},
+		{trait: "App\\B", method: "foo", excluded: true},
+		{trait: "App\\D", method: "foo", excluded: true},
+		{trait: "App\\E", method: "foo", excluded: true},
+	})
+}
+
+func TestExtractSymbolsTreeSitter_TraitInsteadofCommaListWithoutSpaces(t *testing.T) {
+	src := `<?php
+namespace App;
+
+trait A { public function foo() {} }
+trait B { public function foo() {} }
+trait D { public function foo() {} }
+
+class C {
+    use A, B {
+        A::foo insteadof B,D;
+    }
+}
+`
+	got := extractTraitAdaptationsForTest(t, src)
+	assertExtractedTraitAdaptations(t, got, []extractedTraitAdaptation{
+		{trait: "App\\A", method: "foo"},
+		{trait: "App\\B", method: "foo", excluded: true},
+		{trait: "App\\D", method: "foo", excluded: true},
+	})
+}
+
+func TestExtractSymbolsTreeSitter_TraitInsteadofQualifiedNamesStayWhole(t *testing.T) {
+	src := `<?php
+namespace App;
+
+class C {
+    use A, B {
+        \Vendor\A::foo insteadof Sub\B;
+    }
+}
+`
+	got := extractTraitAdaptationsForTest(t, src)
+	assertExtractedTraitAdaptations(t, got, []extractedTraitAdaptation{
+		{trait: "\\Vendor\\A", method: "foo"},
+		{trait: "Sub\\B", method: "foo", excluded: true},
+	})
+}
+
+// TestExtractSymbolsTreeSitter_NilDocumentReturnsError covers the nil-document
+// guard in ExtractSymbolsTreeSitter. It deliberately does not exercise Parse's
+// error path: Parse has no reachable error for malformed input because
+// tree-sitter recovers and always returns a tree.
+func TestExtractSymbolsTreeSitter_NilDocumentReturnsError(t *testing.T) {
+	doc := &Document{Path: "nil.php", Content: []byte("<?php")}
+	if _, err := ExtractSymbolsTreeSitter(doc); err == nil {
+		t.Fatalf("expected an error for a document without a tree")
+	}
+}
+
+func TestExtractSymbolsTreeSitter_PartiallyInvalidDocumentKeepsValidDeclarations(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+class Good {
+    public function keep(): void {}
+}
+
+class Broken {
+    public function oops( {
+}
+
+function after(): void {}
+`)
+	doc, err := Parse(context.Background(), src, "partial.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	found := make(map[string]bool)
+	for _, s := range symbols {
+		found[string(s.Kind)+" "+s.Name] = true
+	}
+	for _, want := range []string{
+		"class App\\Good",
+		"method App\\Good::keep",
+	} {
+		if !found[want] {
+			t.Errorf("missing declaration %q after malformed sibling; got %v", want, found)
+		}
+	}
+
+	// CHARACTERIZATION: tree-sitter recovers from the malformed `Broken` class
+	// body by treating the following top-level function as a member of that
+	// class, so it is reported as App\Broken::after rather than App\after.
+	// TODO: revisit this surprising recovery; it should probably be a top-level
+	// function once the malformed class is handled more precisely.
+	if !found["method App\\Broken::after"] {
+		t.Errorf("missing characterized declaration %q; got %v", "method App\\Broken::after", found)
+	}
+}
+
+func TestExtractSymbols_ClassConstantAndAnonymousClass(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+use Vendor\DefaultQueue;
+
+class Outer {
+    public function make() {
+        $anon = new class {
+            public function innerOnly(): void {}
+            private int $hiddenProp = 1;
+            public function run(): void {
+                $this->innerOnly();
+            }
+        };
+        return $anon;
+    }
+}
+
+function f(): string {
+    echo DefaultQueue::NAME;
+    return Outer::class;
+}
+`)
+	doc, err := Parse(context.Background(), src, "constants.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	usages := make(map[string]int)
+	for _, s := range symbols {
+		if s.Kind == SymbolKindUsage {
+			usages[s.Name]++
+		}
+		if s.Kind == SymbolKindMethod || s.Kind == SymbolKindProperty {
+			if strings.HasPrefix(s.Name, "::") || strings.Contains(s.Name, "Outer::innerOnly") || strings.Contains(s.Name, "Outer::$hiddenProp") {
+				t.Errorf("anonymous class member attributed to outer class: %+v", s)
+			}
+		}
+	}
+	if usages["Vendor\\DefaultQueue::NAME"] != 1 {
+		t.Errorf("class constant owner wrong: usages = %v", usages)
+	}
+	for name := range usages {
+		if strings.Contains(name, "\\NAME::NAME") || strings.Contains(strings.ToLower(name), "class::class") || strings.Contains(name, "::class") {
+			t.Errorf("constant/::class produced bogus usage %q", name)
+		}
+	}
+	if usages["App\\Outer"] == 0 {
+		t.Errorf("Outer::class must still reference Outer: %v", usages)
+	}
+	if usages["innerOnly"] == 0 {
+		t.Errorf("$this->innerOnly() inside anonymous class must stay bare: %v", usages)
+	}
+	for name := range usages {
+		if strings.Contains(name, "Outer::innerOnly") {
+			t.Errorf("anonymous class $this call attributed to outer class: %q", name)
+		}
+	}
+}
+
+func TestExtractSymbols_PromotedProperty(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+class P {
+    public function __construct(
+        private int $count,
+        /** @var Foo */
+        private $foo,
+    ) {}
+}
+`)
+	doc, err := Parse(context.Background(), src, "promoted.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	defer doc.Tree.Close()
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	want := map[string]string{
+		"App\\P::$count": "int",
+		"App\\P::$foo":   "App\\Foo",
+	}
+	got := map[string]string{}
+	for _, s := range symbols {
+		if s.Kind == SymbolKindProperty && s.ParentName == "App\\P" {
+			got[s.Name] = s.DeclaredType.String()
+		}
+	}
+	for name, typ := range want {
+		if got[name] != typ {
+			t.Errorf("promoted property %s = %q, want %q (all=%v)", name, got[name], typ, got)
+		}
+	}
+}
+
+// TestExtractTraitInTraitAndInterfaceExtendsEdges pins that interfaces extending
+// another interface record the parent interface list, that trait-in-trait uses
+// emit one edge per syntactic use (no flattened/extra edges) and that a trait
+// property declaration is attributed to its trait.
+func TestExtractTraitInTraitAndInterfaceExtendsEdges(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+interface I1 {}
+interface I2 extends I1 {}
+trait T3 { public int $value = 0; }
+trait T2 { use T3; }
+trait T1 { use T2; }
+class C implements I2 { use T1; }
+`)
+
+	doc, err := Parse(context.Background(), src, "trait_in_trait.php")
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if doc.Tree == nil {
+		t.Fatalf("tree is nil")
+	}
+	defer doc.Tree.Close()
+
+	symbols, err := ExtractSymbolsTreeSitter(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+
+	// 1. interface-extends: App\I2 records App\I1 as its only parent interface.
+	var (
+		foundI2  bool
+		i2Parent []string
+	)
+	for _, s := range symbols {
+		if s.Kind != SymbolKindInterface || s.Name != "App\\I2" {
+			continue
+		}
+		if foundI2 {
+			t.Fatalf("duplicate interface symbol for App\\I2")
+		}
+		foundI2 = true
+		i2Parent = s.Interfaces
+	}
+	if !foundI2 {
+		t.Fatalf("expected interface symbol for App\\I2")
+	}
+	if want := []string{"App\\I1"}; !reflect.DeepEqual(i2Parent, want) {
+		t.Fatalf("App\\I2 interfaces = %#v, want %#v", i2Parent, want)
+	}
+
+	// 2. trait-use edges: exactly one edge per syntactic `use`, in preorder.
+	type traitUseEdge struct {
+		Class string
+		Trait string
+	}
+	got := make([]traitUseEdge, 0, 3)
+	for _, s := range symbols {
+		if s.Kind != SymbolKindTraitUse {
+			continue
+		}
+		got = append(got, traitUseEdge{Class: s.Name, Trait: s.ParentName})
+	}
+	wantEdges := []traitUseEdge{
+		{Class: "App\\T2", Trait: "App\\T3"},
+		{Class: "App\\T1", Trait: "App\\T2"},
+		{Class: "App\\C", Trait: "App\\T1"},
+	}
+	if !reflect.DeepEqual(got, wantEdges) {
+		t.Fatalf("trait use edges = %#v, want %#v", got, wantEdges)
+	}
+
+	// 3. trait property declaration is attributed to its trait.
+	var foundProperty bool
+	for _, s := range symbols {
+		if s.Kind != SymbolKindProperty || s.Name != "App\\T3::$value" {
+			continue
+		}
+		if s.ParentName != "App\\T3" {
+			t.Fatalf("property App\\T3::$value parent = %q, want %q", s.ParentName, "App\\T3")
+		}
+		foundProperty = true
+	}
+	if !foundProperty {
+		t.Fatalf("expected property symbol for App\\T3::$value")
 	}
 }

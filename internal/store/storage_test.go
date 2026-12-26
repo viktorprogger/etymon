@@ -93,6 +93,60 @@ func TestIndexFormatVersionMismatch_RecreatesDatabase(t *testing.T) {
 	}
 }
 
+func TestIndexFormatVersionMismatch_LegacySchemaRecreatedBeforeInit(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_legacy_v7.db")
+
+	// Build a legacy version-7 database whose file_state table predates the
+	// origin/origin_root columns, and keep one old row to prove it is discarded.
+	legacy, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("Failed to open legacy database: %v", err)
+	}
+	if _, err := legacy.Exec(`
+		CREATE TABLE file_state (
+			file_path TEXT PRIMARY KEY,
+			mtime_ns INTEGER NOT NULL,
+			size INTEGER NOT NULL
+		);
+		INSERT INTO file_state (file_path, mtime_ns, size) VALUES ('/legacy/file.php', 1, 2);
+		PRAGMA user_version = 7;
+	`); err != nil {
+		_ = legacy.Close()
+		t.Fatalf("Failed to create legacy database: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("Failed to close legacy database: %v", err)
+	}
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("NewStorage on a legacy version-7 database failed: %v", err)
+	}
+	defer storage.Close()
+
+	// The current schema must be in place: the origin columns are the ones the
+	// schema DDL indexes and the legacy table lacks.
+	if _, err := storage.db.Exec("SELECT origin, origin_root FROM file_state LIMIT 1"); err != nil {
+		t.Fatalf("Expected origin columns in recreated file_state table: %v", err)
+	}
+
+	var count int
+	if err := storage.db.QueryRow("SELECT COUNT(*) FROM file_state").Scan(&count); err != nil {
+		t.Fatalf("Failed to count file_state rows: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("Expected legacy rows to be discarded, got %d", count)
+	}
+
+	var gotVersion int
+	if err := storage.db.QueryRow("PRAGMA user_version").Scan(&gotVersion); err != nil {
+		t.Fatalf("Failed to read user_version: %v", err)
+	}
+	if gotVersion != IndexFormatVersion {
+		t.Fatalf("Expected user_version %d, got %d", IndexFormatVersion, gotVersion)
+	}
+}
+
 func TestFileStateUpToDate(t *testing.T) {
 	dbPath := "/tmp/test_filestate.db"
 	defer os.Remove(dbPath)

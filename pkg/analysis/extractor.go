@@ -5,6 +5,7 @@ import (
 	"embed"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"unsafe"
@@ -26,15 +27,38 @@ const (
 	SymbolKindMethod    SymbolKind = "method"
 	SymbolKindProperty  SymbolKind = "property"
 	SymbolKindUsage     SymbolKind = "usage"
+	// SymbolKindTraitUse is an index edge, not a declaration: Name is the class
+	// using the trait and ParentName is the trait FQCN.
+	SymbolKindTraitUse SymbolKind = "trait_use"
+	// SymbolKindTraitAlias records one trait adaptation row: Name is the class
+	// containing the use statement, ParentName the trait, MethodName the
+	// original method, and AliasName/Visibility/Excluded the adaptation.
+	SymbolKindTraitAlias SymbolKind = "trait_alias"
 )
 
 type Symbol struct {
-	Name       string
-	Kind       SymbolKind
-	ParentName string
-	Interfaces []string
-	Range      Range
-	FilePath   string
+	Name         string
+	Kind         SymbolKind
+	ParentName   string
+	Interfaces   []string
+	Range        Range
+	FilePath     string
+	ReturnType   Type
+	DeclaredType Type
+
+	// TemplateParams holds @template declarations attached to a class-like,
+	// function, or method symbol. TemplateArgs holds canonical
+	// @extends/@implements parent types for class-like symbols.
+	TemplateParams TemplateParams
+	TemplateArgs   string
+	// ParamTypes encodes formal parameters as "$name=Type;...".
+	ParamTypes string
+
+	// Trait adaptation metadata, used by SymbolKindTraitAlias.
+	MethodName string
+	AliasName  string
+	Visibility string
+	Excluded   bool
 }
 
 func IsOffsetInsideUseDeclaration(content []byte, offset int) bool {
@@ -118,20 +142,157 @@ func FindUseClauseNameRanges(content []byte, fullName string) [][2]int {
 				}
 			}
 			if nameNode != nil {
-				text := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
+				text := canonicalNamespaceText(nodeText(nameNode, content))
 				if text == fullName {
 					r := nameNode.Range()
 					start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
 					end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
-					if start >= 0 && end >= start && end <= len(content) {
-						if start < len(content) && content[start] == '\\' {
+					if start >= 0 && end > start && end <= len(content) {
+						if content[start] == '\\' {
 							start++
 						}
-						// Use the matched text length for stability; EndByte can be inconsistent on some nodes.
-						stableEnd := start + len(fullName)
-						if stableEnd <= len(content) {
-							out = append(out, [2]int{start, stableEnd})
+						// Replace the whole raw name span: the canonical text may be
+						// shorter than the source when it embeds comments or whitespace.
+						if start < end {
+							out = append(out, [2]int{start, end})
 						}
+					}
+				}
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	return out
+}
+
+// FindFunctionUseClauseNameRanges returns the raw source spans of the imported
+// function name tokens in `use function` clauses that target fullName. Both
+// simple clauses (`use function Foo\bar;`, `use function bar as baz;`) and
+// group clauses (`use function Foo\{bar};`) are included; aliases are never
+// part of the returned spans.
+func FindFunctionUseClauseNameRanges(content []byte, fullName string) [][2]int {
+	fullName = strings.TrimPrefix(strings.TrimSpace(fullName), "\\")
+	if len(content) == 0 || fullName == "" {
+		return nil
+	}
+
+	doc, err := Parse(context.Background(), content, "")
+	if err != nil || doc == nil || doc.Tree == nil {
+		return nil
+	}
+	defer doc.Tree.Close()
+
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	out := make([][2]int, 0, 4)
+	addClause := func(clause *treesitter.Node, basePrefix, declType string) {
+		if clause == nil {
+			return
+		}
+		clauseType := useDeclarationImportType(clause, content)
+		if clauseType == "" {
+			clauseType = declType
+		}
+		if clauseType != "function" {
+			return
+		}
+		nameNode := clause.ChildByFieldName("name")
+		if nameNode == nil {
+			for i := uint(0); i < clause.NamedChildCount(); i++ {
+				c := clause.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" || c.Kind() == "name" {
+					nameNode = c
+					break
+				}
+			}
+		}
+		if nameNode == nil {
+			return
+		}
+		imported := canonicalNamespaceText(nodeText(nameNode, content))
+		if imported == "" {
+			return
+		}
+		if basePrefix != "" {
+			imported = strings.TrimPrefix(strings.TrimSuffix(basePrefix, "\\")+"\\"+strings.TrimPrefix(imported, "\\"), "\\")
+		}
+		if !strings.EqualFold(strings.TrimPrefix(imported, "\\"), fullName) {
+			return
+		}
+		r := nameNode.Range()
+		start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+		end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
+		if start < 0 || end <= start || end > len(content) {
+			return
+		}
+		out = append(out, [2]int{start, end})
+	}
+
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind() == "namespace_use_declaration" {
+			declType := useDeclarationImportType(n, content)
+			groupBase := ""
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+					groupBase = canonicalNamespaceText(nodeText(c, content))
+					break
+				}
+			}
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				child := n.NamedChild(i)
+				if child == nil {
+					continue
+				}
+				switch child.Kind() {
+				case "namespace_use_clause":
+					addClause(child, "", declType)
+				case "namespace_use_group":
+					base := groupBase
+					baseNode := child.ChildByFieldName("prefix")
+					if baseNode == nil {
+						baseNode = child.ChildByFieldName("name")
+					}
+					if baseNode == nil {
+						for j := uint(0); j < child.NamedChildCount(); j++ {
+							c := child.NamedChild(j)
+							if c == nil {
+								continue
+							}
+							if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+								baseNode = c
+								break
+							}
+						}
+					}
+					if baseNode != nil {
+						if b := canonicalNamespaceText(nodeText(baseNode, content)); b != "" {
+							base = b
+						}
+					}
+					for j := uint(0); j < child.NamedChildCount(); j++ {
+						clause := child.NamedChild(j)
+						if clause == nil || clause.Kind() != "namespace_use_clause" {
+							continue
+						}
+						addClause(clause, base, declType)
 					}
 				}
 			}
@@ -242,7 +403,7 @@ func FindGroupUseClauseRelativeBaseRanges(content []byte, oldBase, newBase strin
 				}
 			}
 			if group != nil && baseNode != nil {
-				baseText := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
+				baseText := canonicalNamespaceText(nodeText(baseNode, content))
 				if baseText != "" && strings.HasPrefix(oldBase, baseText+"\\") && strings.HasPrefix(newBase, baseText+"\\") {
 					oldRel := strings.TrimPrefix(oldBase, baseText+"\\")
 					newRel = strings.TrimPrefix(newBase, baseText+"\\")
@@ -274,11 +435,15 @@ func FindGroupUseClauseRelativeBaseRanges(content []byte, oldBase, newBase strin
 							if start < 0 || end <= start || end > len(content) {
 								continue
 							}
-							text := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+							rawName := nodeText(nameNode, content)
+							text := canonicalNamespaceText(rawName)
 							if strings.HasPrefix(text, oldRel) {
 								if len(text) == len(oldRel) || (len(text) > len(oldRel) && text[len(oldRel)] == '\\') {
-									// Replace only the relative base prefix.
-									add(start, start+len(oldRel))
+									// Replace only the relative base prefix, covering any
+									// comments/whitespace embedded inside it.
+									if spanStart, spanEnd, ok := rawCanonicalPrefixSpan(rawName, len(oldRel)); ok {
+										add(start+spanStart, start+spanEnd)
+									}
 								}
 							}
 						}
@@ -356,7 +521,7 @@ func FindSimpleUseDeclarationByteRanges(content []byte, fullName string) [][2]in
 				}
 			}
 			if nameNode != nil {
-				text := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
+				text := canonicalNamespaceText(nodeText(nameNode, content))
 				if text == fullName {
 					r := n.Range()
 					start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
@@ -435,9 +600,11 @@ func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
 				}
 			}
 
-			// Only process group use declarations
-			if group != nil && baseNode != nil {
-				baseText := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
+			declType := useDeclarationImportType(n, content)
+			// Only process class-like group use declarations; function and
+			// const imports share names in separate symbol tables.
+			if group != nil && baseNode != nil && declType == "" {
+				baseText := canonicalNamespaceText(nodeText(baseNode, content))
 
 				// Check if the full name matches the base namespace + short name
 				var expectedFullName string
@@ -452,6 +619,9 @@ func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
 					for j := uint(0); j < group.NamedChildCount(); j++ {
 						clause := group.NamedChild(j)
 						if clause == nil || clause.Kind() != "namespace_use_clause" {
+							continue
+						}
+						if clauseType := useDeclarationImportType(clause, content); clauseType == "function" || clauseType == "const" {
 							continue
 						}
 
@@ -470,19 +640,19 @@ func FindGroupUseClauseNameRanges(content []byte, fullName string) [][2]int {
 						}
 
 						if nameNode != nil {
-							text := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, content), "\\"))
+							text := canonicalNamespaceText(nodeText(nameNode, content))
 							if text == shortName {
 								r := nameNode.Range()
 								start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
 								end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
-								if start >= 0 && end >= start && end <= len(content) {
-									if start < len(content) && content[start] == '\\' {
+								if start >= 0 && end > start && end <= len(content) {
+									if content[start] == '\\' {
 										start++
 									}
-									// Use the matched text length for stability
-									stableEnd := start + len(shortName)
-									if stableEnd <= len(content) {
-										out = append(out, [2]int{start, stableEnd})
+									// Replace the whole raw clause name span so embedded
+									// comments/whitespace are removed with it.
+									if start < end {
+										out = append(out, [2]int{start, end})
 									}
 								}
 							}
@@ -542,7 +712,7 @@ func FindGroupUseBaseRanges(content []byte, oldNS, fullName string) [][2]int {
 			if group == nil || baseNode == nil {
 				goto children
 			}
-			baseText := strings.TrimPrefix(strings.TrimSpace(nodeText(baseNode, content)), "\\")
+			baseText := canonicalNamespaceText(nodeText(baseNode, content))
 			if baseText != oldNS {
 				goto children
 			}
@@ -565,7 +735,7 @@ func FindGroupUseBaseRanges(content []byte, oldNS, fullName string) [][2]int {
 						}
 					}
 				}
-				nameText := strings.TrimPrefix(strings.TrimSpace(nodeText(nameNode, content)), "\\")
+				nameText := canonicalNamespaceText(nodeText(nameNode, content))
 				if nameText == "" {
 					continue
 				}
@@ -639,23 +809,21 @@ func FindFullyQualifiedNameRanges(content []byte, fullName string) [][2]int {
 		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
 			return
 		}
-		text := bytesToString(content[nStart:nEnd])
-		if !strings.HasPrefix(text, "\\") {
+		rawName := bytesToString(content[nStart:nEnd])
+		if !strings.HasPrefix(rawName, "\\") {
 			return
 		}
-		if 1+len(fullName) > len(text) {
+		canonical := canonicalNamespaceText(rawName)
+		if canonical != fullName {
 			return
 		}
-		if text[1:1+len(fullName)] != fullName {
+		// Exclude the leading separator and cover the full raw prefix span so
+		// comments embedded in the name are replaced with the name.
+		spanStart, spanEnd, ok := rawCanonicalPrefixSpan(rawName, len(fullName))
+		if !ok {
 			return
 		}
-		if 1+len(fullName) < len(text) {
-			next := text[1+len(fullName)]
-			if next == '\\' {
-				return
-			}
-		}
-		add(nStart+1, nStart+1+len(fullName))
+		add(nStart+spanStart, nStart+spanEnd)
 	}
 
 	var walk func(n *treesitter.Node)
@@ -675,8 +843,27 @@ func FindFullyQualifiedNameRanges(content []byte, fullName string) [][2]int {
 	return out
 }
 
+// CachedNamespaceInfo returns the namespace info already computed for doc, if
+// any, without scanning the tree. Callers must treat the result as read-only.
+func CachedNamespaceInfo(doc *Document) *NamespaceInfo {
+	if doc == nil {
+		return nil
+	}
+	return doc.nsInfo
+}
+
 func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
-	info := &NamespaceInfo{Aliases: make(map[string]string)}
+	if doc == nil {
+		return &NamespaceInfo{Aliases: make(map[string]string), FunctionAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
+	}
+	doc.nsOnce.Do(func() {
+		doc.nsInfo = scanNamespaceInfoFromDoc(doc)
+	})
+	return doc.nsInfo
+}
+
+func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
+	info := &NamespaceInfo{Aliases: make(map[string]string), FunctionAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
 	if doc == nil || doc.Tree == nil {
 		return info
 	}
@@ -696,11 +883,11 @@ func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 			if info.Namespace == "" {
 				nameNode := n.ChildByFieldName("name")
 				if nameNode != nil {
-					info.Namespace = strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, doc.Content), "\\"))
+					info.Namespace = canonicalNamespaceText(nodeText(nameNode, doc.Content))
 				}
 			}
 		case "namespace_use_declaration":
-			extractUseAliasesFromUseDeclaration(n, doc.Content, info.Aliases)
+			extractUseAliasesFromUseDeclaration(n, doc.Content, info.Aliases, info.FunctionAliases, info.explicitFunctionAliases)
 		}
 
 		for i := uint(0); i < n.NamedChildCount(); i++ {
@@ -713,10 +900,12 @@ func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 	return info
 }
 
-func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byte, out map[string]string) {
+func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byte, out map[string]string, functionOut map[string]string, explicitFunctionOut map[string]bool) {
 	if useDecl == nil {
 		return
 	}
+
+	declType := useDeclarationImportType(useDecl, content)
 
 	groupBase := ""
 	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
@@ -725,7 +914,7 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 			continue
 		}
 		if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
-			groupBase = strings.TrimSpace(strings.TrimPrefix(nodeText(c, content), "\\"))
+			groupBase = canonicalNamespaceText(nodeText(c, content))
 			break
 		}
 	}
@@ -737,7 +926,11 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 		}
 		switch child.Kind() {
 		case "namespace_use_clause":
-			extractUseAliasFromUseClause(child, content, out, "")
+			clauseType := useDeclarationImportType(child, content)
+			if clauseType == "" {
+				clauseType = declType
+			}
+			extractUseAliasFromUseClause(child, content, out, "", clauseType == "function", functionOut, explicitFunctionOut)
 		case "namespace_use_group":
 			baseNode := child.ChildByFieldName("prefix")
 			if baseNode == nil {
@@ -755,7 +948,7 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 					}
 				}
 			}
-			base := strings.TrimSpace(strings.TrimPrefix(nodeText(baseNode, content), "\\"))
+			base := canonicalNamespaceText(nodeText(baseNode, content))
 			if base == "" {
 				base = groupBase
 			}
@@ -765,14 +958,36 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 					continue
 				}
 				if clause.Kind() == "namespace_use_clause" {
-					extractUseAliasFromUseClause(clause, content, out, base)
+					clauseType := useDeclarationImportType(clause, content)
+					if clauseType == "" {
+						clauseType = declType
+					}
+					extractUseAliasFromUseClause(clause, content, out, base, clauseType == "function", functionOut, explicitFunctionOut)
 				}
 			}
 		}
 	}
 }
 
-func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out map[string]string, basePrefix string) {
+// useDeclarationImportType returns the `function` or `const` import type token
+// attached to a use declaration or clause, or "" for a class/namespace import.
+func useDeclarationImportType(n *treesitter.Node, content []byte) string {
+	if n == nil {
+		return ""
+	}
+	typeNode := n.ChildByFieldName("type")
+	if typeNode == nil {
+		return ""
+	}
+	kind := strings.ToLower(nodeText(typeNode, content))
+	switch kind {
+	case "function", "const":
+		return kind
+	}
+	return ""
+}
+
+func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out map[string]string, basePrefix string, isFunction bool, functionOut map[string]string, explicitFunctionOut map[string]bool) {
 	if clause == nil {
 		return
 	}
@@ -797,15 +1012,14 @@ func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out m
 			if c == nil {
 				continue
 			}
-			if c.Kind() == "name" && c != nameNode {
+			if c.Kind() == "name" && (nameNode == nil || c.Id() != nameNode.Id()) {
 				aliasNode = c
 				break
 			}
 		}
 	}
 
-	full := strings.TrimSpace(nodeText(nameNode, content))
-	full = strings.TrimPrefix(full, "\\")
+	full := canonicalNamespaceText(nodeText(nameNode, content))
 	if basePrefix != "" {
 		full = strings.TrimSuffix(basePrefix, "\\") + "\\" + strings.TrimPrefix(full, "\\")
 		full = strings.TrimPrefix(full, "\\")
@@ -814,7 +1028,8 @@ func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out m
 		return
 	}
 
-	alias := strings.TrimSpace(nodeText(aliasNode, content))
+	alias := canonicalNamespaceText(nodeText(aliasNode, content))
+	explicitAlias := alias != "" && aliasNode != nil
 	if alias == "" {
 		parts := strings.Split(full, "\\")
 		alias = parts[len(parts)-1]
@@ -823,6 +1038,178 @@ func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out m
 		return
 	}
 	out[alias] = full
+	if isFunction && functionOut != nil {
+		functionOut[alias] = full
+		if explicitFunctionOut != nil {
+			if explicitAlias {
+				explicitFunctionOut[alias] = true
+			} else {
+				delete(explicitFunctionOut, alias)
+			}
+		}
+	}
+}
+
+// useClauseImportedNameNode returns the token node naming what a
+// namespace_use_clause imports (never the alias node).
+func useClauseImportedNameNode(clause *treesitter.Node) *treesitter.Node {
+	if clause == nil {
+		return nil
+	}
+	if nameNode := clause.ChildByFieldName("name"); nameNode != nil {
+		return nameNode
+	}
+	for i := uint(0); i < clause.NamedChildCount(); i++ {
+		c := clause.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		switch c.Kind() {
+		case "qualified_name", "namespace_name", "name":
+			return c
+		}
+	}
+	return nil
+}
+
+// useClauseAliasNode returns the explicit alias token of a use clause, if any.
+func useClauseAliasNode(clause, imported *treesitter.Node) *treesitter.Node {
+	if clause == nil {
+		return nil
+	}
+	if aliasNode := clause.ChildByFieldName("alias"); aliasNode != nil {
+		return aliasNode
+	}
+	for i := uint(0); i < clause.NamedChildCount(); i++ {
+		c := clause.NamedChild(i)
+		if c == nil || c.Kind() != "name" {
+			continue
+		}
+		if imported != nil && c.Id() == imported.Id() {
+			continue
+		}
+		return c
+	}
+	return nil
+}
+
+// useClauseEffectiveImportType returns the function/const import type for a
+// clause, falling back to the enclosing use declaration for group imports
+// such as `use function App\{helper as h};`.
+func useClauseEffectiveImportType(clause *treesitter.Node, content []byte) string {
+	if clause == nil {
+		return ""
+	}
+	if t := useDeclarationImportType(clause, content); t != "" {
+		return t
+	}
+	for p := clause.Parent(); p != nil; p = p.Parent() {
+		switch p.Kind() {
+		case "namespace_use_group":
+			continue
+		case "namespace_use_declaration":
+			return useDeclarationImportType(p, content)
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// functionImportGroupBase returns the group namespace prefix of a function
+// import clause, or "" for an unqualified/global import.
+func functionImportGroupBase(clause *treesitter.Node, content []byte) string {
+	if clause == nil {
+		return ""
+	}
+	for p := clause.Parent(); p != nil; p = p.Parent() {
+		switch p.Kind() {
+		case "namespace_use_group":
+			baseNode := p.ChildByFieldName("prefix")
+			if baseNode == nil {
+				baseNode = p.ChildByFieldName("name")
+			}
+			if baseNode == nil {
+				for i := uint(0); i < p.NamedChildCount(); i++ {
+					c := p.NamedChild(i)
+					if c == nil {
+						continue
+					}
+					if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+						baseNode = c
+						break
+					}
+				}
+			}
+			if baseNode != nil {
+				if base := canonicalNamespaceText(nodeText(baseNode, content)); base != "" {
+					return base
+				}
+			}
+		case "namespace_use_declaration":
+			for i := uint(0); i < p.NamedChildCount(); i++ {
+				c := p.NamedChild(i)
+				if c == nil {
+					continue
+				}
+				if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+					return canonicalNamespaceText(nodeText(c, content))
+				}
+			}
+			return ""
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// resolveFunctionImportUsageName resolves the imported name token of a
+// `use function` clause to the full function name it targets. Explicit and
+// implicit aliases are matched case-insensitively through NamespaceInfo, with
+// group base resolution as a fallback.
+func resolveFunctionImportUsageName(clause, importedNode *treesitter.Node, doc *Document, nsInfo *NamespaceInfo) string {
+	if clause == nil || importedNode == nil || doc == nil {
+		return ""
+	}
+	content := doc.Content
+	imported := canonicalNamespaceText(nodeText(importedNode, content))
+	if imported == "" {
+		return ""
+	}
+
+	alias := ""
+	if aliasNode := useClauseAliasNode(clause, importedNode); aliasNode != nil {
+		alias = canonicalNamespaceText(nodeText(aliasNode, content))
+	}
+	if alias == "" {
+		alias = imported
+		if idx := strings.LastIndex(alias, "\\"); idx >= 0 {
+			alias = alias[idx+1:]
+		}
+	}
+
+	if nsInfo != nil && alias != "" && len(nsInfo.FunctionAliases) > 0 {
+		if target, ok := nsInfo.FunctionAliases[alias]; ok {
+			if resolved := canonicalNamespaceText(target); resolved != "" {
+				return resolved
+			}
+		}
+		for mapAlias, target := range nsInfo.FunctionAliases {
+			if !strings.EqualFold(mapAlias, alias) {
+				continue
+			}
+			if resolved := canonicalNamespaceText(target); resolved != "" {
+				return resolved
+			}
+		}
+	}
+
+	if base := functionImportGroupBase(clause, content); base != "" {
+		full := strings.TrimSuffix(base, "\\") + "\\" + strings.TrimPrefix(imported, "\\")
+		return strings.TrimPrefix(full, "\\")
+	}
+	return imported
 }
 
 func extractFirstClassLikeNameFromDoc(doc *Document) string {
@@ -867,7 +1254,13 @@ type Range struct {
 
 type NamespaceInfo struct {
 	Namespace string
-	Aliases   map[string]string // alias -> full name
+	Aliases   map[string]string // alias -> full name (all use imports)
+	// FunctionAliases holds only `use function` imports so function calls can
+	// resolve their own alias table without class/const imports interfering.
+	FunctionAliases map[string]string
+	// explicitFunctionAliases marks `use function ... as alias` entries whose
+	// call-site alias token must not be renamed when the target changes.
+	explicitFunctionAliases map[string]bool
 }
 
 var (
@@ -936,12 +1329,12 @@ func initQueries() error {
 
 func buildNamespaceInfoFromContent(content []byte) *NamespaceInfo {
 	if len(content) == 0 {
-		return &NamespaceInfo{Aliases: map[string]string{}}
+		return &NamespaceInfo{Aliases: map[string]string{}, FunctionAliases: map[string]string{}, explicitFunctionAliases: map[string]bool{}}
 	}
 
 	doc, err := Parse(context.Background(), content, "")
 	if err != nil || doc == nil || doc.Tree == nil {
-		return &NamespaceInfo{Aliases: map[string]string{}}
+		return &NamespaceInfo{Aliases: map[string]string{}, FunctionAliases: map[string]string{}, explicitFunctionAliases: map[string]bool{}}
 	}
 	defer doc.Tree.Close()
 
@@ -1116,29 +1509,32 @@ func FindNamespaceBaseReplacements(content []byte, oldBase string) [][2]int {
 		if nStart < 0 || nEnd > len(content) || nEnd <= nStart {
 			return
 		}
-		text := bytesToString(content[nStart:nEnd])
-		baseStart := 0
-		if strings.HasPrefix(text, "\\") {
-			baseStart = 1
-		}
-		if baseStart+len(oldBase) > len(text) {
+		rawName := bytesToString(content[nStart:nEnd])
+		canonical := canonicalNamespaceText(rawName)
+		if canonical != oldBase && !strings.HasPrefix(canonical, oldBase+"\\") {
 			return
 		}
-		if text[baseStart:baseStart+len(oldBase)] != oldBase {
+		// Cover the full raw span of the base prefix so comments or whitespace
+		// embedded in the name are replaced with the new base.
+		spanStart, spanEnd, ok := rawCanonicalPrefixSpan(rawName, len(oldBase))
+		if !ok {
 			return
 		}
-		if baseStart+len(oldBase) < len(text) {
-			next := text[baseStart+len(oldBase)]
-			if next != '\\' {
-				return
-			}
-		}
-		add(nStart+baseStart, nStart+baseStart+len(oldBase))
+		add(nStart+spanStart, nStart+spanEnd)
 	}
 
 	var walk func(n *treesitter.Node)
 	walk = func(n *treesitter.Node) {
 		if n == nil {
+			return
+		}
+
+		// `namespace_use_group` clauses carry names relative to the group base,
+		// not absolute namespace bases: in `use App\{Foo\Bar};` the clause
+		// `Foo\Bar` is a member of `App`, so it must never be rewritten as the
+		// absolute namespace `Foo`. The group base itself is matched on the
+		// parent `namespace_use_declaration` above.
+		if n.Kind() == "namespace_use_group" {
 			return
 		}
 
@@ -1210,6 +1606,104 @@ func nodeText(node *treesitter.Node, content []byte) string {
 	return bytesToString(content[start:end])
 }
 
+// canonicalNamespaceText normalizes the source text of a namespace or
+// qualified-name node into its canonical backslash-joined form without a
+// leading backslash. Valid PHP allows comments and whitespace between
+// namespace segments, and tree-sitter includes those comment tokens in the
+// enclosing name node's text.
+func canonicalNamespaceText(text string) string {
+	return strings.TrimPrefix(stripNamespaceTrivia(text), "\\")
+}
+
+// rawCanonicalPrefixSpan maps the first canonicalChars characters of a
+// namespace name's canonical form back to the raw source span inside text.
+// The canonical form drops whitespace, comments and a leading global
+// namespace separator, so the returned span starts after any leading backslash
+// (leaving that separator in place) and ends just past the byte spelling the
+// canonicalChars-th character, including any comments or whitespace embedded
+// between or right after those bytes.
+func rawCanonicalPrefixSpan(text string, canonicalChars int) (start, end int, ok bool) {
+	if canonicalChars <= 0 || text == "" {
+		return 0, 0, false
+	}
+	buf := []byte(text)
+	skipTrivia := func(pos int) int {
+		for pos < len(buf) {
+			c := buf[pos]
+			switch {
+			case isPHPSpaceByte(c):
+				pos++
+			case c == '/' && pos+1 < len(buf) && buf[pos+1] == '/':
+				pos = skipPHPLineComment(buf, pos, len(buf))
+			case c == '/' && pos+1 < len(buf) && buf[pos+1] == '*':
+				pos = skipPHPBlockComment(buf, pos, len(buf))
+			case c == '#':
+				pos = skipPHPLineComment(buf, pos, len(buf))
+			default:
+				return pos
+			}
+		}
+		return pos
+	}
+	i := skipTrivia(0)
+	if i < len(buf) && buf[i] == '\\' {
+		// Leave the leading separator in place; any trivia after it stays
+		// inside the replaced span like it did before comments were skipped.
+		i++
+	}
+	if i >= len(buf) {
+		return 0, 0, false
+	}
+	start = i
+	consumed := 0
+	for {
+		i = skipTrivia(i)
+		if i >= len(buf) {
+			return 0, 0, false
+		}
+		i++
+		consumed++
+		if consumed == canonicalChars {
+			return start, i, true
+		}
+	}
+}
+
+// stripNamespaceTrivia drops whitespace and comments from a qualified-name
+// text while preserving a leading backslash.
+func stripNamespaceTrivia(text string) string {
+	if text == "" {
+		return ""
+	}
+	buf := []byte(text)
+	out := make([]byte, 0, len(buf))
+	for i := 0; i < len(buf); {
+		c := buf[i]
+		switch {
+		case isPHPSpaceByte(c):
+			i++
+		case c == '/' && i+1 < len(buf) && buf[i+1] == '/':
+			i = skipPHPLineComment(buf, i, len(buf))
+		case c == '/' && i+1 < len(buf) && buf[i+1] == '*':
+			i = skipPHPBlockComment(buf, i, len(buf))
+		case c == '#':
+			i = skipPHPLineComment(buf, i, len(buf))
+		default:
+			out = append(out, c)
+			i++
+		}
+	}
+	return string(out)
+}
+
+// pendingQueryCapture is a query capture that must be processed after the
+// namespace/alias controls from the same query walk have been collected. The
+// node is a value copy, which is safe for as long as the document tree lives.
+type pendingQueryCapture struct {
+	name string
+	node treesitter.Node
+}
+
 func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	if err := initQueries(); err != nil {
 		return nil, err
@@ -1219,14 +1713,16 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		return nil, fmt.Errorf("document tree is nil")
 	}
 
-	nsInfo := buildNamespaceInfoFromDoc(doc)
 	qc, qcOk := queryCursorPool.Get().(*treesitter.QueryCursor)
 	if !qcOk || qc == nil {
 		return nil, fmt.Errorf("failed to get query cursor from pool")
 	}
 	defer queryCursorPool.Put(qc)
 
-	var symbols []Symbol
+	var pending []pendingQueryCapture
+	var namespaceDefs []treesitter.Node
+	var namespaceUses []treesitter.Node
+	var traitUses []treesitter.Node
 	matches := qc.Matches(cachedQuery, doc.Tree.RootNode(), doc.Content)
 	captureNames := cachedCaptureNames
 
@@ -1235,19 +1731,954 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 			if int(c.Index) >= len(captureNames) {
 				continue
 			}
-			name := captureNames[c.Index]
-			if s := createSymbolFromCapture(name, c, doc, nsInfo); s != nil {
-				symbols = append(symbols, *s)
+			switch name := captureNames[c.Index]; name {
+			case "namespace_control":
+				namespaceDefs = append(namespaceDefs, c.Node)
+			case "namespace_use_control":
+				namespaceUses = append(namespaceUses, c.Node)
+			case "trait_use_control":
+				traitUses = append(traitUses, c.Node)
+			default:
+				pending = append(pending, pendingQueryCapture{name: name, node: c.Node})
 			}
 		}
 	}
 
+	nsInfo := namespaceInfoFromControls(namespaceDefs, namespaceUses, doc.Content)
+	doc.nsOnce.Do(func() {
+		doc.nsInfo = nsInfo
+	})
+	nsIndex := buildNamespaceRangeIndex(namespaceDefs, doc.Content)
+
+	symbols := make([]Symbol, 0, len(pending))
+	usageSpans := make([]usageSpan, 0)
+	for i := range pending {
+		pc := &pending[i]
+		localNS := nsIndex.enclosing(&pc.node)
+		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, nsInfo, localNS); s != nil {
+			symbols = append(symbols, *s)
+			if s.Kind == SymbolKindUsage {
+				usageSpans = append(usageSpans, usageSpan{
+					start: int(s.Range.StartByte),
+					end:   int(s.Range.EndByte),
+				})
+			}
+		}
+	}
+
+	// Trait edges are appended after every query-emitted symbol, in tree
+	// preorder, matching the old separate traversal. Usage rows recovered from
+	// adaptation clauses are query-equivalent, so they stay ahead of the edges.
+	var traitEdges []Symbol
+	for i := range traitUses {
+		usages, edges := extractTraitUseSymbolsFromDeclaration(&traitUses[i], doc, nsInfo, usageSpans)
+		symbols = append(symbols, usages...)
+		traitEdges = append(traitEdges, edges...)
+	}
+	symbols = append(symbols, traitEdges...)
 	return symbols, nil
 }
 
-func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo) *Symbol {
+// usageSpan is the byte range of a tree-sitter usage node already emitted for
+// the document. Trait adaptation usage recovery skips tokens covered by one so
+// clean adaptation clauses never gain duplicate rows at the same position.
+type usageSpan struct {
+	start int
+	end   int
+}
+
+func usageSpanCovered(spans []usageSpan, start, end int) bool {
+	for _, span := range spans {
+		if start < span.end && span.start < end {
+			return true
+		}
+	}
+	return false
+}
+
+// namespaceInfoFromControls builds the same NamespaceInfo as the old full-tree
+// scan: the first non-empty namespace definition wins, and aliases are applied
+// in tree preorder so a later duplicate alias overwrites an earlier one.
+func namespaceInfoFromControls(namespaceDefs, namespaceUses []treesitter.Node, content []byte) *NamespaceInfo {
+	info := &NamespaceInfo{Aliases: make(map[string]string), FunctionAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
+	for i := range namespaceDefs {
+		if info.Namespace != "" {
+			break
+		}
+		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		if nameNode != nil {
+			info.Namespace = canonicalNamespaceText(nodeText(nameNode, content))
+		}
+	}
+	for i := range namespaceUses {
+		extractUseAliasesFromUseDeclaration(&namespaceUses[i], content, info.Aliases, info.FunctionAliases, info.explicitFunctionAliases)
+	}
+	return info
+}
+
+// extractTraitUseSymbolsFromDeclaration records `use TraitName;` inside a
+// class-like body as trait_use edges. Adaptations (`as`, `insteadof`) are
+// handled from the raw adaptation block so tree-sitter ERROR recovery cannot
+// split qualified names or drop comma-separated clauses. Anonymous-class uses
+// intentionally produce no edges.
+func extractTraitUseSymbolsFromDeclaration(n *treesitter.Node, doc *Document, nsInfo *NamespaceInfo, usageSpans []usageSpan) (usages []Symbol, edges []Symbol) {
+	if n == nil {
+		return nil, nil
+	}
+	className := findEnclosingClassName(n, doc, nsInfo)
+	if className == "" {
+		return nil, nil
+	}
+	brace := traitAdaptationBraceOffset(*n, doc.Content)
+	for i := uint(0); i < n.NamedChildCount(); i++ {
+		ch := n.NamedChild(i)
+		switch ch.Kind() {
+		case "name", "qualified_name", "namespace_name":
+			// In ERROR-recovered multi-trait `insteadof` clauses tree-sitter
+			// flattens excluded trait names into direct use_declaration
+			// children after the adaptation block opened. They are not trait
+			// uses of the class.
+			if brace >= 0 && int(ch.StartByte()) >= brace {
+				continue
+			}
+			traitName := resolveQualifiedName(nodeText(ch, doc.Content), nsInfo)
+			if traitName != "" {
+				edges = append(edges, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitUse,
+					ParentName: traitName,
+					Range:      makeRangeFromNode(*ch),
+					FilePath:   doc.Path,
+				})
+			}
+		}
+	}
+	for _, sym := range extractTraitAdaptations(n, className, doc, nsInfo, usageSpans) {
+		if sym.Kind == SymbolKindUsage {
+			usages = append(usages, sym)
+			continue
+		}
+		edges = append(edges, sym)
+	}
+	return usages, edges
+}
+
+// traitAdaptationBraceOffset returns the absolute byte offset of the `{`
+// opening a trait adaptation block in useDecl, or -1 when there is none.
+func traitAdaptationBraceOffset(useDecl treesitter.Node, content []byte) int {
+	r := useDecl.Range()
+	start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+	end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
+	if start < 0 {
+		start = 0
+	}
+	if end > len(content) {
+		end = len(content)
+	}
+	if start >= end {
+		return -1
+	}
+	rel := findTraitAdaptationBrace(content[start:end])
+	if rel < 0 {
+		return -1
+	}
+	return start + rel
+}
+
+// skipPHP8Attribute returns the index just past the PHP 8 attribute starting
+// at start (`#[`). It tracks nested brackets and skips quoted strings so
+// attribute arguments cannot terminate the scan early. Unlike a `#` line
+// comment, an attribute does not hide the class member that follows it.
+func skipPHP8Attribute(content []byte, start, end int) int {
+	if start < 0 || start+1 >= end || content[start] != '#' || content[start+1] != '[' {
+		return start
+	}
+	depth := 0
+	for i := start + 1; i < end; {
+		switch content[i] {
+		case '\'', '"':
+			quote := content[i]
+			i++
+			for i < end {
+				if content[i] == '\\' && i+1 < end {
+					i += 2
+					continue
+				}
+				if content[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+		case '[':
+			depth++
+			i++
+		case ']':
+			depth--
+			i++
+			if depth == 0 {
+				return i
+			}
+		default:
+			i++
+		}
+	}
+	return end
+}
+
+// findTraitAdaptationBrace locates the first `{` in trait-use declaration
+// text, skipping comments and quoted strings.
+func findTraitAdaptationBrace(text []byte) int {
+	for i := 0; i < len(text); {
+		switch {
+		case text[i] == '\'' || text[i] == '"':
+			quote := text[i]
+			i++
+			for i < len(text) {
+				if text[i] == '\\' && i+1 < len(text) {
+					i += 2
+					continue
+				}
+				if text[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+		case text[i] == '/' && i+1 < len(text) && text[i+1] == '/':
+			i += 2
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case text[i] == '#' && i+1 < len(text) && text[i+1] == '[':
+			i = skipPHP8Attribute(text, i, len(text))
+		case text[i] == '#':
+			i++
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case text[i] == '/' && i+1 < len(text) && text[i+1] == '*':
+			i += 2
+			for i+1 < len(text) && !(text[i] == '*' && text[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(text) {
+				i += 2
+			} else {
+				i = len(text)
+			}
+		case text[i] == '{':
+			return i
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+type traitAdaptationToken struct {
+	text  string
+	start int
+	end   int
+	punct bool
+}
+
+// lexTraitAdaptationTokens tokenizes an adaptation block. Qualified names stay
+// single tokens so `Sub\B` and `\Vendor\A` are never split.
+func lexTraitAdaptationTokens(content []byte, start, end int) []traitAdaptationToken {
+	var tokens []traitAdaptationToken
+	isSpace := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'
+	}
+	for i := start; i < end; {
+		c := content[i]
+		if isSpace(c) {
+			i++
+			continue
+		}
+		if c == '/' && i+1 < end && content[i+1] == '/' {
+			i += 2
+			for i < end && content[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '#' {
+			if i+1 < end && content[i+1] == '[' {
+				tokens = append(tokens, traitAdaptationToken{text: "#[", start: i, end: i + 2, punct: true})
+				i = skipPHP8Attribute(content, i, end)
+				continue
+			}
+			i++
+			for i < end && content[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < end && content[i+1] == '*' {
+			i += 2
+			for i+1 < end && !(content[i] == '*' && content[i+1] == '/') {
+				i++
+			}
+			if i+1 < end {
+				i += 2
+			} else {
+				i = end
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote := c
+			i++
+			for i < end {
+				if content[i] == '\\' && i+1 < end {
+					i += 2
+					continue
+				}
+				if content[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == ':' && i+1 < end && content[i+1] == ':' {
+			tokens = append(tokens, traitAdaptationToken{text: "::", start: i, end: i + 2, punct: true})
+			i += 2
+			continue
+		}
+		if c == ';' || c == ',' || c == '{' || c == '}' {
+			tokens = append(tokens, traitAdaptationToken{text: string(content[i : i+1]), start: i, end: i + 1, punct: true})
+			i++
+			continue
+		}
+		tokenStart := i
+		for i < end {
+			ch := content[i]
+			if isSpace(ch) || ch == ';' || ch == ',' || ch == '{' || ch == '}' || ch == ':' {
+				break
+			}
+			if ch == '/' && i+1 < end && (content[i+1] == '/' || content[i+1] == '*') {
+				break
+			}
+			if ch == '#' {
+				break
+			}
+			i++
+		}
+		if i == tokenStart {
+			i++
+			continue
+		}
+		tokens = append(tokens, traitAdaptationToken{text: string(content[tokenStart:i]), start: tokenStart, end: i})
+	}
+	return tokens
+}
+
+// findTraitAdaptationBlockEnd returns the byte offset just past the `}` that
+// closes the adaptation block opened at open. Comments and quoted strings are
+// skipped so braces inside them do not terminate the block early. Trait
+// adaptation blocks cannot contain nested braces, so an unquoted `{` while
+// scanning means the block was never closed and the scan reached a following
+// class member or method body; it stops before that brace so member tokens are
+// never mined as adaptation clauses. It returns -1 when the block is never
+// closed.
+func findTraitAdaptationBlockEnd(content []byte, open int) int {
+	if open < 0 || open >= len(content) {
+		return -1
+	}
+	for i := open + 1; i < len(content); {
+		switch {
+		case content[i] == '\'' || content[i] == '"':
+			quote := content[i]
+			i++
+			for i < len(content) {
+				if content[i] == '\\' && i+1 < len(content) {
+					i += 2
+					continue
+				}
+				if content[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+		case content[i] == '/' && i+1 < len(content) && content[i+1] == '/':
+			i += 2
+			for i < len(content) && content[i] != '\n' {
+				i++
+			}
+		case content[i] == '#' && i+1 < len(content) && content[i+1] == '[':
+			i = skipPHP8Attribute(content, i, len(content))
+		case content[i] == '#':
+			i++
+			for i < len(content) && content[i] != '\n' {
+				i++
+			}
+		case content[i] == '/' && i+1 < len(content) && content[i+1] == '*':
+			i += 2
+			for i+1 < len(content) && !(content[i] == '*' && content[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(content) {
+				i += 2
+			} else {
+				i = len(content)
+			}
+		case content[i] == '{':
+			return i
+		case content[i] == '}':
+			return i + 1
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+// extractTraitAdaptations parses `{ ... }` trait adaptation clauses into alias
+// rows. Clauses are read from source text so malformed tree-sitter recovery
+// still yields complete excluded-trait lists and whole qualified names. The
+// block end is located by matching braces in the document rather than the
+// use_declaration range, which tree-sitter truncates after a 3+ target
+// `insteadof` exclusion list.
+func extractTraitAdaptations(useDecl *treesitter.Node, className string, doc *Document, nsInfo *NamespaceInfo, usageSpans []usageSpan) []Symbol {
+	if useDecl == nil || len(doc.Content) == 0 {
+		return nil
+	}
+	brace := traitAdaptationBraceOffset(*useDecl, doc.Content)
+	if brace < 0 {
+		return nil
+	}
+	end := findTraitAdaptationBlockEnd(doc.Content, brace)
+	if end < 0 {
+		r := useDecl.Range()
+		end = int(r.EndByte) //nolint:gosec // tree-sitter node positions are non-negative
+		if end > len(doc.Content) {
+			end = len(doc.Content)
+		}
+	}
+	if end <= brace+1 {
+		return nil
+	}
+	tokens := lexTraitAdaptationTokens(doc.Content, brace+1, end)
+
+	var out []Symbol
+	var clause []traitAdaptationToken
+	emit := func(toks []traitAdaptationToken) {
+		if len(toks) == 0 {
+			return
+		}
+		keywordIdx, keyword := findTraitAdaptationKeyword(toks)
+		if keywordIdx < 0 {
+			return
+		}
+		traitName, methodName, ok := parseTraitAdaptationTarget(toks[:keywordIdx])
+		if !ok {
+			return
+		}
+		after := toks[keywordIdx+1:]
+		adaptationRange := traitAdaptationRange(doc.Content, toks[0].start, toks[len(toks)-1].end)
+		appendTargetUsages := func(resolvedTrait string) {
+			target := toks[:keywordIdx]
+			var traitTok, methodTok *traitAdaptationToken
+			switch len(target) {
+			case 1:
+				methodTok = &target[0]
+			case 3:
+				traitTok = &target[0]
+				methodTok = &target[2]
+			}
+			if traitTok != nil && resolvedTrait != "" && !usageSpanCovered(usageSpans, traitTok.start, traitTok.end) {
+				out = append(out, Symbol{
+					Name:     resolvedTrait,
+					Kind:     SymbolKindUsage,
+					Range:    traitAdaptationRange(doc.Content, traitTok.start, traitTok.end),
+					FilePath: doc.Path,
+				})
+			}
+			if methodTok != nil && methodName != "" && !usageSpanCovered(usageSpans, methodTok.start, methodTok.end) {
+				name := methodName
+				if resolvedTrait != "" {
+					name = resolvedTrait + "::" + methodName
+				}
+				out = append(out, Symbol{
+					Name:     name,
+					Kind:     SymbolKindUsage,
+					Range:    traitAdaptationRange(doc.Content, methodTok.start, methodTok.end),
+					FilePath: doc.Path,
+				})
+			}
+		}
+
+		switch keyword {
+		case "insteadof":
+			excludedTraits, ok := parseTraitAdaptationTraitList(after)
+			if !ok {
+				return
+			}
+			resolvedTarget := ""
+			if traitName != "" {
+				resolvedTarget = resolveQualifiedName(traitName, nsInfo)
+				if resolvedTarget != "" {
+					out = append(out, Symbol{
+						Name:       className,
+						Kind:       SymbolKindTraitAlias,
+						ParentName: resolvedTarget,
+						MethodName: methodName,
+						Range:      adaptationRange,
+						FilePath:   doc.Path,
+					})
+				}
+			}
+			appendTargetUsages(resolvedTarget)
+			for _, name := range excludedTraits {
+				resolved := resolveQualifiedName(name, nsInfo)
+				if resolved == "" {
+					continue
+				}
+				out = append(out, Symbol{
+					Name:       className,
+					Kind:       SymbolKindTraitAlias,
+					ParentName: resolved,
+					MethodName: methodName,
+					Excluded:   true,
+					Range:      adaptationRange,
+					FilePath:   doc.Path,
+				})
+			}
+
+		case "as":
+			aliasName, visibility, ok := parseTraitAdaptationAsPayload(after)
+			if !ok {
+				return
+			}
+			resolvedTrait := ""
+			if traitName != "" {
+				resolvedTrait = resolveQualifiedName(traitName, nsInfo)
+			}
+			out = append(out, Symbol{
+				Name:       className,
+				Kind:       SymbolKindTraitAlias,
+				ParentName: resolvedTrait,
+				MethodName: methodName,
+				AliasName:  aliasName,
+				Visibility: visibility,
+				Range:      adaptationRange,
+				FilePath:   doc.Path,
+			})
+			appendTargetUsages(resolvedTrait)
+		}
+	}
+
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.punct {
+			switch tok.text {
+			case "}":
+				emit(clause)
+				return out
+			case "{":
+				return out
+			case "#[":
+				// A PHP 8 attribute starts the next class member; the
+				// adaptation block was never closed. Drop any incomplete
+				// clause and stop so the attributed member is not mined.
+				return out
+			case ";":
+				emit(clause)
+				clause = nil
+				continue
+			}
+		}
+		if isTraitAdaptationBoundary(tokens, i, clause) {
+			// The adaptation block was never closed and the scan ran into the
+			// next class member or control-flow statement (e.g. `public $x = 1;`
+			// after a missing semicolon, or `foreach ($xs as $x)`). Discard
+			// the incomplete clause and stop so member tokens are not
+			// reported as adaptation clauses.
+			return out
+		}
+		clause = append(clause, tok)
+	}
+	emit(clause)
+	return out
+}
+
+// findTraitAdaptationKeyword locates the `as`/`insteadof` adaptation keyword in
+// a clause. The search starts after the target, so a target method named `as`
+// or `insteadof` (e.g. `A::as as renamed;`) is never mistaken for the keyword.
+func findTraitAdaptationKeyword(toks []traitAdaptationToken) (int, string) {
+	sep := -1
+	for i, tok := range toks {
+		if tok.punct && tok.text == "::" {
+			sep = i
+		}
+	}
+	searchStart := 1
+	if sep >= 0 {
+		// Skip the `::` and the method name that follows it.
+		searchStart = sep + 2
+	}
+	for i := searchStart; i < len(toks); i++ {
+		tok := toks[i]
+		if tok.punct {
+			continue
+		}
+		switch {
+		case strings.EqualFold(tok.text, "insteadof"):
+			return i, "insteadof"
+		case strings.EqualFold(tok.text, "as"):
+			return i, "as"
+		}
+	}
+	return -1, ""
+}
+
+// isTraitAdaptationBoundary reports whether tokens[i], while scanning an
+// adaptation clause, starts a class member declaration or control-flow
+// statement rather than continuing the clause. It is only consulted while
+// scanning a malformed, unclosed adaptation block so tokens from a following
+// class member or loop can never be mined as adaptation clauses. Keywords that
+// legitimately begin or continue a valid clause (`public as renamed`, `A::as`,
+// `A::foo as private`, `A::foo as public alias`) are not boundaries.
+func isTraitAdaptationBoundary(tokens []traitAdaptationToken, i int, clause []traitAdaptationToken) bool {
+	if i < 0 || i >= len(tokens) {
+		return false
+	}
+	tok := tokens[i]
+	if tok.punct {
+		return false
+	}
+	lower := strings.ToLower(tok.text)
+	isMember := isTraitAdaptationMemberKeyword(lower)
+	isControl := isTraitAdaptationControlKeyword(lower)
+	if !isMember && !isControl {
+		return false
+	}
+	// A method name immediately after `::` is never a member boundary.
+	if i > 0 && tokens[i-1].punct && tokens[i-1].text == "::" {
+		return false
+	}
+	if len(clause) == 0 {
+		// `public as renamed`, `static as renamed` and `foreach as renamed`
+		// are unqualified target method names, not member declarations.
+		if i+1 < len(tokens) {
+			next := tokens[i+1]
+			if next.punct && next.text == "::" {
+				return false
+			}
+			if !next.punct && (strings.EqualFold(next.text, "as") || strings.EqualFold(next.text, "insteadof")) {
+				return false
+			}
+		}
+		return true
+	}
+	// A visibility modifier directly after `as` is part of the alias payload,
+	// e.g. `A::foo as public baz2`.
+	keywordIdx, keyword := findTraitAdaptationKeyword(clause)
+	if isMember && isTraitAdaptationVisibilityKeyword(lower) {
+		if keywordIdx >= 0 && keyword == "as" {
+			hasVisibility := false
+			for _, ct := range clause[keywordIdx+1:] {
+				if ct.punct {
+					continue
+				}
+				if isTraitAdaptationVisibilityKeyword(strings.ToLower(ct.text)) {
+					hasVisibility = true
+					break
+				}
+			}
+			if !hasVisibility {
+				return false
+			}
+		}
+	}
+	if isMember && isTraitAdaptationReservedAliasKeyword(lower) && keywordIdx >= 0 && keyword == "as" && traitAdaptationAsAliasSlotOpen(clause, keywordIdx) {
+		// `const`, `function` and `var` are semi-reserved names that are legal
+		// trait aliases (`A::foo as const;`) even though the same words begin
+		// class member declarations. Keep them in the alias payload unless the
+		// following tokens look like a member declaration, so a malformed
+		// `A::foo as\npublic function m() {}` cannot swallow the member.
+		return traitAdaptationStartsMemberDeclaration(tokens, i, lower)
+	}
+	// A control keyword after `as` can be a semi-reserved alias identifier
+	// while the payload is still waiting for its alias name (optionally after
+	// a visibility modifier), e.g. `A::foo as list;`. Once an alias name has
+	// already been seen, the keyword starts the next statement.
+	if isControl && keywordIdx >= 0 && keyword == "as" {
+		hasAlias := false
+		for _, ct := range clause[keywordIdx+1:] {
+			if ct.punct {
+				continue
+			}
+			if isTraitAdaptationVisibilityKeyword(strings.ToLower(ct.text)) {
+				continue
+			}
+			hasAlias = true
+			break
+		}
+		if !hasAlias {
+			return false
+		}
+	}
+	return true
+}
+
+func isTraitAdaptationVisibilityKeyword(lower string) bool {
+	return lower == "public" || lower == "protected" || lower == "private"
+}
+
+// isTraitAdaptationReservedAliasKeyword reports whether lower is a member
+// declaration keyword that is also a legal trait alias identifier.
+func isTraitAdaptationReservedAliasKeyword(lower string) bool {
+	return lower == "const" || lower == "function" || lower == "var"
+}
+
+// traitAdaptationAsAliasSlotOpen reports whether the `as` payload collected so
+// far has no alias identifier yet (it is empty or holds only visibility
+// modifiers), so a following reserved keyword can still be the alias name.
+func traitAdaptationAsAliasSlotOpen(clause []traitAdaptationToken, keywordIdx int) bool {
+	for _, ct := range clause[keywordIdx+1:] {
+		if ct.punct {
+			continue
+		}
+		if isTraitAdaptationVisibilityKeyword(strings.ToLower(ct.text)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// traitAdaptationStartsMemberDeclaration reports whether the reserved alias
+// keyword at tokens[i] actually begins a class member declaration in the
+// tokens that follow it (`function m()`, `const FOO`, `var $x`). A bare
+// `A::foo as const;` / `as function;` / `as var;` alias is not a declaration.
+func traitAdaptationStartsMemberDeclaration(tokens []traitAdaptationToken, i int, lower string) bool {
+	if i+1 >= len(tokens) {
+		return false
+	}
+	next := tokens[i+1]
+	switch lower {
+	case "function":
+		if next.punct {
+			return next.text != ";" && next.text != "," && next.text != "}"
+		}
+		return true
+	case "const":
+		return !next.punct
+	case "var":
+		return !next.punct && strings.HasPrefix(next.text, "$")
+	}
+	return false
+}
+
+func isTraitAdaptationMemberKeyword(lower string) bool {
+	switch lower {
+	case "public", "protected", "private", "abstract", "final", "static", "readonly", "function", "const", "var":
+		return true
+	}
+	return false
+}
+
+func isTraitAdaptationControlKeyword(lower string) bool {
+	switch lower {
+	case "foreach", "if", "elseif", "else", "for", "while", "do", "switch",
+		"try", "catch", "finally", "return", "throw", "echo", "print",
+		"require", "require_once", "include", "include_once", "new", "yield",
+		"exit", "die", "match", "fn", "global", "unset", "isset", "empty",
+		"eval", "list", "declare", "goto", "break", "continue", "case", "default",
+		"namespace", "use", "class", "interface", "trait", "enum", "extends", "implements":
+		return true
+	}
+	return false
+}
+
+// parseTraitAdaptationTarget validates a clause target of shape `method` or
+// `[Trait::]method`. Malformed merged tokens (`Bpublic$x=1`, `foreach($xs`) are
+// rejected instead of being emitted as bogus adaptation rows.
+func parseTraitAdaptationTarget(tokens []traitAdaptationToken) (traitName, methodName string, ok bool) {
+	if len(tokens) == 0 {
+		return "", "", false
+	}
+	sep := -1
+	for i, tok := range tokens {
+		if !tok.punct {
+			continue
+		}
+		if tok.text != "::" || sep >= 0 {
+			return "", "", false
+		}
+		sep = i
+	}
+	if sep < 0 {
+		if len(tokens) != 1 || !isPHPIdentifier(tokens[0].text) {
+			return "", "", false
+		}
+		return "", tokens[0].text, true
+	}
+	if sep != 1 || len(tokens) != 3 {
+		return "", "", false
+	}
+	if !isPHPQualifiedName(tokens[0].text) || !isPHPIdentifier(tokens[2].text) {
+		return "", "", false
+	}
+	return tokens[0].text, tokens[2].text, true
+}
+
+// parseTraitAdaptationAsPayload validates the `as` payload: at most one
+// visibility modifier and at most one alias identifier. It rejects malformed
+// merged tokens from following member or statement declarations.
+func parseTraitAdaptationAsPayload(tokens []traitAdaptationToken) (aliasName, visibility string, ok bool) {
+	for _, tok := range tokens {
+		if tok.punct {
+			return "", "", false
+		}
+		lower := strings.ToLower(tok.text)
+		if isTraitAdaptationVisibilityKeyword(lower) {
+			if visibility != "" {
+				return "", "", false
+			}
+			visibility = lower
+			continue
+		}
+		if !isPHPIdentifier(tok.text) || aliasName != "" {
+			return "", "", false
+		}
+		aliasName = tok.text
+	}
+	if aliasName == "" && visibility == "" {
+		// A dangling `A::foo as;` carries neither alias nor visibility.
+		return "", "", false
+	}
+	return aliasName, visibility, true
+}
+
+// parseTraitAdaptationTraitList validates the comma-separated trait names of
+// an `insteadof` payload. Every entry must be a single valid qualified name.
+func parseTraitAdaptationTraitList(tokens []traitAdaptationToken) ([]string, bool) {
+	if len(tokens) == 0 {
+		return nil, false
+	}
+	var names []string
+	var current []traitAdaptationToken
+	flush := func() bool {
+		if len(current) != 1 || !isPHPQualifiedName(current[0].text) {
+			return false
+		}
+		names = append(names, current[0].text)
+		current = nil
+		return true
+	}
+	for _, tok := range tokens {
+		if tok.punct {
+			if tok.text != "," || !flush() {
+				return nil, false
+			}
+			continue
+		}
+		current = append(current, tok)
+	}
+	if !flush() {
+		return nil, false
+	}
+	return names, true
+}
+
+func isPHPIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			continue
+		}
+		if i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isPHPQualifiedName(s string) bool {
+	s = strings.TrimPrefix(s, "\\")
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, "\\") {
+		if !isPHPIdentifier(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func traitAdaptationRange(content []byte, start, end int) Range {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(content) {
+		end = len(content)
+	}
+	if start > end {
+		start = end
+	}
+	startRow, startCol := pointAtByteOffset(content, start)
+	endRow, endCol := pointAtByteOffset(content, end)
+	return Range{
+		StartByte:  uint32(start), //nolint:gosec // byte offsets are non-negative
+		EndByte:    uint32(end),   //nolint:gosec // byte offsets are non-negative
+		StartPoint: Point{Row: startRow, Column: startCol},
+		EndPoint:   Point{Row: endRow, Column: endCol},
+	}
+}
+
+func pointAtByteOffset(content []byte, offset int) (int, int) {
+	if offset > len(content) {
+		offset = len(content)
+	}
+	row, col := 0, 0
+	for i := 0; i < offset; i++ {
+		if content[i] == '\n' {
+			row++
+			col = 0
+			continue
+		}
+		col++
+	}
+	return row, col
+}
+
+func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
+	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo, localNS)
+	if symbol == nil {
+		return nil
+	}
+	switch symbol.Kind {
+	case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
+		if decl := enclosingDeclaration(&c.Node, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); decl != nil {
+			comment := precedingDocComment(decl, doc)
+			symbol.TemplateParams = ExtractTemplateParams(comment)
+			symbol.TemplateArgs = ExtractTemplateArgs(comment, nsInfo, symbol.Name)
+		}
+	case SymbolKindFunction:
+		if decl := enclosingDeclaration(&c.Node, "function_definition"); decl != nil {
+			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+		}
+	case SymbolKindMethod:
+		if decl := enclosingDeclaration(&c.Node, "method_declaration"); decl != nil {
+			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+		}
+	}
+	return symbol
+}
+
+func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
 	content := nodeText(&c.Node, doc.Content)
-	localNS := enclosingNamespace(&c.Node, doc)
 
 	switch captureName {
 	case "function_name":
@@ -1258,6 +2689,10 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			ReturnType: signatureReturnType(
+				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
+			ParamTypes: signatureParamTypes(
+				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
 		}
 
 	case "class_name":
@@ -1300,11 +2735,27 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "interface_name":
+		interfaces := []string{}
+		if parentNode := c.Node.Parent(); parentNode != nil {
+			for i := uint(0); i < parentNode.ChildCount(); i++ {
+				child := parentNode.Child(i)
+				if child.KindId() != kindBaseClause {
+					continue
+				}
+				for j := uint(0); j < child.ChildCount(); j++ {
+					nameNode := child.Child(j)
+					if !nameNode.IsNamed() {
+						continue
+					}
+					interfaces = append(interfaces, resolveQualifiedName(nodeText(nameNode, doc.Content), nsInfo))
+				}
+			}
+		}
 		return &Symbol{
 			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindInterface,
 			ParentName: "",
-			Interfaces: []string{},
+			Interfaces: interfaces,
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
 		}
@@ -1331,7 +2782,17 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 
 	case "method_name":
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
+		if className == "" {
+			// Methods inside anonymous classes have no stable owner class.
+			return nil
+		}
 		fullName := className + "::" + content
+
+		returnType := signatureReturnType(
+			enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className)
+		if returnType.IsUnknown() && content == "__construct" && className != "" {
+			returnType = Type{Union: []Conjunct{{Members: []NamedType{{Name: className}}}}}
+		}
 
 		return &Symbol{
 			Name:       fullName,
@@ -1340,10 +2801,16 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			ReturnType: returnType,
+			ParamTypes: signatureParamTypes(
+				enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className),
 		}
 
 	case "property_name":
 		className := findEnclosingClassName(&c.Node, doc, nsInfo)
+		if className == "" {
+			return nil
+		}
 		fullName := className + "::" + content
 
 		return &Symbol{
@@ -1353,12 +2820,54 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
+			DeclaredType: signatureDeclaredType(
+				enclosingDeclaration(&c.Node, "property_declaration", "property_promotion_parameter"),
+				doc, nsInfo, className),
+		}
+
+	case "function_use_clause_name":
+		clause := enclosingDeclaration(&c.Node, "namespace_use_clause")
+		if clause == nil || useClauseEffectiveImportType(clause, doc.Content) != "function" {
+			return nil
+		}
+		imported := useClauseImportedNameNode(clause)
+		if imported == nil || imported.Id() != c.Node.Id() {
+			return nil
+		}
+		target := resolveFunctionImportUsageName(clause, imported, doc, nsInfo)
+		if target == "" {
+			return nil
+		}
+		return &Symbol{
+			Name:       target,
+			Kind:       SymbolKindUsage,
+			ParentName: "",
+			Interfaces: []string{},
+			Range:      makeRangeFromNode(c.Node),
+			FilePath:   doc.Path,
 		}
 
 	case "usage":
 		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
 		if p := c.Node.Parent(); p != nil {
 			switch p.Kind() {
+			case "function_call_expression":
+				// Bare unqualified function calls resolve through `use function`
+				// aliases first, then the enclosing namespace. Explicit alias
+				// call tokens are not usage edits: renaming the imported function
+				// updates its use clause while the alias token itself stays.
+				// Qualified call names keep the generic qualified-name
+				// resolution and qualification style above.
+				if c.Node.Kind() == "name" {
+					fnNode := p.ChildByFieldName("function")
+					if fnNode != nil && fnNode.Id() == c.Node.Id() {
+						resolved := resolveFunctionCallUsageName(content, nsInfo, localNS)
+						if resolved == "" {
+							return nil
+						}
+						name = resolved
+					}
+				}
 			case "member_call_expression", "nullsafe_member_call_expression":
 				// For $this->method() and $this?->method(), the class is known — store with full context.
 				// For $obj->method() where $obj type is unknown, store bare method name.
@@ -1372,7 +2881,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 				} else {
 					name = content
 				}
-			case "member_access_expression":
+			case "member_access_expression", "nullsafe_member_access_expression":
 				name = strings.TrimPrefix(content, "$")
 			case "scoped_call_expression":
 				// The query captures both the class (scope field) and the method (name field).
@@ -1414,17 +2923,25 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 		}
 
 	case "const_usage":
+		// Class constants: the class/qualifier is the first named child of
+		// class_constant_access_expression; the grammar has no "class" field.
+		if strings.EqualFold(content, "class") {
+			// Foo::class is a magic class-name constant, not a declared member.
+			return nil
+		}
 		className := ""
-		if p := c.Node.Parent(); p != nil {
-			if p.Kind() == "class_constant_access_expression" {
-				classNode := p.ChildByFieldName("class")
-				if classNode != nil {
-					className = resolveQualifiedNameWithNamespace(nodeText(classNode, doc.Content), nsInfo, localNS)
+		if p := c.Node.Parent(); p != nil && p.Kind() == "class_constant_access_expression" {
+			for i := uint(0); i < p.NamedChildCount(); i++ {
+				ch := p.NamedChild(i)
+				if ch == nil || ch.Id() == c.Node.Id() {
+					continue
 				}
+				className = resolveQualifiedNameWithNamespace(nodeText(ch, doc.Content), nsInfo, localNS)
+				break
 			}
 		}
 		if className == "" {
-			className = resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
+			return nil
 		}
 		return &Symbol{
 			Name:       className + "::" + content,
@@ -1456,7 +2973,53 @@ func resolveQualifiedName(name string, nsInfo *NamespaceInfo) string {
 	return resolveQualifiedNameWithNamespace(name, nsInfo, "")
 }
 
+// resolveFunctionCallUsageName resolves a bare function-call token to the
+// declaration it targets. `use function` aliases are matched case-insensitively
+// (PHP function names are case-insensitive) before falling back to the
+// enclosing namespace. Explicit aliases return "" so the alias call token is
+// not recorded as a renameable usage; the import clause token is recorded
+// separately and keeps the alias binding valid across a rename.
+func resolveFunctionCallUsageName(raw string, nsInfo *NamespaceInfo, localNS string) string {
+	name := stripNamespaceTrivia(raw)
+	if name == "" {
+		return ""
+	}
+	if nsInfo != nil && nsInfo.FunctionAliases != nil {
+		if target, ok := nsInfo.FunctionAliases[name]; ok {
+			if nsInfo.explicitFunctionAliases[name] {
+				return ""
+			}
+			if resolved := canonicalNamespaceText(target); resolved != "" {
+				return resolved
+			}
+		}
+		for alias, target := range nsInfo.FunctionAliases {
+			if !strings.EqualFold(alias, name) {
+				continue
+			}
+			if nsInfo.explicitFunctionAliases[alias] {
+				return ""
+			}
+			if resolved := canonicalNamespaceText(target); resolved != "" {
+				return resolved
+			}
+		}
+	}
+	namespace := localNS
+	if namespace == "" && nsInfo != nil {
+		namespace = nsInfo.Namespace
+	}
+	if namespace != "" {
+		return namespace + "\\" + name
+	}
+	return name
+}
+
 func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, namespace string) string {
+	name = stripNamespaceTrivia(name)
+	if name == "" {
+		return ""
+	}
 	if strings.Contains(name, "\\") {
 		return name
 	}
@@ -1476,6 +3039,66 @@ func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, names
 	return name
 }
 
+// namespaceRangeEntry records one named namespace definition's byte range.
+// Entries are kept sorted outer-to-inner so a containment scan reproduces the
+// ancestor walk order without touching parent links per capture.
+type namespaceRangeEntry struct {
+	start uint
+	end   uint
+	name  string
+}
+
+type namespaceRangeIndex []namespaceRangeEntry
+
+// buildNamespaceRangeIndex converts the namespace_control captures collected
+// during the query walk into a bounded per-document lookup. Unnamed (global)
+// namespace definitions are omitted: they never contribute a name segment.
+func buildNamespaceRangeIndex(namespaceDefs []treesitter.Node, content []byte) namespaceRangeIndex {
+	index := make(namespaceRangeIndex, 0, len(namespaceDefs))
+	for i := range namespaceDefs {
+		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		name := canonicalNamespaceText(nodeText(nameNode, content))
+		if name == "" {
+			continue
+		}
+		r := namespaceDefs[i].Range()
+		index = append(index, namespaceRangeEntry{
+			start: r.StartByte,
+			end:   r.EndByte,
+			name:  name,
+		})
+	}
+	sort.Slice(index, func(i, j int) bool {
+		if index[i].start != index[j].start {
+			return index[i].start < index[j].start
+		}
+		return index[i].end > index[j].end
+	})
+	return index
+}
+
+// enclosing returns the concatenated outer-to-inner namespace of every
+// containing definition, matching enclosingNamespace's ancestor walk.
+func (index namespaceRangeIndex) enclosing(node *treesitter.Node) string {
+	if node == nil || len(index) == 0 {
+		return ""
+	}
+	r := node.Range()
+	var parts []string
+	for i := range index {
+		if index[i].start <= r.StartByte && r.EndByte <= index[i].end {
+			parts = append(parts, index[i].name)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\\")
+}
+
 func enclosingNamespace(node *treesitter.Node, doc *Document) string {
 	if node == nil || doc == nil || len(doc.Content) == 0 {
 		return ""
@@ -1490,7 +3113,7 @@ func enclosingNamespace(node *treesitter.Node, doc *Document) string {
 		if nameNode == nil {
 			continue
 		}
-		name := strings.TrimSpace(strings.TrimPrefix(nodeText(nameNode, doc.Content), "\\"))
+		name := canonicalNamespaceText(nodeText(nameNode, doc.Content))
 		if name == "" {
 			continue
 		}
@@ -1512,6 +3135,10 @@ func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *Namesp
 	parent := node.Parent()
 	for parent != nil {
 		kindID := parent.KindId()
+		if parent.Kind() == "anonymous_class" {
+			// Do not attribute anonymous-class members or $this to an outer class.
+			return ""
+		}
 		if kindID == kindClassDeclaration || kindID == kindInterfaceDeclaration || kindID == kindTraitDeclaration || kindID == kindEnumDeclaration {
 			for i := uint(0); i < parent.ChildCount(); i++ {
 				child := parent.Child(i)
@@ -1543,6 +3170,46 @@ func makeRangeFromNode(node treesitter.Node) Range {
 	}
 }
 
+// useDeclarationLeadingName returns the name node stating what a
+// namespace_use_declaration imports, together with whether it is the base
+// prefix of a group use. `use function` and `use const` declarations import
+// symbols rather than namespaces and return nil.
+func useDeclarationLeadingName(n *treesitter.Node) (*treesitter.Node, bool) {
+	if n == nil {
+		return nil, false
+	}
+	for i := uint(0); i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if c == nil {
+			continue
+		}
+		switch c.Kind() {
+		case "function", "const":
+			// Group `use function` / `use const` declarations import symbols
+			// rather than namespaces, even when the keyword precedes the
+			// qualifier: `use function App\Old\{foo};`.
+			return nil, false
+		case "qualified_name", "namespace_name":
+			return c, true
+		case "namespace_use_clause":
+			for j := uint(0); j < c.ChildCount(); j++ {
+				cc := c.Child(j)
+				if cc == nil {
+					continue
+				}
+				switch cc.Kind() {
+				case "function", "const":
+					return nil, false
+				case "qualified_name", "namespace_name", "name":
+					return cc, false
+				}
+			}
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
 func FindUseStatementsByNamespace(content []byte, namespace string) [][2]int {
 	namespace = strings.TrimPrefix(strings.TrimSpace(namespace), "\\")
 	if len(content) == 0 || namespace == "" {
@@ -1567,19 +3234,20 @@ func FindUseStatementsByNamespace(content []byte, namespace string) [][2]int {
 			return
 		}
 		if n.Kind() == "namespace_use_declaration" {
-			// Get full text of use declaration
-			r := n.Range()
-			useText := string(content[r.StartByte:r.EndByte])
-
-			// Check if use statement starts with specified namespace
+			// Check if the imported name lives under the specified namespace.
 			// Supported formats:
 			// use App\OldNamespace\ClassName;
 			// use App\OldNamespace\{Class1, Class2};
 			// use App\OldNamespace\ClassName as Alias;
-
-			if strings.HasPrefix(useText, "use "+namespace+"\\") ||
-				strings.HasPrefix(useText, "use "+namespace+"\\{") {
-				out = append(out, [2]int{int(r.StartByte), int(r.EndByte)}) //nolint:gosec // tree-sitter node positions are non-negative
+			// Comments and whitespace between name segments are ignored so the
+			// canonical name decides the match, while the range stays the whole
+			// raw declaration span.
+			if nameNode, groupBase := useDeclarationLeadingName(n); nameNode != nil {
+				canonical := canonicalNamespaceText(nodeText(nameNode, content))
+				if strings.HasPrefix(canonical, namespace+"\\") || (groupBase && canonical == namespace) {
+					r := n.Range()
+					out = append(out, [2]int{int(r.StartByte), int(r.EndByte)}) //nolint:gosec // tree-sitter node positions are non-negative
+				}
 			}
 		}
 		for i := uint(0); i < n.ChildCount(); i++ {
