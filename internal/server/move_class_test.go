@@ -537,6 +537,21 @@ class TestClass
 	}
 }
 
+func TestFR6MoveClassHelpersUseUTF16Positions(t *testing.T) {
+	src := []byte("<?php\n// привет class Foo {}\n")
+	edits := []protocol.TextEdit{{
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 1, Character: 16},
+			End:   protocol.Position{Line: 1, Character: 19},
+		},
+		NewText: "Bar",
+	}}
+	assertMoveClassEditsNonOverlapping(t, "unicode.php", src, edits)
+	if got := string(applyMoveClassTextEditsDescending(t, "unicode.php", src, edits)); got != "<?php\n// привет class Bar {}\n" {
+		t.Fatalf("UTF-16 helper application = %q", got)
+	}
+}
+
 // moveClassTextEditsForPath extracts all TextEdits targeting path from a workspace edit.
 func moveClassTextEditsForPath(t *testing.T, wsEdit *protocol.WorkspaceEdit, path string) []protocol.TextEdit {
 	t.Helper()
@@ -579,8 +594,8 @@ func assertMoveClassEditsNonOverlapping(t *testing.T, path string, src []byte, e
 	}
 	spans := make([]span, 0, len(edits))
 	for _, e := range edits {
-		start := util.PointToOffset(src, int(e.Range.Start.Line), int(e.Range.Start.Character))
-		end := util.PointToOffset(src, int(e.Range.End.Line), int(e.Range.End.Character))
+		start := util.LSPToOffset(src, int(e.Range.Start.Line), int(e.Range.Start.Character))
+		end := util.LSPToOffset(src, int(e.Range.End.Line), int(e.Range.End.Character))
 		if start < 0 || end < 0 || start > end || end > len(src) {
 			t.Fatalf("%s: invalid edit range %+v", path, e)
 		}
@@ -609,8 +624,8 @@ func applyMoveClassTextEditsDescending(t *testing.T, path string, src []byte, ed
 	}
 	offs := make([]offEdit, 0, len(edits))
 	for _, e := range edits {
-		start := util.PointToOffset(src, int(e.Range.Start.Line), int(e.Range.Start.Character))
-		end := util.PointToOffset(src, int(e.Range.End.Line), int(e.Range.End.Character))
+		start := util.LSPToOffset(src, int(e.Range.Start.Line), int(e.Range.Start.Character))
+		end := util.LSPToOffset(src, int(e.Range.End.Line), int(e.Range.End.Character))
 		if start < 0 || end < 0 || start > end || end > len(src) {
 			t.Fatalf("%s: invalid edit range %+v", path, e)
 		}
