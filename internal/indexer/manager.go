@@ -220,62 +220,84 @@ func (m *Manager) GetIndexerForFile(filePath string) *Indexer {
 		return m.sharedIndexer
 	}
 
-	for root, idx := range m.indexers {
-		rel, err := filepath.Rel(root, filePath)
-		if err == nil && !strings.HasPrefix(rel, "..") {
+	if idx, ok := m.indexerForFileLocked(filePath); ok {
+		return idx
+	}
+	if mappedPath := m.mapWorktreePath(filePath); mappedPath != "" {
+		if idx, ok := m.indexerForFileLocked(mappedPath); ok {
 			return idx
 		}
 	}
-
-	mappedPath := m.mapWorktreePath(filePath)
-	if mappedPath != "" {
-		for root, idx := range m.indexers {
-			rel, err := filepath.Rel(root, mappedPath)
-			if err == nil && !strings.HasPrefix(rel, "..") {
-				return idx
-			}
-		}
-	}
-
 	return nil
 }
 
-// GetRootForFile returns the workspace root that contains filePath, or empty string if none.
+func (m *Manager) indexerForFileLocked(filePath string) (*Indexer, bool) {
+	roots := make([]string, 0, len(m.indexers))
+	for root := range m.indexers {
+		roots = append(roots, root)
+	}
+	root := mostSpecificRootForFile(roots, filePath)
+	if root == "" {
+		return nil, false
+	}
+	for candidate, idx := range m.indexers {
+		if filepath.Clean(candidate) == root {
+			return idx, true
+		}
+	}
+	return nil, false
+}
+
+func mostSpecificRootForFile(roots []string, filePath string) string {
+	if len(roots) == 0 || strings.TrimSpace(filePath) == "" {
+		return ""
+	}
+	cleanedFile := filepath.Clean(filePath)
+	best := ""
+	bestLen := -1
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		cleanedRoot := filepath.Clean(root)
+		rel, err := filepath.Rel(cleanedRoot, cleanedFile)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		if len(cleanedRoot) > bestLen || (len(cleanedRoot) == bestLen && cleanedRoot < best) {
+			best = cleanedRoot
+			bestLen = len(cleanedRoot)
+		}
+	}
+	return best
+}
+
+// GetRootForFile returns the most specific normalized workspace root that contains filePath, or empty string if none.
 func (m *Manager) GetRootForFile(filePath string) string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	if m.sharedIndexer != nil {
 		roots := m.sharedIndexer.WorkspaceRoots()
-		for _, root := range roots {
-			rel, err := filepath.Rel(root, filePath)
-			if err == nil && !strings.HasPrefix(rel, "..") {
-				return root
-			}
+		if root := mostSpecificRootForFile(roots, filePath); root != "" {
+			return root
 		}
 		if len(roots) > 0 {
-			return roots[0]
+			return filepath.Clean(roots[0])
 		}
 		return ""
 	}
 
+	roots := make([]string, 0, len(m.indexers))
 	for root := range m.indexers {
-		rel, err := filepath.Rel(root, filePath)
-		if err == nil && !strings.HasPrefix(rel, "..") {
-			return root
-		}
+		roots = append(roots, root)
 	}
-
-	mappedPath := m.mapWorktreePath(filePath)
-	if mappedPath != "" {
-		for root := range m.indexers {
-			rel, err := filepath.Rel(root, mappedPath)
-			if err == nil && !strings.HasPrefix(rel, "..") {
-				return root
-			}
-		}
+	if root := mostSpecificRootForFile(roots, filePath); root != "" {
+		return root
 	}
-
+	if mappedPath := m.mapWorktreePath(filePath); mappedPath != "" {
+		return mostSpecificRootForFile(roots, mappedPath)
+	}
 	return ""
 }
 
