@@ -1,6 +1,11 @@
 package analysis
 
-import "sort"
+import (
+	"sort"
+	"strings"
+
+	treesitter "github.com/tree-sitter/go-tree-sitter"
+)
 
 // dependencyRecorder implements the full ResolutionLookup contract while
 // recording every name a resolution pass consults. It never resolves anything
@@ -94,11 +99,52 @@ func ResolveLocalUsageTypesWithDeps(doc *Document, symbols []Symbol) ([]Symbol, 
 // It deliberately over-approximates.
 func CollectTypeDependencies(doc *Document, symbols []Symbol) []string {
 	_, deps := ResolveLocalUsageTypesWithDeps(doc, symbols)
+	if doc != nil && doc.Tree != nil {
+		contexts := phpDocNamespaceContextsFromDoc(doc)
+		seen := make(map[string]struct{}, len(deps))
+		for _, dep := range deps {
+			seen[dep] = struct{}{}
+		}
+		var walk func(*treesitter.Node)
+		walk = func(n *treesitter.Node) {
+			if n == nil {
+				return
+			}
+			if n.Kind() == "function_call_expression" {
+				if fn := n.ChildByFieldName("function"); fn != nil {
+					switch fn.Kind() {
+					case "name", "qualified_name", "relative_name":
+						callInfo := phpDocNamespaceContextAt(contexts, int(fn.Range().StartByte)) //nolint:gosec // tree-sitter positions are non-negative
+						for _, candidate := range FunctionCallCandidates(callInfo, nodeText(fn, doc.Content)) {
+							seen[candidate] = struct{}{}
+						}
+					}
+				}
+			}
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				walk(n.NamedChild(i))
+			}
+		}
+		walk(doc.Tree.RootNode())
+		deps = deps[:0]
+		for dep := range seen {
+			deps = append(deps, dep)
+		}
+		sort.Strings(deps)
+	}
 	return deps
 }
 
 func collectTypeDependencies(r *localResolver, recorderDeps map[string]struct{}, symbols []Symbol) []string {
 	seen := make(map[string]struct{})
+	// Usage symbols already carry the canonical lexical name selected during
+	// extraction. Keep those names as dependencies too, notably for qualified
+	// function calls whose return type does not require a lookup during Pass 2.
+	for _, symbol := range symbols {
+		if symbol.Kind == SymbolKindUsage && symbol.Name != "" && !strings.HasPrefix(symbol.Name, "$") {
+			seen[symbol.Name] = struct{}{}
+		}
+	}
 	if r != nil {
 		for name := range r.deps {
 			seen[name] = struct{}{}

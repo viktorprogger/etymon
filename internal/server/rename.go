@@ -478,6 +478,10 @@ func (s *Server) buildRenameWorkspaceEdit(
 			// same-named function call, `use function` import, or `use const`
 			// import must not be rewritten by a class-like rename.
 			skipReference = true
+		case analysis.ReferenceContextComment:
+			// PHPDoc references are edited only through the kind-aware
+			// supplemental scanner below, never as raw comment tokens.
+			skipReference = true
 		}
 		if strings.Contains(oldText, "\\") {
 			replacement = newFullName

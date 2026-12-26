@@ -301,6 +301,28 @@ func bindingsKey(bindings TemplateBindings) string {
 // mergeTemplateBindings unions two binding maps. Derived (call or ancestor)
 // bindings take precedence over base (receiver) bindings, but a derived
 // unknown placeholder never erases a known base binding.
+// mergeMethodCallTemplateBindings drops receiver bindings for template names
+// shadowed by the method's own declaration before merging call bindings. A
+// method-level template must never inherit the identically named receiver
+// binding when it is unbound.
+func mergeMethodCallTemplateBindings(base TemplateBindings, methodTemplates TemplateParams, derived TemplateBindings) TemplateBindings {
+	if len(methodTemplates) == 0 {
+		return mergeTemplateBindings(base, derived)
+	}
+	filteredBase := make(TemplateBindings, len(base))
+	shadowed := make(map[string]bool, len(methodTemplates))
+	for _, template := range methodTemplates {
+		shadowed[template.Name] = true
+	}
+	for name, value := range base {
+		if shadowed[name] {
+			continue
+		}
+		filteredBase[name] = value
+	}
+	return mergeTemplateBindings(filteredBase, derived)
+}
+
 func mergeTemplateBindings(base, derived TemplateBindings) TemplateBindings {
 	if len(derived) == 0 {
 		return base

@@ -384,7 +384,7 @@ func (s *Server) handleMemberRename(ctx *glsp.Context, idx *indexer.Indexer, sym
 					text:  functionTokenReplacement(rawText, newFullName, newShortName),
 				})
 			}
-			for _, edit := range analysis.FindPhpDocEditsForFunction(content, symbol.Name, newFullName) {
+			for _, edit := range analysis.FindPhpDocEditsForFunctionWithLookup(content, symbol.Name, newFullName, idx.FunctionExists) {
 				r := conv.offsetRange(path, edit.Start, edit.End)
 				occurrences = append(occurrences, renameOccurrence{
 					path:  path,
@@ -455,11 +455,17 @@ func functionTokenReplacement(oldText, newFullName, newShortName string) string 
 	if !strings.Contains(oldText, "\\") {
 		return newShortName
 	}
-	full := strings.TrimPrefix(newFullName, "\\")
+	// Preserve the qualification written at the call site. Only the final
+	// segment is renamed; aliases and relative prefixes must not be expanded.
+	prefix := oldText[:strings.LastIndex(oldText, "\\")+1]
 	if strings.HasPrefix(oldText, "\\") {
-		return "\\" + full
+		full := strings.TrimPrefix(newFullName, "\\")
+		if i := strings.LastIndex(full, "\\"); i >= 0 {
+			return "\\" + full[:i+1] + newShortName
+		}
+		return "\\" + newShortName
 	}
-	return full
+	return prefix + newShortName
 }
 
 // variableAtPosition returns the variable name and range under the cursor.

@@ -38,6 +38,7 @@ type SnapshotLookup struct {
 	methodsByClass    map[string][]SymbolInfo
 	propertiesByClass map[string][]SymbolInfo
 	functionReturns   map[string]SymbolInfo
+	functions         map[string]bool
 	inheritance       map[string][]string
 	implementations   map[string][]string
 	traitUses         map[string][]string
@@ -78,6 +79,7 @@ func NewSnapshotLookup(s *Storage) (*SnapshotLookup, error) {
 		methodsByClass:    make(map[string][]SymbolInfo),
 		propertiesByClass: make(map[string][]SymbolInfo),
 		functionReturns:   make(map[string]SymbolInfo),
+		functions:         make(map[string]bool),
 		inheritance:       make(map[string][]string),
 		implementations:   make(map[string][]string),
 		traitUses:         make(map[string][]string),
@@ -176,10 +178,11 @@ func (l *SnapshotLookup) loadSymbols(tx *sql.Tx) error {
 				l.propertiesByClass[class] = append(l.propertiesByClass[class], info)
 			}
 		case string(analysis.SymbolKindFunction):
+			key := strings.ToLower(normalizeSymbolReference(info.Name))
+			l.functions[key] = true
 			if info.ReturnType == "" {
 				continue
 			}
-			key := strings.ToLower(info.Name)
 			// The SQL query has no ORDER BY; lowest id is the stable
 			// tie-break consistent with table/index order.
 			if prev, ok := l.functionReturns[key]; !ok || info.ID < prev.ID {
@@ -303,6 +306,12 @@ func (l *SnapshotLookup) PropertyType(class, property string) (analysis.Type, bo
 		return analysis.Type{}, false
 	}
 	return analysis.ParseCanonicalType(info.DeclaredType), true
+}
+
+// FunctionExists reports whether a function declaration exists, regardless of
+// whether it has a declared return type.
+func (l *SnapshotLookup) FunctionExists(function string) bool {
+	return l.functions[strings.ToLower(normalizeSymbolReference(function))]
 }
 
 // FunctionReturnType returns the declared return type of a function.

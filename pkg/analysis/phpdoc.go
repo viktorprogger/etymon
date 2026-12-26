@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"bytes"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -55,10 +56,6 @@ func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
 		return "", false
 	})
 
-	if len(edits) == 0 {
-		return nil
-	}
-
 	byteToLineCol := func(off int) (int, int) {
 		before := content[:off]
 		line := bytes.Count(before, []byte("\n"))
@@ -70,6 +67,34 @@ func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
 	}
 
 	symbols := make([]Symbol, 0, len(edits))
+	seen := make(map[string]int)
+	addSymbol := func(start, end int, name string, candidates []string) {
+		name = strings.TrimPrefix(strings.TrimSpace(name), "\\")
+		if name == "" || phpBuiltinTypes[strings.ToLower(name)] {
+			return
+		}
+		key := fmt.Sprintf("%d:%d:%s", start, end, name)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		sl, sc := byteToLineCol(start)
+		el, ec := byteToLineCol(end)
+		symbol := Symbol{
+			Name: name,
+			Kind: SymbolKindUsage,
+			Range: Range{
+				StartByte:  uint32(start), //nolint:gosec // phpdoc edit positions are non-negative
+				EndByte:    uint32(end),   //nolint:gosec // phpdoc edit positions are non-negative
+				StartPoint: Point{Row: sl, Column: sc},
+				EndPoint:   Point{Row: el, Column: ec},
+			},
+		}
+		if len(candidates) > 0 {
+			symbol.FunctionCandidates = append([]string(nil), candidates...)
+		}
+		seen[key] = len(symbols)
+		symbols = append(symbols, symbol)
+	}
 	for _, e := range edits {
 		tok := string(content[e.Start:e.End])
 		name := strings.TrimPrefix(tok, "\\")
@@ -82,26 +107,100 @@ func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
 				continue // not resolvable — skip
 			}
 		}
+		addSymbol(e.Start, e.End, name, nil)
+	}
 
-		name = strings.TrimPrefix(strings.TrimSpace(name), "\\")
-		if name == "" || phpBuiltinTypes[strings.ToLower(name)] {
-			continue
+	// Function references in @see/@uses/@link are indexed as usages too so
+	// block-only PHPDoc files participate in reference lookup and rename.
+	contexts := phpDocNamespaceContextsFromDoc(doc)
+	idx := 0
+	for {
+		start, end, ok := nextDocBlock(content, idx)
+		if !ok {
+			break
 		}
-
-		sl, sc := byteToLineCol(e.Start)
-		el, ec := byteToLineCol(e.End)
-		symbols = append(symbols, Symbol{
-			Name: name,
-			Kind: SymbolKindUsage,
-			Range: Range{
-				StartByte:  uint32(e.Start), //nolint:gosec // phpdoc edit positions are non-negative
-				EndByte:    uint32(e.End),   //nolint:gosec // phpdoc edit positions are non-negative
-				StartPoint: Point{Row: sl, Column: sc},
-				EndPoint:   Point{Row: el, Column: ec},
-			},
+		block := content[start:end]
+		blockInfo := phpDocNamespaceContextAt(contexts, start)
+		blockEdits := findPhpDocFunctionRefEditsInBlock(block, func(tok string, _ bool) (string, bool) {
+			return tok, true
 		})
+		for _, e := range blockEdits {
+			absStart, absEnd := start+e.Start, start+e.End
+			tok := string(content[absStart:absEnd])
+			followedByCall := absEnd+1 < len(content) && content[absEnd] == '(' && content[absEnd+1] == ')'
+			candidates := phpDocFunctionUsageCandidates(tok, followedByCall, blockInfo)
+			if len(candidates) == 0 {
+				continue
+			}
+			addSymbol(absStart, absEnd, candidates[0], candidates)
+		}
+		idx = end
+	}
+	if len(symbols) == 0 {
+		return nil
 	}
 	return symbols
+}
+
+func phpDocFunctionUsageCandidates(tok string, followedByCall bool, info *NamespaceInfo) []string {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return nil
+	}
+	if !strings.Contains(tok, "\\") && !followedByCall && !hasPhpDocFunctionAlias(info, tok) {
+		return nil
+	}
+	return FunctionCallCandidates(info, tok)
+}
+
+// ResolvePhpDocFunctionUsageSymbols drops or selects PHPDoc function-link
+// candidates using indexed declaration existence, matching FR-2's
+// namespace-first/global-second function policy.
+func ResolvePhpDocFunctionUsageSymbols(symbols []Symbol, lookup TypeLookup) []Symbol {
+	if lookup == nil {
+		return symbols
+	}
+	declarationLookup, hasDeclarationLookup := lookup.(FunctionDeclarationLookup)
+	out := make([]Symbol, 0, len(symbols))
+	for _, symbol := range symbols {
+		if len(symbol.FunctionCandidates) == 0 {
+			out = append(out, symbol)
+			continue
+		}
+		chosen := ""
+		for _, candidate := range symbol.FunctionCandidates {
+			if hasDeclarationLookup {
+				if declarationLookup.FunctionExists(candidate) {
+					chosen = candidate
+					break
+				}
+				continue
+			}
+			if _, ok := lookup.FunctionReturnType(candidate); ok {
+				chosen = candidate
+				break
+			}
+		}
+		if chosen == "" {
+			continue
+		}
+		symbol.Name = chosen
+		symbol.FunctionCandidates = nil
+		out = append(out, symbol)
+	}
+	return out
+}
+
+func hasPhpDocFunctionAlias(info *NamespaceInfo, tok string) bool {
+	if info == nil {
+		return false
+	}
+	for alias := range info.FunctionAliases {
+		if strings.EqualFold(alias, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 type PhpDocEdit struct {
@@ -327,23 +426,20 @@ func FindPhpDocEditsForSymbol(content []byte, oldFullName, newFullName string) [
 // @template bounds are deliberately excluded so renaming a function never
 // rewrites a same-named class type.
 func FindPhpDocEditsForFunction(content []byte, oldFullName, newFullName string) []PhpDocEdit {
+	return FindPhpDocEditsForFunctionWithLookup(content, oldFullName, newFullName, nil)
+}
+
+// FindPhpDocEditsForFunctionWithLookup is FindPhpDocEditsForFunction with an
+// optional declaration-existence predicate for namespace-first/global-second
+// function-link candidates.
+func FindPhpDocEditsForFunctionWithLookup(content []byte, oldFullName, newFullName string, exists func(string) bool) []PhpDocEdit {
 	oldFullName = strings.TrimPrefix(strings.TrimSpace(oldFullName), "\\")
 	newFullName = strings.TrimPrefix(strings.TrimSpace(newFullName), "\\")
 	if len(content) == 0 || oldFullName == "" || newFullName == "" {
 		return nil
 	}
 
-	info := ExtractNamespaceAndAliases(content)
-	fileNS := ""
-	aliases := map[string]string{}
-	if info != nil {
-		fileNS = strings.Trim(strings.TrimSpace(info.Namespace), "\\")
-		for k, v := range info.FunctionAliases {
-			aliases[k] = strings.TrimPrefix(strings.TrimSpace(v), "\\")
-		}
-	}
-
-	replaceToken := newPhpDocSymbolTokenReplacer(fileNS, aliases, oldFullName, newFullName)
+	contexts := phpDocNamespaceContextsFromContent(content)
 	out := make([]PhpDocEdit, 0, 8)
 	idx := 0
 	for {
@@ -352,12 +448,67 @@ func FindPhpDocEditsForFunction(content []byte, oldFullName, newFullName string)
 			break
 		}
 		block := content[start:end]
+		info := phpDocNamespaceContextAt(contexts, start)
+		replaceToken := newPhpDocFunctionTokenReplacer(info, oldFullName, newFullName, exists)
 		for _, e := range findPhpDocFunctionRefEditsInBlock(block, replaceToken) {
 			out = append(out, PhpDocEdit{Start: start + e.Start, End: start + e.End, Text: e.Text})
 		}
 		idx = end
 	}
 	return out
+}
+
+func newPhpDocFunctionTokenReplacer(info *NamespaceInfo, oldFullName, newFullName string, exists func(string) bool) func(string, bool) (string, bool) {
+	newShort := newFullName
+	if i := strings.LastIndex(newFullName, "\\"); i >= 0 {
+		newShort = newFullName[i+1:]
+	}
+	return func(tok string, followedByCall bool) (string, bool) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return "", false
+		}
+		if !strings.Contains(tok, "\\") {
+			if !followedByCall {
+				return "", false
+			}
+			if info != nil {
+				for alias := range info.explicitFunctionAliases {
+					if strings.EqualFold(alias, tok) {
+						return "", false
+					}
+				}
+			}
+		}
+		candidates := FunctionCallCandidates(info, tok)
+		matched := false
+		if exists != nil {
+			for _, candidate := range candidates {
+				if !exists(candidate) {
+					continue
+				}
+				matched = strings.EqualFold(candidate, oldFullName)
+				break
+			}
+		} else if len(candidates) > 0 && strings.EqualFold(candidates[0], oldFullName) {
+			matched = true
+		}
+		if !matched {
+			return "", false
+		}
+		if strings.Contains(tok, "\\") {
+			prefix := tok[:strings.LastIndex(tok, "\\")+1]
+			replacement := prefix + newShort
+			if replacement == tok {
+				return "", false
+			}
+			return replacement, true
+		}
+		if tok == newShort {
+			return "", false
+		}
+		return newShort, true
+	}
 }
 
 func newPhpDocSymbolTokenReplacer(fileNS string, aliases map[string]string, oldFullName, newFullName string) func(string) (string, bool) {
@@ -595,7 +746,7 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 	}
 	inner := block[innerStart:innerEnd]
 
-	scanTypePart := func(typePart []byte, baseOffset int) []localEdit {
+	scanTypePart := func(typePart []byte, baseOffset int, skipFunctionLinks bool) []localEdit {
 		isIdentChar := func(c byte) bool {
 			if c >= 'a' && c <= 'z' {
 				return true
@@ -623,6 +774,10 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 				j++
 			}
 			if j <= i {
+				continue
+			}
+			if skipFunctionLinks && j+1 < len(typePart) && typePart[j] == '(' && typePart[j+1] == ')' {
+				i = j - 1
 				continue
 			}
 			tok := string(typePart[i:j])
@@ -679,7 +834,7 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 			if len(payload) == 0 {
 				continue
 			}
-			out = append(out, scanTypePart(payload, baseOffset+k)...)
+			out = append(out, scanTypePart(payload, baseOffset+k, true)...)
 			i = end
 		}
 		return out
@@ -695,7 +850,7 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 		if !ok || typeEnd <= typeStart {
 			continue
 		}
-		out = append(out, scanTypePart(block[typeStart:typeEnd], typeStart)...)
+		out = append(out, scanTypePart(block[typeStart:typeEnd], typeStart, false)...)
 	}
 
 	// Inline tags like {@see Foo} or {@uses Foo}.
@@ -737,7 +892,7 @@ var phpDocInlineFunctionLinkTags = map[string]bool{
 // a PHPDoc block: block @see/@uses/@link reference tokens and inline
 // {@see}/{@uses}/{@link} payloads. Class type annotations are never scanned so
 // a function rename cannot rewrite a same-named class type.
-func findPhpDocFunctionRefEditsInBlock(block []byte, replaceToken func(string) (string, bool)) []localEdit {
+func findPhpDocFunctionRefEditsInBlock(block []byte, replaceToken func(string, bool) (string, bool)) []localEdit {
 	if len(block) < 5 {
 		return nil
 	}
@@ -783,7 +938,7 @@ func findPhpDocFunctionRefEditsInBlock(block []byte, replaceToken func(string) (
 	return out
 }
 
-func scanPhpDocInlineFunctionRefs(line []byte, baseOffset int, replaceToken func(string) (string, bool)) []localEdit {
+func scanPhpDocInlineFunctionRefs(line []byte, baseOffset int, replaceToken func(string, bool) (string, bool)) []localEdit {
 	out := make([]localEdit, 0, 2)
 	for i := 0; i+2 < len(line); i++ {
 		if line[i] != '{' || line[i+1] != '@' {
@@ -834,7 +989,7 @@ func phpDocFirstReferenceToken(part []byte, base int) ([]byte, int) {
 	return part[:end], base
 }
 
-func scanPhpDocFunctionRefToken(part []byte, baseOffset int, replaceToken func(string) (string, bool)) []localEdit {
+func scanPhpDocFunctionRefToken(part []byte, baseOffset int, replaceToken func(string, bool) (string, bool)) []localEdit {
 	isIdentChar := func(c byte) bool {
 		if c >= 'a' && c <= 'z' {
 			return true
@@ -878,7 +1033,8 @@ func scanPhpDocFunctionRefToken(part []byte, baseOffset int, replaceToken func(s
 			skip = true
 		}
 		if !skip {
-			if repl, ok := replaceToken(tok); ok {
+			followedByCall := j+1 < len(part) && part[j] == '(' && part[j+1] == ')'
+			if repl, ok := replaceToken(tok, followedByCall); ok {
 				edits = append(edits, localEdit{Start: baseOffset + i, End: baseOffset + j, Text: repl})
 			}
 		}

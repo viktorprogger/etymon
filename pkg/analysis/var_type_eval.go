@@ -277,10 +277,16 @@ func (r *localResolver) namespaceAlias(name string) (string, bool) {
 	if r.ns == nil || name == "" {
 		return "", false
 	}
-	if target, ok := r.ns.Aliases[name]; ok && strings.TrimSpace(target) != "" {
+	aliases := r.ns.ClassAliases
+	// Preserve compatibility with legacy NamespaceInfo values that only set
+	// Aliases.
+	if aliases == nil {
+		aliases = r.ns.Aliases
+	}
+	if target, ok := aliases[name]; ok && strings.TrimSpace(target) != "" {
 		return canonicalNamespaceText(target), true
 	}
-	for alias, target := range r.ns.Aliases {
+	for alias, target := range aliases {
 		if strings.EqualFold(alias, name) && strings.TrimSpace(target) != "" {
 			return canonicalNamespaceText(target), true
 		}
@@ -345,6 +351,13 @@ func (r *localResolver) functionAlias(name string) (string, bool) {
 	return "", false
 }
 
+// FunctionCallCandidates returns ordered fully-qualified candidates for a
+// function call. It is shared by extraction, dependency collection, and Pass 2.
+func FunctionCallCandidates(info *NamespaceInfo, raw string) []string {
+	r := &localResolver{ns: info}
+	return r.functionCallCandidates(raw)
+}
+
 // functionCallCandidates returns the fully qualified candidates a function
 // call may resolve to, in PHP lookup order. Only `use function` aliases apply;
 // an unqualified name falls back to the global function after the current
@@ -372,7 +385,7 @@ func (r *localResolver) functionCallCandidates(raw string) []string {
 	if idx := strings.Index(name, "\\"); idx >= 0 {
 		first := name[:idx]
 		suffix := name[idx:]
-		if alias, ok := r.functionAlias(first); ok {
+		if alias, ok := r.namespaceAlias(first); ok {
 			return []string{alias + suffix}
 		}
 		if ns := r.currentNamespace(); ns != "" {

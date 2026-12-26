@@ -1372,6 +1372,8 @@ func (i *Indexer) resolveFileUsagesWithWriter(filePath string, content []byte, h
 		phpdocSymbols = analysis.ExtractPhpDocUsageSymbols(doc)
 	}
 	symbols = analysis.ResolveUsageTypesWithNamespaceInfo(doc, symbols, lookup, cachedNamespaceInfo)
+	symbols = analysis.ResolveFunctionCallUsages(doc, symbols, lookup, cachedNamespaceInfo)
+	phpdocSymbols = analysis.ResolvePhpDocFunctionUsageSymbols(phpdocSymbols, lookup)
 	allSymbols := make([]analysis.Symbol, 0, len(symbols)+len(phpdocSymbols))
 	allSymbols = append(allSymbols, symbols...)
 	for _, s := range phpdocSymbols {
@@ -1614,6 +1616,14 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 	flushBatch()
 	if err := i.storage.CreateIndexes(); err != nil {
 		logger.Warn("failed to recreate indexes", "error", err)
+	}
+	if len(files) > 0 {
+		lookup := store.NewLookup(i.storage)
+		for _, filePath := range files {
+			if err := i.resolveFileUsages(filePath, nil, false, lookup); err != nil {
+				logger.Error("failed to resolve usages after full reindex", "path", filePath, "error", err)
+			}
+		}
 	}
 
 	select {

@@ -93,6 +93,67 @@ func TestIndexFormatVersionMismatch_RecreatesDatabase(t *testing.T) {
 	}
 }
 
+func TestIndexFormatVersion31_RecreatesPersistedSemanticRows(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_version31_semantic_rows.db")
+	const oldIndexFormatVersion = 31
+	const plannedIndexFormatVersion = 32
+
+	storage, err := NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to create old-format storage: %v", err)
+	}
+
+	oldSymbols := []analysis.Symbol{
+		{
+			Name:     "LegacyClass",
+			Kind:     analysis.SymbolKindClass,
+			FilePath: "/legacy/declaration.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 0, Column: 0}, EndPoint: analysis.Point{Row: 5, Column: 0}},
+		},
+		{
+			Name:     "LegacyClass::legacyMethod",
+			Kind:     analysis.SymbolKindUsage,
+			FilePath: "/legacy/usage.php",
+			Range:    analysis.Range{StartPoint: analysis.Point{Row: 1, Column: 2}, EndPoint: analysis.Point{Row: 1, Column: 15}},
+		},
+	}
+	if err := storage.IndexSymbols(oldSymbols); err != nil {
+		_ = storage.Close()
+		t.Fatalf("Failed to index old semantic rows: %v", err)
+	}
+	if _, err := storage.DB().Exec("PRAGMA user_version = 31"); err != nil {
+		_ = storage.Close()
+		t.Fatalf("Failed to mark database as old format %d: %v", oldIndexFormatVersion, err)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatalf("Failed to close old-format storage: %v", err)
+	}
+
+	storage, err = NewStorage(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to reopen old-format storage: %v", err)
+	}
+	defer storage.Close()
+
+	for _, table := range []string{"symbols", "usages"} {
+		var count int
+		if err := storage.DB().QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+			t.Fatalf("Failed to count rows in %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Errorf("Expected old semantic rows in %s to be discarded, got %d", table, count)
+		}
+	}
+
+	var gotVersion int
+	if err := storage.DB().QueryRow("PRAGMA user_version").Scan(&gotVersion); err != nil {
+		t.Fatalf("Failed to read user_version: %v", err)
+	}
+	if gotVersion != plannedIndexFormatVersion {
+		t.Fatalf("Expected user_version %d after recreating format %d, got %d", plannedIndexFormatVersion, oldIndexFormatVersion, gotVersion)
+	}
+}
+
 func TestIndexFormatVersionMismatch_LegacySchemaRecreatedBeforeInit(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test_legacy_v7.db")
 

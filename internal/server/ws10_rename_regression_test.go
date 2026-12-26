@@ -119,7 +119,7 @@ function renamed(): void {}
 namespace App;
 function caller(): void {
     \App\renamed();
-    App\renamed();
+    App\helper();
     renamed();
 }
 `

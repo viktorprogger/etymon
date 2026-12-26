@@ -163,7 +163,11 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 			if sig, ok := r.methods[strings.ToLower(named.Name+"::"+method)]; ok {
 				bindings := r.ownerScopedReceiverBindings(named.Name, named.Args, sig.Class)
 				callTemplates := append(append(TemplateParams{}, r.templateParamsOf(sig.Class)...), sig.Params...)
-				bindings = mergeTemplateBindings(bindings, bindCallTemplates(callTemplates, r.paramTypesOf(sig.Class+"::"+method), args))
+				methodTemplates := r.templateParamsOf(sig.Class + "::" + method)
+				if len(methodTemplates) == 0 {
+					methodTemplates = sig.Params
+				}
+				bindings = mergeMethodCallTemplateBindings(bindings, methodTemplates, bindCallTemplates(callTemplates, r.paramTypesOf(sig.Class+"::"+method), args))
 				out = unionTypes(out, r.resolveMarkers(sig.Return.Substitute(bindings), sig.Class))
 				continue
 			}
@@ -179,13 +183,16 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 						source = r.genericCallSource(named.Name, method, owner)
 					}
 					bindings = r.ownerScopedReceiverBindings(named.Name, named.Args, source)
-					callTemplates := append(append(TemplateParams{}, r.templateParamsOf(source)...), r.templateParamsOf(source+"::"+method)...)
-					bindings = mergeTemplateBindings(bindings, bindCallTemplates(callTemplates, r.paramTypesOf(source+"::"+method), args))
+					methodTemplates := r.templateParamsOf(source + "::" + method)
+					callTemplates := append(append(TemplateParams{}, r.templateParamsOf(source)...), methodTemplates...)
+					bindings = mergeMethodCallTemplateBindings(bindings, methodTemplates, bindCallTemplates(callTemplates, r.paramTypesOf(source+"::"+method), args))
 					if !strings.EqualFold(source, owner) {
 						if sourceType, ok := r.methodReturn(source, method); ok {
 							typ = sourceType
 						}
 					}
+				} else {
+					bindings = r.seedUnknownTemplateParams(bindings, named.Name, named.Name+"::"+method)
 				}
 				out = unionTypes(out, typ.Substitute(bindings))
 			}
@@ -210,17 +217,21 @@ func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
 			}
 			if typ, owner, ok := r.localProperty(named.Name, prop); ok {
 				bindings := r.ownerScopedReceiverBindings(named.Name, named.Args, owner)
+				bindings = r.seedUnknownTemplateParams(bindings, owner)
 				out = unionTypes(out, r.resolveMarkers(typ.Substitute(bindings), owner))
 				continue
 			}
 			if typ, ok := r.propertyType(named.Name, prop); ok {
-				bindings := r.ownerScopedReceiverBindings(named.Name, named.Args, r.propertyOwner(named.Name, prop))
+				owner := r.propertyOwner(named.Name, prop)
+				bindings := r.ownerScopedReceiverBindings(named.Name, named.Args, owner)
+				bindings = r.seedUnknownTemplateParams(bindings, named.Name, owner)
 				out = unionTypes(out, typ.Substitute(bindings))
 				continue
 			}
 			if owner := r.traitPropertyOwner(named.Name, prop); owner != "" {
 				if typ, ok := r.propertyType(owner, prop); ok {
 					bindings := r.ownerScopedReceiverBindings(named.Name, named.Args, owner)
+					bindings = r.seedUnknownTemplateParams(bindings, owner)
 					out = unionTypes(out, typ.Substitute(bindings))
 				}
 			}
@@ -242,10 +253,45 @@ func (r *localResolver) ownerScopedReceiverBindings(receiver string, args []Type
 	if receiver == "" {
 		return nil
 	}
-	if owner == "" || strings.EqualFold(receiver, owner) {
+	if owner == "" {
+		// Unknown ownership cannot safely reuse receiver template bindings.
+		return nil
+	}
+	if strings.EqualFold(receiver, owner) {
 		return r.receiverBindings(receiver, args)
 	}
 	return r.ancestorBindings(receiver, args, owner)
+}
+
+// seedUnknownTemplateParams makes every declared template parameter of the
+// supplied declarations explicitly unknown unless already bound, so unresolved
+// template names never survive substitution as literal class identifiers.
+func (r *localResolver) seedUnknownTemplateParams(bindings TemplateBindings, classes ...string) TemplateBindings {
+	var out TemplateBindings
+	for name, value := range bindings {
+		if out == nil {
+			out = make(TemplateBindings, len(bindings))
+		}
+		out[name] = value
+	}
+	for _, class := range classes {
+		if strings.TrimSpace(class) == "" {
+			continue
+		}
+		for _, param := range r.templateParamsOf(class) {
+			if param.Name == "" {
+				continue
+			}
+			if _, ok := out[param.Name]; ok {
+				continue
+			}
+			if out == nil {
+				out = make(TemplateBindings)
+			}
+			out[param.Name] = Type{}
+		}
+	}
+	return out
 }
 
 func (r *localResolver) scopedCallType(n *treesitter.Node) Type {

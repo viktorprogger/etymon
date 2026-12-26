@@ -111,6 +111,13 @@ func (i *Indexer) FindSymbolByName(symbolName string) (*store.SymbolInfo, error)
 	return i.storage.FindSymbolByName(symbolName)
 }
 
+// FunctionExists reports whether a function declaration is indexed, regardless
+// of whether it has an explicit return type.
+func (i *Indexer) FunctionExists(function string) bool {
+	ok, err := i.storage.FunctionExists(function)
+	return err == nil && ok
+}
+
 func (i *Indexer) GetSymbolAtPosition(filePath string, line, column int) (*store.SymbolInfo, error) {
 	symbol, err := i.GetSymbolAtExactPosition(filePath, line, column)
 	if err == nil {

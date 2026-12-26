@@ -13,6 +13,12 @@ type TypeLookup interface {
 	HasProperty(class, property string) bool
 }
 
+// FunctionDeclarationLookup is an optional existence-only capability for
+// lookups backed by indexed function declarations.
+type FunctionDeclarationLookup interface {
+	FunctionExists(function string) bool
+}
+
 // TraitConsumerLookup is an optional extension implemented by lookups that can
 // report the transitive consumers of a trait through trait-use edges (both
 // classes and traits, including nested trait composition). The resolver uses

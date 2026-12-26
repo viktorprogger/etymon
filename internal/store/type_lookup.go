@@ -59,6 +59,15 @@ func (l *Lookup) PropertyType(class, property string) (analysis.Type, bool) {
 	return analysis.ParseCanonicalType(text), true
 }
 
+func (l *Lookup) FunctionExists(function string) bool {
+	ok, err := l.storage.FunctionExists(function)
+	if err != nil {
+		logger.Error("function existence lookup failed; degrading to unresolved", "function", function, "error", err)
+		return false
+	}
+	return ok
+}
+
 func (l *Lookup) FunctionReturnType(function string) (analysis.Type, bool) {
 	text, ok, err := l.storage.FunctionReturnType(function)
 	if err != nil {
@@ -1132,6 +1141,21 @@ func (s *Storage) PropertyType(class, property string) (string, bool, error) {
 		return "", false, err
 	}
 	return info.DeclaredType, true, nil
+}
+
+// FunctionExists reports whether a function declaration exists, regardless of
+// whether it has a declared return type. PHP function names are case-insensitive.
+func (s *Storage) FunctionExists(function string) (bool, error) {
+	function = normalizeSymbolReference(function)
+	var exists int
+	err := s.db.QueryRow(
+		`SELECT 1 FROM symbols WHERE kind = 'function' AND lower(name) = lower(?) LIMIT 1`,
+		function,
+	).Scan(&exists)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil && exists == 1, err
 }
 
 // FunctionReturnType returns the canonical return type of a function. PHP

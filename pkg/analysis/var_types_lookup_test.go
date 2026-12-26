@@ -295,16 +295,21 @@ function run(Holder $holder) {
 }
 
 func TestResolveUsageTypesReceiverTemplateArguments(t *testing.T) {
-	lookup := &fakeLookup{
-		methods: map[string]Type{
-			"app\\collection::first": ParseCanonicalType("T"),
-			"app\\foo::m":            namedClassType("void"),
+	lookup := &tplResolutionLookup{
+		fakeLookup: &fakeLookup{
+			methods: map[string]Type{
+				"app\\collection::first": ParseCanonicalType("T"),
+				"app\\foo::m":            namedClassType("void"),
+			},
+			templates: map[string]TemplateParams{
+				"app\\collection": {{Name: "T"}},
+			},
+			ancestors: map[string][]string{
+				"app\\collection": {"App\\Collection", "App\\Traversable"},
+			},
 		},
-		templates: map[string]TemplateParams{
-			"app\\collection": {{Name: "T"}},
-		},
-		ancestors: map[string][]string{
-			"app\\collection": {"App\\Collection", "App\\Traversable"},
+		methodOwners: map[string]tplMethodOwner{
+			"app\\collection::first": {owner: "App\\Collection", declared: "first"},
 		},
 	}
 
