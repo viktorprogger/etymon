@@ -62,6 +62,10 @@ func (s *Server) HandleDidSave(ctx *glsp.Context, params *protocol.DidSaveTextDo
 		return nil
 	}
 
+	if content, ok := s.docMgr.Get(params.TextDocument.URI); ok {
+		s.handleDidSaveDiagnostics(ctx, params.TextDocument.URI, filePath, content)
+	}
+
 	s.changeThrottle.Add(filePath)
 	return nil
 }

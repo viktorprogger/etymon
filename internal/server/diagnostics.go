@@ -98,6 +98,13 @@ func (d *documentDiagnostics) update(uri protocol.DocumentUri, path string, vers
 	return true
 }
 
+func (d *documentDiagnostics) get(uri protocol.DocumentUri) (openDocumentDiagnostics, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	info, ok := d.open[uri]
+	return info, ok
+}
+
 func (d *documentDiagnostics) remove(uri protocol.DocumentUri) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -156,6 +163,18 @@ func (s *Server) handleDidChangeDiagnostics(ctx *glsp.Context, uri protocol.Docu
 		return
 	}
 	s.publishDocumentTypeDiagnostics(ctx, uri, diagnosticVersion(version), content)
+}
+
+func (s *Server) handleDidSaveDiagnostics(ctx *glsp.Context, uri protocol.DocumentUri, path string, content []byte) {
+	tracker := s.diagnosticsTracker()
+	if tracker == nil || !tracker.update(uri, path, -1) {
+		return
+	}
+	info, ok := tracker.get(uri)
+	if !ok {
+		return
+	}
+	s.publishDocumentDiagnostics(ctx, uri, openDocumentVersionPointer(info), typeComplexityDiagnostics(content))
 }
 
 // handleDidCloseDiagnostics drops open-document tracking and clears diagnostics
