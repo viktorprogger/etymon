@@ -42,6 +42,10 @@ type invalidator struct {
 	// so requests can recognize in-flight pre-change reverse edges even after
 	// reconciliation removed them from the index.
 	activeDeps map[string]map[string]struct{}
+	// activeDeclared retains pre-change declaration names for a running
+	// invalidation so consumers depending on a removed/renamed declaration
+	// still wait through the post-reconcile cascade window.
+	activeDeclared map[string]map[string]struct{}
 
 	// readerFor resolves the read surface for a file. Production returns the
 	// server's indexer; tests replace it with a failing fake.
@@ -53,12 +57,13 @@ type invalidator struct {
 
 func newInvalidator(server *Server) *invalidator {
 	inv := &invalidator{
-		server:     server,
-		enabled:    os.Getenv("PHP_LSP_INCREMENTAL_INVALIDATION") != "0",
-		generation: make(map[string]uint64),
-		lastRun:    make(map[string]uint64),
-		priority:   make(map[string]struct{}),
-		activeDeps: make(map[string]map[string]struct{}),
+		server:         server,
+		enabled:        os.Getenv("PHP_LSP_INCREMENTAL_INVALIDATION") != "0",
+		generation:     make(map[string]uint64),
+		lastRun:        make(map[string]uint64),
+		priority:       make(map[string]struct{}),
+		activeDeps:     make(map[string]map[string]struct{}),
+		activeDeclared: make(map[string]map[string]struct{}),
 	}
 	inv.readerFor = func(filePath string) invalidationReader {
 		idx := inv.indexerForFile(filePath)
@@ -310,6 +315,13 @@ func (inv *invalidator) activeDeclaredNames(filePath string) map[string]struct{}
 			}
 		}
 	}
+	inv.mu.Lock()
+	if saved := inv.activeDeclared[filePath]; len(saved) > 0 {
+		for name := range saved {
+			declared[name] = struct{}{}
+		}
+	}
+	inv.mu.Unlock()
 	if idx := inv.indexerForFile(filePath); idx != nil {
 		if symbols, err := idx.FindSymbolsByFile(filePath); err == nil {
 			for _, sym := range symbols {
@@ -433,6 +445,22 @@ func (inv *invalidator) run(filePath string) {
 	// file (functions, methods, properties), so it supplies the complete owner
 	// set even when FindSymbolsByFile only carries class-like declarations.
 	oldDeclOwners := declarationOwnersFromFingerprint(oldRelations)
+	preDeclared := make(map[string]struct{})
+	for _, sym := range oldSymbols {
+		normalized := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(sym.Name), "\\"))
+		if normalized != "" {
+			preDeclared[normalized] = struct{}{}
+		}
+	}
+	for _, name := range oldDeclOwners {
+		normalized := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "\\"))
+		if normalized != "" {
+			preDeclared[normalized] = struct{}{}
+		}
+	}
+	inv.mu.Lock()
+	inv.activeDeclared[filePath] = preDeclared
+	inv.mu.Unlock()
 	oldOwners := dedupeStrings(append(symbolOwnerClasses(oldSymbols), oldDeclOwners...))
 
 	// Dependents are captured before the file's rows are replaced: a deleted
@@ -503,6 +531,7 @@ func (inv *invalidator) finish(filePath string, gen uint64) {
 		delete(inv.lastRun, filePath)
 		delete(inv.priority, filePath)
 		delete(inv.activeDeps, filePath)
+		delete(inv.activeDeclared, filePath)
 	}
 }
 

@@ -255,66 +255,77 @@ func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
 		return
 	}
 	for {
-		targets := make(map[string]struct{})
-		add := func(path string) {
-			if path != "" {
-				targets[path] = struct{}{}
-			}
-		}
-		var activeOwners []string
-		var baseDeps []string
-		for _, path := range basePaths {
-			add(path)
-			if idx := s.GetIndexerForFile(path); idx != nil {
-				if symbols, err := idx.FindSymbolsByFile(path); err == nil {
-					names := make([]string, 0, len(symbols))
-					for _, sym := range symbols {
-						if sym.Name != "" {
-							names = append(names, sym.Name)
-						}
-					}
-					names = append(names, symbolOwnerClasses(symbols)...)
-					names = dedupeStrings(names)
-					activeOwners = append(activeOwners, names...)
-					if deps, err := idx.FilesDependingOnAny(names); err == nil {
-						for _, dep := range deps {
-							add(dep)
-						}
-					}
-				}
-				if deps, err := idx.FileDependencies(path); err == nil {
-					baseDeps = append(baseDeps, deps...)
-				}
-			}
-		}
-		if len(owners) > 0 {
-			for _, path := range basePaths {
-				if idx := s.GetIndexerForFile(path); idx != nil {
-					if deps, err := idx.FilesDependingOnAny(owners); err == nil {
-						for _, dep := range deps {
-							add(dep)
-						}
-					}
-				}
-			}
-		}
-		if s.invalidator != nil {
-			for _, path := range s.invalidator.activePathsDependingOn(activeOwners) {
-				add(path)
-			}
-			for _, path := range s.invalidator.activePathsDeclaringAny(baseDeps) {
-				add(path)
-			}
-		}
-		paths := make([]string, 0, len(targets))
-		for path := range targets {
-			paths = append(paths, path)
+		paths := s.relevantQueueTargets(basePaths, owners)
+		if len(paths) == 0 {
+			return
 		}
 		s.reindexQueue.WaitFor(paths)
-		if !s.reindexQueue.AnyInflight(paths) {
+		// Recompute after waiting: reconciling a requested file can change its
+		// dependencies or submit cascades that must also finish before return.
+		next := s.relevantQueueTargets(basePaths, owners)
+		if len(next) == 0 || !s.reindexQueue.AnyInflight(next) {
 			return
 		}
 	}
+}
+
+func (s *Server) relevantQueueTargets(basePaths, owners []string) []string {
+	targets := make(map[string]struct{})
+	add := func(path string) {
+		if path != "" {
+			targets[path] = struct{}{}
+		}
+	}
+	var activeOwners []string
+	var baseDeps []string
+	for _, path := range basePaths {
+		add(path)
+		if idx := s.GetIndexerForFile(path); idx != nil {
+			if symbols, err := idx.FindSymbolsByFile(path); err == nil {
+				names := make([]string, 0, len(symbols))
+				for _, sym := range symbols {
+					if sym.Name != "" {
+						names = append(names, sym.Name)
+					}
+				}
+				names = append(names, symbolOwnerClasses(symbols)...)
+				names = dedupeStrings(names)
+				activeOwners = append(activeOwners, names...)
+				if deps, err := idx.FilesDependingOnAny(names); err == nil {
+					for _, dep := range deps {
+						add(dep)
+					}
+				}
+			}
+			if deps, err := idx.FileDependencies(path); err == nil {
+				baseDeps = append(baseDeps, deps...)
+			}
+		}
+	}
+	if len(owners) > 0 {
+		for _, path := range basePaths {
+			if idx := s.GetIndexerForFile(path); idx != nil {
+				if deps, err := idx.FilesDependingOnAny(owners); err == nil {
+					for _, dep := range deps {
+						add(dep)
+					}
+				}
+			}
+		}
+	}
+	if s.invalidator != nil {
+		for _, path := range s.invalidator.activePathsDependingOn(activeOwners) {
+			add(path)
+		}
+		for _, path := range s.invalidator.activePathsDeclaringAny(baseDeps) {
+			add(path)
+		}
+	}
+	paths := make([]string, 0, len(targets))
+	for path := range targets {
+		paths = append(paths, path)
+	}
+	return paths
 }
 
 // waitForDependents blocks until queued reindex work for files depending on

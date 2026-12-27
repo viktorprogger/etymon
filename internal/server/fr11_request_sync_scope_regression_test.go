@@ -80,7 +80,10 @@ func TestFR11ScopedSyncDoesNotWaitUnrelatedActiveInvalidation(t *testing.T) {
 
 func TestFR11ScopedSyncWaitsInFlightDependencyInvalidation(t *testing.T) {
 	fx := ws11StartDependencyFixture(t, ws11UseWithTargetContent)
-	writeFile(t, fx.defPath, "<?php\nnamespace App;\nclass Target { public function other(): void {} }\n")
+	// Remove the dependency declaration so the post-reconcile window has no
+	// current index/pending declaration to match; only the pre-change snapshot
+	// can keep the barrier correct.
+	writeFile(t, fx.defPath, "<?php\nnamespace App;\nclass Other {}\n")
 
 	origReconcile := fx.ts.invalidator.reconcile
 	started := make(chan struct{})
@@ -94,6 +97,7 @@ func TestFR11ScopedSyncWaitsInFlightDependencyInvalidation(t *testing.T) {
 	}()
 	fx.ts.invalidator.reconcile = func(filePath string) {
 		if filepath.Clean(filePath) == filepath.Clean(fx.defPath) {
+			origReconcile(filePath)
 			close(started)
 			<-release
 			return
