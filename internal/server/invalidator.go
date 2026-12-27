@@ -264,6 +264,88 @@ func (inv *invalidator) activePathsDependingOn(owners []string) []string {
 	return out
 }
 
+// activePathsDeclaringAny returns active invalidation paths whose indexed or
+// pending declared names intersect wanted. It preserves barriers for an
+// in-flight dependency edit even when the requested file is a consumer.
+func (inv *invalidator) activePathsDeclaringAny(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	wanted := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		normalized := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "\\"))
+		if normalized != "" {
+			wanted[normalized] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+
+	inv.mu.Lock()
+	paths := make([]string, 0, len(inv.generation))
+	for path := range inv.generation {
+		paths = append(paths, path)
+	}
+	inv.mu.Unlock()
+
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		declared := inv.activeDeclaredNames(path)
+		if len(declared) > 0 && depsMatchOwners(declared, wanted) {
+			out = append(out, path)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (inv *invalidator) activeDeclaredNames(filePath string) map[string]struct{} {
+	declared := make(map[string]struct{})
+	add := func(names []string) {
+		for _, name := range names {
+			normalized := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "\\"))
+			if normalized != "" {
+				declared[normalized] = struct{}{}
+			}
+		}
+	}
+	if idx := inv.indexerForFile(filePath); idx != nil {
+		if symbols, err := idx.FindSymbolsByFile(filePath); err == nil {
+			for _, sym := range symbols {
+				add([]string{sym.Name})
+			}
+		}
+	}
+	if content := inv.pendingContent(filePath); content != nil {
+		if doc, err := analysis.Parse(context.Background(), content, filePath); err == nil {
+			if doc.Tree != nil {
+				defer doc.Tree.Close()
+			}
+			if symbols, err := analysis.ExtractSymbols(doc); err == nil {
+				add(analysis.DeclaredDependencyNames(symbols))
+				for _, sym := range symbols {
+					add([]string{sym.Name})
+				}
+			}
+		}
+	}
+	return declared
+}
+
+func (inv *invalidator) pendingContent(filePath string) []byte {
+	if inv.server != nil && inv.server.docMgr != nil {
+		if text, ok := inv.server.docMgr.Get(util.PathToURI(filePath)); ok {
+			return []byte(text)
+		}
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
 func depsMatchOwners(deps map[string]struct{}, wanted map[string]struct{}) bool {
 	for dep := range deps {
 		if _, ok := wanted[dep]; ok {
@@ -274,18 +356,9 @@ func depsMatchOwners(deps map[string]struct{}, wanted map[string]struct{}) bool 
 }
 
 func (inv *invalidator) pendingContentMatchesOwners(filePath string, wanted map[string]struct{}) bool {
-	var content []byte
-	if inv.server != nil && inv.server.docMgr != nil {
-		if text, ok := inv.server.docMgr.Get(util.PathToURI(filePath)); ok {
-			content = []byte(text)
-		}
-	}
+	content := inv.pendingContent(filePath)
 	if content == nil {
-		data, err := os.ReadFile(filePath)
-		if err != nil {
-			return false
-		}
-		content = data
+		return false
 	}
 	doc, err := analysis.Parse(context.Background(), content, filePath)
 	if err != nil {

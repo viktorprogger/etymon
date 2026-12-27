@@ -262,6 +262,7 @@ func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
 			}
 		}
 		var activeOwners []string
+		var baseDeps []string
 		for _, path := range basePaths {
 			add(path)
 			if idx := s.GetIndexerForFile(path); idx != nil {
@@ -281,6 +282,9 @@ func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
 						}
 					}
 				}
+				if deps, err := idx.FileDependencies(path); err == nil {
+					baseDeps = append(baseDeps, deps...)
+				}
 			}
 		}
 		if len(owners) > 0 {
@@ -296,6 +300,9 @@ func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
 		}
 		if s.invalidator != nil {
 			for _, path := range s.invalidator.activePathsDependingOn(activeOwners) {
+				add(path)
+			}
+			for _, path := range s.invalidator.activePathsDeclaringAny(baseDeps) {
 				add(path)
 			}
 		}
