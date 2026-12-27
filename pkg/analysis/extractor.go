@@ -1363,6 +1363,19 @@ type phpDocNamespaceContext struct {
 	Info  *NamespaceInfo
 }
 
+// NamespaceContext is one byte range with the namespace and imports that apply
+// to it. Consumers such as diagnostics resolve each PHPDoc span against its own
+// enclosing context instead of a merged document-wide map.
+type NamespaceContext = phpDocNamespaceContext
+
+func ExtractNamespaceContexts(content []byte) []NamespaceContext {
+	return phpDocNamespaceContextsFromContent(content)
+}
+
+func NamespaceContextInfoAt(contexts []NamespaceContext, offset int) *NamespaceInfo {
+	return phpDocNamespaceContextAt(contexts, offset)
+}
+
 func newEmptyNamespaceInfo() *NamespaceInfo {
 	return &NamespaceInfo{
 		Aliases:                 make(map[string]string),

@@ -246,9 +246,9 @@ func typeComplexityDiagnostics(content []byte) []protocol.Diagnostic {
 		return nil
 	}
 
-	// Resolve names in the document's namespace and alias context so aliases that
-	// target the same class deduplicate instead of looking like distinct branches.
-	ns := analysis.ExtractNamespaceAndAliases(content)
+	// Resolve each PHPDoc span in the namespace and alias context of its own
+	// enclosing namespace block so aliases never leak across blocks.
+	contexts := analysis.ExtractNamespaceContexts(content)
 
 	diagnostics := make([]protocol.Diagnostic, 0, len(ranges))
 	for _, span := range ranges {
@@ -256,6 +256,7 @@ func typeComplexityDiagnostics(content []byte) []protocol.Diagnostic {
 			continue
 		}
 		typeText := string(content[span.Start:span.End])
+		ns := analysis.NamespaceContextInfoAt(contexts, span.Start)
 		if _, overflowed := analysis.ParseTypeExprStatus(typeText, ns, ""); !overflowed {
 			continue
 		}
