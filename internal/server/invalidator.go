@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/internal/store"
 	"github.com/viktorprogger/php-etymon/internal/util"
+	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
 // invalidationReader is the narrow read surface the invalidator needs from an
@@ -36,6 +38,10 @@ type invalidator struct {
 	generation map[string]uint64
 	lastRun    map[string]uint64
 	priority   map[string]struct{}
+	// activeDeps retains a running invalidation's pre-change dependency names
+	// so requests can recognize in-flight pre-change reverse edges even after
+	// reconciliation removed them from the index.
+	activeDeps map[string]map[string]struct{}
 
 	// readerFor resolves the read surface for a file. Production returns the
 	// server's indexer; tests replace it with a failing fake.
@@ -52,6 +58,7 @@ func newInvalidator(server *Server) *invalidator {
 		generation: make(map[string]uint64),
 		lastRun:    make(map[string]uint64),
 		priority:   make(map[string]struct{}),
+		activeDeps: make(map[string]map[string]struct{}),
 	}
 	inv.readerFor = func(filePath string) invalidationReader {
 		idx := inv.indexerForFile(filePath)
@@ -210,18 +217,96 @@ func (inv *invalidator) Prioritized(paths []string) []string {
 	return out
 }
 
-// activePaths returns paths with queued or running invalidation generations.
-// It lets request synchronization cover pending reverse dependencies whose
-// pre-change graph does not yet contain the new edge.
-func (inv *invalidator) activePaths() []string {
+type fileDependencyReader interface {
+	FileDependencies(filePath string) ([]string, error)
+}
+
+// activePathsDependingOn returns active invalidation paths whose pre-change or
+// current pending content references any of owners. Unrelated invalidations
+// are excluded so requests do not block on them.
+func (inv *invalidator) activePathsDependingOn(owners []string) []string {
+	if len(owners) == 0 {
+		return nil
+	}
+	wanted := make(map[string]struct{}, len(owners))
+	for _, owner := range owners {
+		owner = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(owner), "\\"))
+		if owner != "" {
+			wanted[owner] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+
 	inv.mu.Lock()
-	defer inv.mu.Unlock()
-	out := make([]string, 0, len(inv.generation))
+	paths := make([]string, 0, len(inv.generation))
+	oldDeps := make(map[string]map[string]struct{}, len(inv.activeDeps))
 	for path := range inv.generation {
-		out = append(out, path)
+		paths = append(paths, path)
+		if deps := inv.activeDeps[path]; len(deps) > 0 {
+			copied := make(map[string]struct{}, len(deps))
+			for dep := range deps {
+				copied[dep] = struct{}{}
+			}
+			oldDeps[path] = copied
+		}
+	}
+	inv.mu.Unlock()
+
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if depsMatchOwners(oldDeps[path], wanted) || inv.pendingContentMatchesOwners(path, wanted) {
+			out = append(out, path)
+		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+func depsMatchOwners(deps map[string]struct{}, wanted map[string]struct{}) bool {
+	for dep := range deps {
+		if _, ok := wanted[dep]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (inv *invalidator) pendingContentMatchesOwners(filePath string, wanted map[string]struct{}) bool {
+	var content []byte
+	if inv.server != nil && inv.server.docMgr != nil {
+		if text, ok := inv.server.docMgr.Get(util.PathToURI(filePath)); ok {
+			content = []byte(text)
+		}
+	}
+	if content == nil {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return false
+		}
+		content = data
+	}
+	doc, err := analysis.Parse(context.Background(), content, filePath)
+	if err != nil {
+		return false
+	}
+	if doc.Tree != nil {
+		defer doc.Tree.Close()
+	}
+	symbols, err := analysis.ExtractSymbols(doc)
+	if err != nil {
+		return false
+	}
+	_, deps := analysis.ResolveLocalUsageTypesWithDeps(doc, symbols)
+	depSet := make(map[string]struct{}, len(deps))
+	for _, dep := range deps {
+		normalized := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(dep), "\\"))
+		if normalized != "" {
+			depSet[normalized] = struct{}{}
+		}
+	}
+	return depsMatchOwners(depSet, wanted)
 }
 
 func (inv *invalidator) run(filePath string) {
@@ -243,6 +328,20 @@ func (inv *invalidator) run(filePath string) {
 	reader := inv.readerFor(filePath)
 	if reader == nil {
 		return
+	}
+	if dr, ok := reader.(fileDependencyReader); ok {
+		if deps, err := dr.FileDependencies(filePath); err == nil {
+			depSet := make(map[string]struct{}, len(deps))
+			for _, dep := range deps {
+				normalized := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(dep), "\\"))
+				if normalized != "" {
+					depSet[normalized] = struct{}{}
+				}
+			}
+			inv.mu.Lock()
+			inv.activeDeps[filePath] = depSet
+			inv.mu.Unlock()
+		}
 	}
 
 	// A read error aborts this invalidation run. Treating it as "no old/new
@@ -330,6 +429,7 @@ func (inv *invalidator) finish(filePath string, gen uint64) {
 		delete(inv.generation, filePath)
 		delete(inv.lastRun, filePath)
 		delete(inv.priority, filePath)
+		delete(inv.activeDeps, filePath)
 	}
 }
 

@@ -589,9 +589,20 @@ func (s *passScheduler) markPass2Resolved(task *pass2Task) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if f := s.files[task.file]; f != nil && f.generation == task.generation {
-		f.closedResolved = true
+	f := s.files[task.file]
+	if f == nil || f.generation != task.generation {
+		return
 	}
+	// A stale/revoked attempt may have returned without committing its usage
+	// write (for example after close). Only a live matching claim counts as a
+	// resolved generation; otherwise Stop must invalidate the persisted state.
+	if s.closed && !s.claimPass2Locked(task) {
+		return
+	}
+	if !s.closed && (f.pass2Stale || f.pending != 0) {
+		return
+	}
+	f.closedResolved = true
 }
 
 // completePass2 marks a task generation finished, or aborts an attempt that

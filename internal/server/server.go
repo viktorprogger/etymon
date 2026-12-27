@@ -261,6 +261,7 @@ func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
 				targets[path] = struct{}{}
 			}
 		}
+		var activeOwners []string
 		for _, path := range basePaths {
 			add(path)
 			if idx := s.GetIndexerForFile(path); idx != nil {
@@ -272,7 +273,9 @@ func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
 						}
 					}
 					names = append(names, symbolOwnerClasses(symbols)...)
-					if deps, err := idx.FilesDependingOnAny(dedupeStrings(names)); err == nil {
+					names = dedupeStrings(names)
+					activeOwners = append(activeOwners, names...)
+					if deps, err := idx.FilesDependingOnAny(names); err == nil {
 						for _, dep := range deps {
 							add(dep)
 						}
@@ -292,7 +295,7 @@ func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
 			}
 		}
 		if s.invalidator != nil {
-			for _, path := range s.invalidator.activePaths() {
+			for _, path := range s.invalidator.activePathsDependingOn(activeOwners) {
 				add(path)
 			}
 		}
@@ -327,7 +330,7 @@ func (s *Server) waitForDependents(idx *indexer.Indexer, owners []string) {
 		// Pending/running invalidations cover pre-change reverse edges that
 		// disappeared from the index while their task is still in flight.
 		if s.invalidator != nil {
-			for _, path := range s.invalidator.activePaths() {
+			for _, path := range s.invalidator.activePathsDependingOn(owners) {
 				targets[path] = struct{}{}
 			}
 		}

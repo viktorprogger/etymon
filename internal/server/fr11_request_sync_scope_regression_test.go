@@ -1,6 +1,8 @@
 package server
 
 import (
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,4 +33,47 @@ func TestFR11ScopedSyncDoesNotWaitUnrelatedQueueWork(t *testing.T) {
 		t.Fatal("syncPendingChanges waited for unrelated queued work")
 	}
 	require.True(t, fx.ts.reindexQueue.AnyInflight([]string{"/unrelated/slow.php"}))
+}
+
+func TestFR11ScopedSyncDoesNotWaitUnrelatedActiveInvalidation(t *testing.T) {
+	fx := ws11StartDependencyFixture(t, ws11UseWithTargetContent)
+	unrelated := filepath.Join(filepath.Dir(fx.defPath), "Unrelated.php")
+	writeFile(t, unrelated, "<?php\nnamespace App;\nclass Unrelated {\n    public function go(): void {}\n}\n")
+
+	origReconcile := fx.ts.invalidator.reconcile
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer func() {
+		unblock()
+		fx.ts.reindexQueue.Wait()
+		fx.ts.invalidator.reconcile = origReconcile
+	}()
+	fx.ts.invalidator.reconcile = func(filePath string) {
+		if filepath.Clean(filePath) == filepath.Clean(unrelated) {
+			close(started)
+			<-release
+			return
+		}
+		origReconcile(filePath)
+	}
+	fx.ts.invalidator.Schedule(unrelated, false)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("unrelated invalidation did not start")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		fx.ts.syncPendingChanges(fx.defPath)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("syncPendingChanges waited for unrelated active invalidation")
+	}
+	require.True(t, fx.ts.reindexQueue.AnyInflight([]string{unrelated}))
 }

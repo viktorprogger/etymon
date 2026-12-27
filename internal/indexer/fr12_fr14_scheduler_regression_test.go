@@ -1,7 +1,6 @@
 package indexer
 
 import (
-	"sync"
 	"testing"
 	"time"
 )
@@ -117,8 +116,7 @@ func TestClosedDrainMarksResolvedOnlyAfterCommit(t *testing.T) {
 	s.register("file.php", nil, nil, nil, false)
 	task, _ := s.nextTask()
 	s.close()
-	var once sync.Once
-	committed, err := s.commitPass2(task, func() error { once.Do(func() {}); return nil })
+	committed, err := s.commitPass2(task, func() error { return nil })
 	if err != nil || !committed {
 		t.Fatalf("commitPass2 = (%v, %v), want (true, nil)", committed, err)
 	}
