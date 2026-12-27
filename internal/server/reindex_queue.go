@@ -81,6 +81,20 @@ func (q *reindexQueue) WaitFor(paths []string) {
 	}
 }
 
+// AnyInflight reports whether any of paths currently has queued or running
+// work (including a coalesced rerun). It is used to close the race between a
+// WaitFor snapshot and a cascade submitted immediately afterwards.
+func (q *reindexQueue) AnyInflight(paths []string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, path := range paths {
+		if _, active := q.inflight[path]; active {
+			return true
+		}
+	}
+	return false
+}
+
 // finishLocked removes a completed path and releases its waiters. Callers must hold q.mu.
 func (q *reindexQueue) finishLocked(filePath string) {
 	delete(q.inflight, filePath)

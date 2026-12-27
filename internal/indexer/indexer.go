@@ -728,6 +728,18 @@ func (i *Indexer) Stop() {
 	if err := i.flushBatch(); err != nil {
 		logger.Error("failed to flush final batch", "error", err)
 	}
+	// A file whose Pass 2 never resolved must not remain marked up-to-date:
+	// clear its persisted state so the next start recomputes declarations and
+	// usages instead of trusting an unresolved index.
+	if i.scheduler != nil {
+		if unresolved := i.scheduler.closedUnresolvedFiles(); len(unresolved) > 0 {
+			for _, filePath := range unresolved {
+				if err := i.storage.ClearFile(filePath); err != nil {
+					logger.Warn("failed to invalidate unresolved file on stop", "path", filePath, "error", err)
+				}
+			}
+		}
+	}
 	// Release batch buffer memory
 	i.batchMu.Lock()
 	i.batchFiles = nil
@@ -1958,16 +1970,17 @@ func (i *Indexer) runPass2Task(task *pass2Task) {
 	// superseded while resolving cannot overwrite newer usage rows.
 	baseWrite := writeUsages
 	writeUsages = func(filePath string, symbols []analysis.Symbol) error {
-		if !i.scheduler.claimPass2(task) {
-			return nil
-		}
-		return baseWrite(filePath, symbols)
+		_, err := i.scheduler.commitPass2(task, func() error {
+			return baseWrite(filePath, symbols)
+		})
+		return err
 	}
 
 	var err error
 	for attempt := 1; attempt <= pass2MaxAttempts; attempt++ {
 		err = i.resolveFileUsagesWithWriter(task.file, task.content, task.hasContent, lookup, writeUsages)
 		if err == nil {
+			i.scheduler.markPass2Resolved(task)
 			return
 		}
 		atomic.AddInt64(&i.profileStats.pass2Retries, 1)

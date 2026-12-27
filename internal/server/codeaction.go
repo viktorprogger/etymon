@@ -25,7 +25,7 @@ func (s *Server) HandleCodeAction(ctx *glsp.Context, params *protocol.CodeAction
 		return []protocol.CodeAction{}, nil
 	}
 
-	s.syncPendingChanges()
+	s.syncPendingChanges(filePath)
 
 	// Decode the client position once; commands receive byte positions.
 	line, character := newPositionConverter(s).toBytePosition(filePath, params.Range.Start)

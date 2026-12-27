@@ -210,6 +210,20 @@ func (inv *invalidator) Prioritized(paths []string) []string {
 	return out
 }
 
+// activePaths returns paths with queued or running invalidation generations.
+// It lets request synchronization cover pending reverse dependencies whose
+// pre-change graph does not yet contain the new edge.
+func (inv *invalidator) activePaths() []string {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	out := make([]string, 0, len(inv.generation))
+	for path := range inv.generation {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (inv *invalidator) run(filePath string) {
 	inv.mu.Lock()
 	gen := inv.generation[filePath]

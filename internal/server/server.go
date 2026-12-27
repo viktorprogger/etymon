@@ -233,12 +233,78 @@ func (s *Server) syncPendingChanges(paths ...string) {
 	if s.reindexQueue == nil {
 		return
 	}
-	// Wait for all queued work rather than only the requested paths. Flushing
-	// can create new reverse dependencies that the pre-change graph did not
-	// contain, and an in-flight task for an edge that has since disappeared
-	// from the index must still finish before the request reads the index.
-	// Wait also drains work submitted by cascades while it is blocked.
-	s.reindexQueue.Wait()
+	if len(paths) == 0 {
+		// Global operations (workspace folder changes, commands) still need a
+		// full barrier.
+		s.reindexQueue.Wait()
+		return
+	}
+	// Scoped requests wait for their own paths, their reverse dependents in
+	// the current graph, and pending invalidations (which may introduce a
+	// dependency absent from the pre-change graph), while unrelated queued
+	// work does not block them.
+	s.waitForRelevantQueue(paths, nil)
+}
+
+// waitForRelevantQueue waits for queued work affecting basePaths and owners.
+// It repeats until recomputed targets are no longer in flight so cascades
+// scheduled while waiting are included, without globally draining unrelated
+// queue entries.
+func (s *Server) waitForRelevantQueue(basePaths, owners []string) {
+	if s.reindexQueue == nil {
+		return
+	}
+	for {
+		targets := make(map[string]struct{})
+		add := func(path string) {
+			if path != "" {
+				targets[path] = struct{}{}
+			}
+		}
+		for _, path := range basePaths {
+			add(path)
+			if idx := s.GetIndexerForFile(path); idx != nil {
+				if symbols, err := idx.FindSymbolsByFile(path); err == nil {
+					names := make([]string, 0, len(symbols))
+					for _, sym := range symbols {
+						if sym.Name != "" {
+							names = append(names, sym.Name)
+						}
+					}
+					names = append(names, symbolOwnerClasses(symbols)...)
+					if deps, err := idx.FilesDependingOnAny(dedupeStrings(names)); err == nil {
+						for _, dep := range deps {
+							add(dep)
+						}
+					}
+				}
+			}
+		}
+		if len(owners) > 0 {
+			for _, path := range basePaths {
+				if idx := s.GetIndexerForFile(path); idx != nil {
+					if deps, err := idx.FilesDependingOnAny(owners); err == nil {
+						for _, dep := range deps {
+							add(dep)
+						}
+					}
+				}
+			}
+		}
+		if s.invalidator != nil {
+			for _, path := range s.invalidator.activePaths() {
+				add(path)
+			}
+		}
+		paths := make([]string, 0, len(targets))
+		for path := range targets {
+			paths = append(paths, path)
+		}
+		s.reindexQueue.WaitFor(paths)
+		if !s.reindexQueue.AnyInflight(paths) {
+			return
+		}
+	}
 }
 
 // waitForDependents blocks until queued reindex work for files depending on
@@ -251,7 +317,32 @@ func (s *Server) waitForDependents(idx *indexer.Indexer, owners []string) {
 	if s.reindexQueue == nil || idx == nil || len(owners) == 0 {
 		return
 	}
-	s.reindexQueue.Wait()
+	for {
+		targets := make(map[string]struct{})
+		if deps, err := idx.FilesDependingOnAny(owners); err == nil {
+			for _, dep := range deps {
+				targets[dep] = struct{}{}
+			}
+		}
+		// Pending/running invalidations cover pre-change reverse edges that
+		// disappeared from the index while their task is still in flight.
+		if s.invalidator != nil {
+			for _, path := range s.invalidator.activePaths() {
+				targets[path] = struct{}{}
+			}
+		}
+		paths := make([]string, 0, len(targets))
+		for path := range targets {
+			paths = append(paths, path)
+		}
+		if len(paths) == 0 {
+			return
+		}
+		s.reindexQueue.WaitFor(paths)
+		if !s.reindexQueue.AnyInflight(paths) {
+			return
+		}
+	}
 }
 
 // waitForDependentsOfSymbol waits for dependents of the class owning symbolName.

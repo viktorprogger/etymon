@@ -42,6 +42,10 @@ type filePass struct {
 	// attempt instead of finishing the generation.
 	pass2Stale bool
 	pass2Done  bool
+	// closedResolved records that this generation's Pass 2 was resolved either
+	// before close or by a matching closed-drain task. Close initializes it from
+	// pass2Done so Stop can invalidate persisted state only for unresolved files.
+	closedResolved bool
 	// bulk is captured at registration time from holdPass2, so only files
 	// registered during the initial held Pass 1 are marked bulk.
 	bulk       bool
@@ -534,14 +538,60 @@ func (s *passScheduler) claimPass2(task *pass2Task) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.claimPass2Locked(task)
+}
+
+func (s *passScheduler) claimPass2Locked(task *pass2Task) bool {
+	if task == nil {
+		return false
+	}
 	f := s.files[task.file]
 	if f == nil || f.generation != task.generation {
 		return false
 	}
 	if s.closed {
-		return true
+		// Closed schedulers release waiters by marking files pass2Done, but
+		// still drain matching queued work. A stale attempt must never write,
+		// even after close.
+		return !f.pass2Stale
 	}
 	return !f.pass2Done && !f.pass2Stale && f.pending == 0
+}
+
+// commitPass2 revalidates task ownership and executes commit while holding the
+// scheduler mutex. A superseding registration cannot interleave between the
+// ownership check and the storage commit, so older generations can never
+// overwrite rows written by newer ones.
+func (s *passScheduler) commitPass2(task *pass2Task, commit func() error) (bool, error) {
+	if task == nil || commit == nil {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.claimPass2Locked(task) {
+		return false, nil
+	}
+	if err := commit(); err != nil {
+		return true, err
+	}
+	if f := s.files[task.file]; f != nil && f.generation == task.generation {
+		f.closedResolved = true
+	}
+	return true, nil
+}
+
+// markPass2Resolved records that task's usages were resolved successfully so
+// Stop keeps their persisted file state. It is safe to call for non-closed
+// schedulers and for generations superseded meanwhile.
+func (s *passScheduler) markPass2Resolved(task *pass2Task) {
+	if task == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f := s.files[task.file]; f != nil && f.generation == task.generation {
+		f.closedResolved = true
+	}
 }
 
 // completePass2 marks a task generation finished, or aborts an attempt that
@@ -593,6 +643,10 @@ func (s *passScheduler) sealPass1() {
 	if s.pass1Sealed {
 		return
 	}
+	if s.closed {
+		s.pass1Sealed = true
+		return
+	}
 	s.pass1Sealed = true
 	for len(s.waitingOn) > 0 {
 		var dep string
@@ -624,14 +678,36 @@ func (s *passScheduler) close() {
 	s.closed = true
 	s.pass1Sealed = true
 	for _, f := range s.files {
+		f.closedResolved = f.pass2Done
 		if !f.pass2Done {
 			f.pass2Done = true
 			close(f.done)
 		}
+		// Waiters are released immediately; matching queued tasks may still
+		// drain and write, while stale tasks are rejected by claimPass2.
+		f.pass2InFlight = false
+		f.pass2Queued = false
 	}
+	s.waitingOn = make(map[string]map[string]struct{})
 	s.pending = 0
 	s.updateIdleLocked()
 	s.cond.Broadcast()
+}
+
+// closedUnresolvedFiles returns sorted paths whose generation never completed
+// or drained successfully before/after close. Stop clears their persisted file
+// state so the next start recomputes them instead of trusting unresolved rows.
+func (s *passScheduler) closedUnresolvedFiles() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0)
+	for path, f := range s.files {
+		if !f.closedResolved {
+			out = append(out, path)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // stats returns a snapshot of scheduler counters for profiling.

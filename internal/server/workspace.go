@@ -25,7 +25,16 @@ func (s *Server) HandleWillRenameFiles(ctx *glsp.Context, params *protocol.Renam
 		return &protocol.WorkspaceEdit{}, nil
 	}
 
-	s.syncPendingChanges()
+	renamePaths := make([]string, 0, len(params.Files)*2)
+	for _, fileOp := range params.Files {
+		if oldPath, err := util.URIToPath(fileOp.OldURI); err == nil {
+			renamePaths = append(renamePaths, oldPath)
+		}
+		if newPath, err := util.URIToPath(fileOp.NewURI); err == nil {
+			renamePaths = append(renamePaths, newPath)
+		}
+	}
+	s.syncPendingChanges(renamePaths...)
 
 	var allDocumentChanges []any
 	processedFiles := make(map[string]bool)
