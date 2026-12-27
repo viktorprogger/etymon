@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
 func TestFR11ScopedSyncDoesNotWaitUnrelatedQueueWork(t *testing.T) {
@@ -119,6 +122,64 @@ func TestFR11ScopedSyncWaitsInFlightDependencyInvalidation(t *testing.T) {
 	select {
 	case <-done:
 		t.Fatal("syncPendingChanges returned while dependency invalidation was in flight")
+	case <-time.After(150 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("syncPendingChanges did not return after dependency invalidation finished")
+	}
+}
+
+func TestFR11ScopedSyncRecomputesTargetsAfterRequestedEdit(t *testing.T) {
+	fx := ws11StartDependencyFixture(t, ws11UseWithoutTargetContent)
+	freezeChangeThrottle(fx.ts)
+
+	useURI := util.PathToURI(fx.usePath)
+	require.NoError(t, fx.ts.HandleDidOpen(nil, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        useURI,
+			LanguageID: "php",
+			Version:    1,
+			Text:       ws11UseWithTargetContent,
+		},
+	}))
+
+	origReconcile := fx.ts.invalidator.reconcile
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer func() {
+		unblock()
+		fx.ts.reindexQueue.Wait()
+		fx.ts.invalidator.reconcile = origReconcile
+	}()
+	fx.ts.invalidator.reconcile = func(filePath string) {
+		if filepath.Clean(filePath) == filepath.Clean(fx.defPath) {
+			close(started)
+			<-release
+			return
+		}
+		origReconcile(filePath)
+	}
+	fx.ts.invalidator.Schedule(fx.defPath, false)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dependency invalidation did not start")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		fx.ts.syncPendingChanges(fx.usePath)
+		close(done)
+	}()
+	select {
+	case <-done:
+		unblock()
+		t.Fatal("syncPendingChanges did not recompute dependency targets after requested edit")
 	case <-time.After(150 * time.Millisecond):
 	}
 	unblock()
