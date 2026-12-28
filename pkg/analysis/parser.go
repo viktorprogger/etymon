@@ -96,16 +96,29 @@ const maxTraitAdaptationRecoveryPasses = 16
 // see the recovered members and imports while raw scanners still read the
 // original clause text.
 func recoverTraitAdaptationClassClose(content []byte, tree *treesitter.Tree) *treesitter.Tree {
-	if len(content) == 0 || tree == nil || tree.RootNode() == nil {
+	if len(content) == 0 || tree == nil {
 		return tree
 	}
-	working := append([]byte(nil), content...)
+	root := tree.RootNode()
+	if root == nil || !root.HasError() {
+		// Every repaired artifact originates from a parse error, so a tree
+		// without one never needs the recovery passes or the working copy.
+		return tree
+	}
+	// The working copy is allocated lazily: the first pass scans the original
+	// content and the copy is only made once a sanitize attempt is needed.
+	var working []byte
+	scan := content
 	for pass := 0; pass < maxTraitAdaptationRecoveryPasses; pass++ {
 		ranges := findTraitAdaptationClassCloseRanges(tree.RootNode(), content)
-		ranges = append(ranges, findHiddenClassTraitAdaptationRanges(tree.RootNode(), working)...)
-		groupRanges := findLeadingBackslashGroupUseRanges(tree, working)
+		ranges = append(ranges, findHiddenClassTraitAdaptationRanges(tree.RootNode(), scan)...)
+		groupRanges := findLeadingBackslashGroupUseRanges(tree, scan)
 		if len(ranges) == 0 && len(groupRanges) == 0 {
 			return tree
+		}
+		if working == nil {
+			working = append([]byte(nil), content...)
+			scan = working
 		}
 		seen := map[[2]int]bool{}
 		changed := false
@@ -150,7 +163,7 @@ func findLeadingBackslashGroupUseRanges(tree *treesitter.Tree, content []byte) [
 	if len(content) == 0 || tree == nil || tree.RootNode() == nil {
 		return nil
 	}
-	if !nodeContainsParseError(tree.RootNode()) {
+	if !tree.RootNode().HasError() {
 		return nil
 	}
 	return scanLeadingBackslashGroupUses(content, 0, len(content))
@@ -580,7 +593,7 @@ func traitUseListHasParseError(body *treesitter.Node) bool {
 			return
 		}
 		if kind := n.Kind(); kind == "use_declaration" || kind == "use_list" {
-			if nodeContainsParseError(n) {
+			if n.HasError() {
 				found = true
 			}
 			return
