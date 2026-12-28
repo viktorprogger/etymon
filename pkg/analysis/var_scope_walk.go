@@ -64,7 +64,7 @@ func declaredClassName(n *treesitter.Node, doc *Document, ns *NamespaceInfo) str
 	if nameNode == nil {
 		return ""
 	}
-	return resolveQualifiedName(nodeText(nameNode, doc.Content), ns)
+	return resolveDeclarationNameWithNamespace(nodeText(nameNode, doc.Content), ns, "")
 }
 
 // walkAnonymousClass walks an anonymous class without leaking the enclosing

@@ -2916,7 +2916,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 	switch captureName {
 	case "function_name":
 		return &Symbol{
-			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
+			Name:       resolveDeclarationNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindFunction,
 			ParentName: "",
 			Interfaces: []string{},
@@ -2959,7 +2959,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		}
 
 		return &Symbol{
-			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
+			Name:       resolveDeclarationNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindClass,
 			ParentName: parentName,
 			Interfaces: interfaces,
@@ -2985,7 +2985,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			}
 		}
 		return &Symbol{
-			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
+			Name:       resolveDeclarationNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindInterface,
 			ParentName: "",
 			Interfaces: interfaces,
@@ -2995,7 +2995,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 
 	case "trait_name":
 		return &Symbol{
-			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
+			Name:       resolveDeclarationNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindTrait,
 			ParentName: "",
 			Interfaces: []string{},
@@ -3005,7 +3005,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 
 	case "enum_name":
 		return &Symbol{
-			Name:       resolveQualifiedNameWithNamespace(content, nsInfo, localNS),
+			Name:       resolveDeclarationNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindEnum,
 			ParentName: "",
 			Interfaces: []string{},
@@ -3354,6 +3354,26 @@ func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, names
 	return name
 }
 
+// resolveDeclarationNameWithNamespace qualifies a declaration's own name without
+// consulting class `use` aliases: those affect usage resolution, never the
+// declared symbol's namespace-qualified identity.
+func resolveDeclarationNameWithNamespace(name string, nsInfo *NamespaceInfo, namespace string) string {
+	name = stripNamespaceTrivia(name)
+	if name == "" {
+		return ""
+	}
+	if strings.Contains(name, "\\") {
+		return name
+	}
+	if namespace == "" && nsInfo != nil {
+		namespace = nsInfo.Namespace
+	}
+	if namespace != "" && !strings.HasPrefix(name, "\\") {
+		return namespace + "\\" + name
+	}
+	return name
+}
+
 // namespaceRangeEntry records one named namespace definition's byte range.
 // Entries are kept sorted outer-to-inner so a containment scan reproduces the
 // ancestor walk order without touching parent links per capture.
@@ -3521,7 +3541,7 @@ func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *Namesp
 				child := parent.Child(i)
 				if child.KindId() == kindName {
 					className := nodeText(child, doc.Content)
-					return resolveQualifiedName(className, nsInfo)
+					return resolveDeclarationNameWithNamespace(className, nsInfo, "")
 				}
 			}
 		}
