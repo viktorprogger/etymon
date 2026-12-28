@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	treesitter "github.com/tree-sitter/go-tree-sitter"
@@ -1851,6 +1854,61 @@ type pendingQueryCapture struct {
 	node treesitter.Node
 }
 
+// hasRelativeNamespaceNameSyntax reports whether content lexically contains a
+// PHP relative namespace name: the `namespace` keyword followed by optional
+// whitespace or comments and a backslash. PHP close-tag interpolation (`?>`)
+// can appear inside a relative_name node, so any close-tag sequence is
+// treated conservatively as potential relative-name syntax. It may produce
+// false positives (for example inside strings or comments), which only cost
+// extra tree traversal, but it must not miss any valid parseable relative name.
+func hasRelativeNamespaceNameSyntax(content []byte) bool {
+	if bytes.Contains(content, []byte("?>")) {
+		return true
+	}
+	const keyword = "namespace"
+	if len(content) < len(keyword)+1 {
+		return false
+	}
+	for i := 0; i+len(keyword) <= len(content); i++ {
+		matches := true
+		for j := 0; j < len(keyword); j++ {
+			c := content[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != keyword[j] {
+				matches = false
+				break
+			}
+		}
+		if !matches {
+			continue
+		}
+		next := i + len(keyword)
+		for {
+			before := next
+			next = skipPHPSpaceAndComments(content, next, len(content))
+			for next < len(content) {
+				r, size := utf8.DecodeRune(content[next:])
+				if size == 0 {
+					break
+				}
+				if !unicode.IsSpace(r) && r != '\u200B' && r != '\u2060' && r != '\uFEFF' {
+					break
+				}
+				next += size
+			}
+			if next == before || next >= len(content) {
+				break
+			}
+		}
+		if next < len(content) && content[next] == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
 func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	if err := initQueries(); err != nil {
 		return nil, err
@@ -1870,7 +1928,9 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	var namespaceDefs []treesitter.Node
 	var namespaceUses []treesitter.Node
 	var traitUses []treesitter.Node
-	matches := qc.Matches(cachedQuery, doc.Tree.RootNode(), doc.Content)
+	root := doc.Tree.RootNode()
+	useErrorFallback := root != nil && root.HasError()
+	matches := qc.Matches(cachedQuery, root, doc.Content)
 	captureNames := cachedCaptureNames
 
 	for m := matches.Next(); m != nil; m = matches.Next() {
@@ -1896,13 +1956,14 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		doc.nsInfo = nsInfo
 	})
 	nsIndex := buildNamespaceRangeIndex(namespaceDefs, doc.Content)
+	useIndex := buildNamespaceUseRangeIndex(namespaceUses)
 
 	symbols := make([]Symbol, 0, len(pending))
 	usageSpans := make([]usageSpan, 0)
 	for i := range pending {
 		pc := &pending[i]
 		localNS := nsIndex.enclosing(&pc.node)
-		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, nsInfo, localNS); s != nil {
+		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, nsInfo, localNS, useIndex, useErrorFallback); s != nil {
 			symbols = append(symbols, *s)
 			if s.Kind == SymbolKindUsage {
 				usageSpans = append(usageSpans, usageSpan{
@@ -1916,25 +1977,27 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	// The grammar represents namespace-relative callees as relative_name, while
 	// the shared query intentionally captures only ordinary names. Recover that
 	// call form here so extraction and Pass 2 see the same canonical usage.
-	var recoverCalls func(*treesitter.Node)
-	recoverCalls = func(n *treesitter.Node) {
-		if n == nil {
-			return
-		}
-		if n.Kind() == "function_call_expression" {
-			if fn := n.ChildByFieldName("function"); fn != nil && fn.Kind() == "relative_name" && !usageSpanCovered(usageSpans, int(fn.Range().StartByte), int(fn.Range().EndByte)) {
-				localNS := nsIndex.enclosing(fn)
-				if s := createSymbolFromCapture("usage", treesitter.QueryCapture{Node: *fn}, doc, nsInfo, localNS); s != nil {
-					symbols = append(symbols, *s)
-					usageSpans = append(usageSpans, usageSpan{start: int(s.Range.StartByte), end: int(s.Range.EndByte)})
+	if useErrorFallback || hasRelativeNamespaceNameSyntax(doc.Content) {
+		var recoverCalls func(*treesitter.Node)
+		recoverCalls = func(n *treesitter.Node) {
+			if n == nil {
+				return
+			}
+			if n.Kind() == "function_call_expression" {
+				if fn := n.ChildByFieldName("function"); fn != nil && fn.Kind() == "relative_name" && !usageSpanCovered(usageSpans, int(fn.Range().StartByte), int(fn.Range().EndByte)) {
+					localNS := nsIndex.enclosing(fn)
+					if s := createSymbolFromCapture("usage", treesitter.QueryCapture{Node: *fn}, doc, nsInfo, localNS, useIndex, useErrorFallback); s != nil {
+						symbols = append(symbols, *s)
+						usageSpans = append(usageSpans, usageSpan{start: int(s.Range.StartByte), end: int(s.Range.EndByte)})
+					}
 				}
 			}
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				recoverCalls(n.NamedChild(i))
+			}
 		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
-			recoverCalls(n.NamedChild(i))
-		}
+		recoverCalls(root)
 	}
-	recoverCalls(doc.Tree.RootNode())
 
 	// Trait edges are appended after every query-emitted symbol, in tree
 	// preorder, matching the old separate traversal. Usage rows recovered from
@@ -2823,8 +2886,8 @@ func pointAtByteOffset(content []byte, offset int) (int, int) {
 	return row, col
 }
 
-func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
-	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo, localNS)
+func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string, useIndex namespaceUseRangeIndex, useErrorFallback bool) *Symbol {
+	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo, localNS, useIndex, useErrorFallback)
 	if symbol == nil {
 		return nil
 	}
@@ -2847,7 +2910,7 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 	return symbol
 }
 
-func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string) *Symbol {
+func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string, useIndex namespaceUseRangeIndex, useErrorFallback bool) *Symbol {
 	content := nodeText(&c.Node, doc.Content)
 
 	switch captureName {
@@ -3021,7 +3084,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
 		// Import targets are already declaration-qualified in PHP; they are not
 		// resolved relative to the namespace containing the use statement.
-		if isInsideUseDeclaration(&c.Node) {
+		if useIndex.containsStart(c.Node.StartByte()) || (useErrorFallback && isInsideUseDeclaration(&c.Node)) {
 			name = canonicalNamespaceText(content)
 		}
 		if p := c.Node.Parent(); p != nil {
@@ -3349,6 +3412,68 @@ func (index namespaceRangeIndex) enclosing(node *treesitter.Node) string {
 		return ""
 	}
 	return strings.Join(parts, "\\")
+}
+
+// namespaceUseRangeEntry records one namespace_use_declaration byte range.
+type namespaceUseRangeEntry struct {
+	start uint
+	end   uint
+}
+
+// namespaceUseRangeIndex is a sorted, non-overlapping index of namespace use
+// declaration byte ranges so usage captures can detect use-declaration
+// containment without walking parent links.
+type namespaceUseRangeIndex []namespaceUseRangeEntry
+
+func buildNamespaceUseRangeIndex(namespaceUses []treesitter.Node) namespaceUseRangeIndex {
+	if len(namespaceUses) == 0 {
+		return nil
+	}
+	index := make(namespaceUseRangeIndex, 0, len(namespaceUses))
+	for i := range namespaceUses {
+		r := namespaceUses[i].Range()
+		if r.EndByte <= r.StartByte {
+			continue
+		}
+		index = append(index, namespaceUseRangeEntry{start: r.StartByte, end: r.EndByte})
+	}
+	if len(index) == 0 {
+		return nil
+	}
+	sort.Slice(index, func(i, j int) bool {
+		if index[i].start != index[j].start {
+			return index[i].start < index[j].start
+		}
+		return index[i].end < index[j].end
+	})
+	write := 1
+	for read := 1; read < len(index); read++ {
+		last := &index[write-1]
+		r := index[read]
+		if r.start <= last.end {
+			if r.end > last.end {
+				last.end = r.end
+			}
+			continue
+		}
+		index[write] = r
+		write++
+	}
+	return index[:write]
+}
+
+// containsStart reports whether byte offset falls inside a namespace use
+// declaration's half-open byte range.
+func (index namespaceUseRangeIndex) containsStart(offset uint) bool {
+	if len(index) == 0 {
+		return false
+	}
+	i := sort.Search(len(index), func(i int) bool { return index[i].start > offset })
+	if i == 0 {
+		return false
+	}
+	entry := index[i-1]
+	return offset >= entry.start && offset < entry.end
 }
 
 func enclosingNamespace(node *treesitter.Node, doc *Document) string {

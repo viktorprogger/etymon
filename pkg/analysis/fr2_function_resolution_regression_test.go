@@ -157,6 +157,47 @@ function run(): void { namespace\helper(); }
 	t.Fatalf("namespace-relative call did not produce usage Other\\helper: %+v", symbols)
 }
 
+func TestFR2ExtractsNamespaceRelativeFunctionUsageSyntaxVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		call string
+	}{
+		{"spaces around separator", `namespace \ helper()`},
+		{"mixed case keyword", `NAMEspace\helper()`},
+		{"block comment before separator", "namespace/**/\\helper()"},
+		{"line comment before separator", "namespace//c\n\\helper()"},
+		{"hash comment before separator", "namespace#c\n\\helper()"},
+		{"newline before separator", "namespace\n\\helper()"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := []byte("<?php\nnamespace Other;\nfunction helper(): void {}\nfunction run(): void { " + tt.call + "; }\n")
+			doc, err := Parse(context.Background(), src, "fr2-variants.php")
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			defer doc.Tree.Close()
+			root := doc.Tree.RootNode()
+			if root == nil {
+				t.Fatalf("parsed root node is nil")
+			}
+			if root.HasError() {
+				t.Fatalf("fixture has parse errors: %s", root.ToSexp())
+			}
+			symbols, err := ExtractSymbols(doc)
+			if err != nil {
+				t.Fatalf("extract: %v", err)
+			}
+			for _, symbol := range symbols {
+				if symbol.Kind == SymbolKindUsage && symbol.Name == `Other\helper` {
+					return
+				}
+			}
+			t.Fatalf("variant %q did not produce usage Other\\helper: %+v", tt.call, symbols)
+		})
+	}
+}
+
 func TestFR2DependenciesIncludeBothOrderedFunctionFallbackCandidates(t *testing.T) {
 	src := `<?php
 namespace Other;
