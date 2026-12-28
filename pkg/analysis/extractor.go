@@ -199,14 +199,11 @@ func FindFunctionUseClauseNameRanges(content []byte, fullName string) [][2]int {
 	}
 
 	out := make([][2]int, 0, 4)
-	addClause := func(clause *treesitter.Node, basePrefix, declType string) {
+	addClause := func(clause *treesitter.Node, basePrefix string) {
 		if clause == nil {
 			return
 		}
-		clauseType := useDeclarationImportType(clause, content)
-		if clauseType == "" {
-			clauseType = declType
-		}
+		clauseType := useClauseEffectiveImportType(clause, content)
 		if clauseType != "function" {
 			return
 		}
@@ -251,7 +248,6 @@ func FindFunctionUseClauseNameRanges(content []byte, fullName string) [][2]int {
 			return
 		}
 		if n.Kind() == "namespace_use_declaration" {
-			declType := useDeclarationImportType(n, content)
 			groupBase := ""
 			for i := uint(0); i < n.NamedChildCount(); i++ {
 				c := n.NamedChild(i)
@@ -270,7 +266,7 @@ func FindFunctionUseClauseNameRanges(content []byte, fullName string) [][2]int {
 				}
 				switch child.Kind() {
 				case "namespace_use_clause":
-					addClause(child, "", declType)
+					addClause(child, "")
 				case "namespace_use_group":
 					base := groupBase
 					baseNode := child.ChildByFieldName("prefix")
@@ -299,7 +295,7 @@ func FindFunctionUseClauseNameRanges(content []byte, fullName string) [][2]int {
 						if clause == nil || clause.Kind() != "namespace_use_clause" {
 							continue
 						}
-						addClause(clause, base, declType)
+						addClause(clause, base)
 					}
 				}
 			}
@@ -861,7 +857,7 @@ func CachedNamespaceInfo(doc *Document) *NamespaceInfo {
 
 func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 	if doc == nil {
-		return &NamespaceInfo{Aliases: make(map[string]string), ClassAliases: make(map[string]string), FunctionAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
+		return &NamespaceInfo{Aliases: make(map[string]string), ClassAliases: make(map[string]string), FunctionAliases: make(map[string]string), ConstAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
 	}
 	doc.nsOnce.Do(func() {
 		doc.nsInfo = scanNamespaceInfoFromDoc(doc)
@@ -870,7 +866,7 @@ func buildNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 }
 
 func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
-	info := &NamespaceInfo{Aliases: make(map[string]string), ClassAliases: make(map[string]string), FunctionAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
+	info := &NamespaceInfo{Aliases: make(map[string]string), ClassAliases: make(map[string]string), FunctionAliases: make(map[string]string), ConstAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
 	if doc == nil || doc.Tree == nil {
 		return info
 	}
@@ -894,7 +890,7 @@ func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 				}
 			}
 		case "namespace_use_declaration":
-			extractUseAliasesFromUseDeclaration(n, doc.Content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.explicitFunctionAliases)
+			extractUseAliasesFromUseDeclaration(n, doc.Content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.ConstAliases, info.explicitFunctionAliases)
 		}
 
 		for i := uint(0); i < n.NamedChildCount(); i++ {
@@ -907,12 +903,10 @@ func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 	return info
 }
 
-func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byte, out map[string]string, classOut map[string]string, functionOut map[string]string, explicitFunctionOut map[string]bool) {
+func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byte, out map[string]string, classOut map[string]string, functionOut map[string]string, constOut map[string]string, explicitFunctionOut map[string]bool) {
 	if useDecl == nil {
 		return
 	}
-
-	declType := useDeclarationImportType(useDecl, content)
 
 	groupBase := ""
 	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
@@ -933,11 +927,8 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 		}
 		switch child.Kind() {
 		case "namespace_use_clause":
-			clauseType := useDeclarationImportType(child, content)
-			if clauseType == "" {
-				clauseType = declType
-			}
-			extractUseAliasFromUseClause(child, content, out, classOut, "", clauseType, functionOut, explicitFunctionOut)
+			clauseType := useClauseEffectiveImportType(child, content)
+			extractUseAliasFromUseClause(child, content, out, classOut, "", clauseType, functionOut, constOut, explicitFunctionOut)
 		case "namespace_use_group":
 			baseNode := child.ChildByFieldName("prefix")
 			if baseNode == nil {
@@ -965,11 +956,8 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 					continue
 				}
 				if clause.Kind() == "namespace_use_clause" {
-					clauseType := useDeclarationImportType(clause, content)
-					if clauseType == "" {
-						clauseType = declType
-					}
-					extractUseAliasFromUseClause(clause, content, out, classOut, base, clauseType, functionOut, explicitFunctionOut)
+					clauseType := useClauseEffectiveImportType(clause, content)
+					extractUseAliasFromUseClause(clause, content, out, classOut, base, clauseType, functionOut, constOut, explicitFunctionOut)
 				}
 			}
 		}
@@ -994,7 +982,7 @@ func useDeclarationImportType(n *treesitter.Node, content []byte) string {
 	return ""
 }
 
-func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out map[string]string, classOut map[string]string, basePrefix string, importType string, functionOut map[string]string, explicitFunctionOut map[string]bool) {
+func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out map[string]string, classOut map[string]string, basePrefix string, importType string, functionOut map[string]string, constOut map[string]string, explicitFunctionOut map[string]bool) {
 	if clause == nil {
 		return
 	}
@@ -1058,6 +1046,9 @@ func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out m
 			}
 		}
 	}
+	if importType == "const" && constOut != nil {
+		constOut[alias] = full
+	}
 }
 
 // useClauseImportedNameNode returns the token node naming what a
@@ -1104,8 +1095,10 @@ func useClauseAliasNode(clause, imported *treesitter.Node) *treesitter.Node {
 }
 
 // useClauseEffectiveImportType returns the function/const import type for a
-// clause, falling back to the enclosing use declaration for group imports
-// such as `use function App\{helper as h};`.
+// clause. It falls back to the enclosing use declaration for group imports
+// such as `use function App\{helper as h};`, and to the first clause of flat
+// comma-separated imports such as `use const A, B;` where tree-sitter attaches
+// the type only to the first clause.
 func useClauseEffectiveImportType(clause *treesitter.Node, content []byte) string {
 	if clause == nil {
 		return ""
@@ -1113,17 +1106,37 @@ func useClauseEffectiveImportType(clause *treesitter.Node, content []byte) strin
 	if t := useDeclarationImportType(clause, content); t != "" {
 		return t
 	}
-	for p := clause.Parent(); p != nil; p = p.Parent() {
-		switch p.Kind() {
-		case "namespace_use_group":
-			continue
-		case "namespace_use_declaration":
-			return useDeclarationImportType(p, content)
-		default:
-			return ""
-		}
+	parent := clause.Parent()
+	if parent == nil {
+		return ""
 	}
-	return ""
+	switch parent.Kind() {
+	case "namespace_use_group":
+		for p := parent.Parent(); p != nil; p = p.Parent() {
+			switch p.Kind() {
+			case "namespace_use_group":
+				continue
+			case "namespace_use_declaration":
+				return useDeclarationImportType(p, content)
+			default:
+				return ""
+			}
+		}
+		return ""
+	case "namespace_use_declaration":
+		if t := useDeclarationImportType(parent, content); t != "" {
+			return t
+		}
+		for i := uint(0); i < parent.NamedChildCount(); i++ {
+			c := parent.NamedChild(i)
+			if c != nil && c.Kind() == "namespace_use_clause" {
+				return useDeclarationImportType(c, content)
+			}
+		}
+		return ""
+	default:
+		return ""
+	}
 }
 
 // functionImportGroupBase returns the group namespace prefix of a function
@@ -1270,6 +1283,9 @@ type NamespaceInfo struct {
 	// FunctionAliases holds only `use function` imports so function calls can
 	// resolve their own alias table without class/const imports interfering.
 	FunctionAliases map[string]string
+	// ConstAliases holds only `use const` imports so constant expressions can
+	// resolve their own alias table without class imports interfering.
+	ConstAliases map[string]string
 	// explicitFunctionAliases marks `use function ... as alias` entries whose
 	// call-site alias token must not be renamed when the target changes.
 	explicitFunctionAliases map[string]bool
@@ -1341,12 +1357,12 @@ func initQueries() error {
 
 func buildNamespaceInfoFromContent(content []byte) *NamespaceInfo {
 	if len(content) == 0 {
-		return &NamespaceInfo{Aliases: map[string]string{}, ClassAliases: map[string]string{}, FunctionAliases: map[string]string{}, explicitFunctionAliases: map[string]bool{}}
+		return &NamespaceInfo{Aliases: map[string]string{}, ClassAliases: map[string]string{}, FunctionAliases: map[string]string{}, ConstAliases: map[string]string{}, explicitFunctionAliases: map[string]bool{}}
 	}
 
 	doc, err := Parse(context.Background(), content, "")
 	if err != nil || doc == nil || doc.Tree == nil {
-		return &NamespaceInfo{Aliases: map[string]string{}, ClassAliases: map[string]string{}, FunctionAliases: map[string]string{}, explicitFunctionAliases: map[string]bool{}}
+		return &NamespaceInfo{Aliases: map[string]string{}, ClassAliases: map[string]string{}, FunctionAliases: map[string]string{}, ConstAliases: map[string]string{}, explicitFunctionAliases: map[string]bool{}}
 	}
 	defer doc.Tree.Close()
 
@@ -1384,6 +1400,7 @@ func newEmptyNamespaceInfo() *NamespaceInfo {
 		Aliases:                 make(map[string]string),
 		ClassAliases:            make(map[string]string),
 		FunctionAliases:         make(map[string]string),
+		ConstAliases:            make(map[string]string),
 		explicitFunctionAliases: make(map[string]bool),
 	}
 }
@@ -1457,7 +1474,7 @@ func phpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext {
 			if useStart < start || useStart >= end {
 				continue
 			}
-			extractUseAliasesFromUseDeclaration(&uses[i], content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.explicitFunctionAliases)
+			extractUseAliasesFromUseDeclaration(&uses[i], content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.ConstAliases, info.explicitFunctionAliases)
 		}
 		return phpDocNamespaceContext{Start: start, End: end, Info: info}
 	}
@@ -2033,7 +2050,7 @@ func usageSpanCovered(spans []usageSpan, start, end int) bool {
 // scan: the first non-empty namespace definition wins, and aliases are applied
 // in tree preorder so a later duplicate alias overwrites an earlier one.
 func namespaceInfoFromControls(namespaceDefs, namespaceUses []treesitter.Node, content []byte) *NamespaceInfo {
-	info := &NamespaceInfo{Aliases: make(map[string]string), ClassAliases: make(map[string]string), FunctionAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
+	info := &NamespaceInfo{Aliases: make(map[string]string), ClassAliases: make(map[string]string), FunctionAliases: make(map[string]string), ConstAliases: make(map[string]string), explicitFunctionAliases: make(map[string]bool)}
 	for i := range namespaceDefs {
 		if info.Namespace != "" {
 			break
@@ -2044,7 +2061,7 @@ func namespaceInfoFromControls(namespaceDefs, namespaceUses []treesitter.Node, c
 		}
 	}
 	for i := range namespaceUses {
-		extractUseAliasesFromUseDeclaration(&namespaceUses[i], content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.explicitFunctionAliases)
+		extractUseAliasesFromUseDeclaration(&namespaceUses[i], content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.ConstAliases, info.explicitFunctionAliases)
 	}
 	return info
 }
@@ -3084,11 +3101,23 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
 		// Import targets are already declaration-qualified in PHP; they are not
 		// resolved relative to the namespace containing the use statement.
-		if useIndex.containsStart(c.Node.StartByte()) || (useErrorFallback && isInsideUseDeclaration(&c.Node)) {
+		insideUse := useIndex.containsStart(c.Node.StartByte()) || (useErrorFallback && isInsideUseDeclaration(&c.Node))
+		if insideUse {
 			name = canonicalNamespaceText(content)
 		}
 		if p := c.Node.Parent(); p != nil {
 			switch p.Kind() {
+			case "binary_expression":
+				// Direct name/qualified_name operands of binary expressions are
+				// constant expressions, except the right-hand class operand of
+				// `instanceof`. Constant contexts never consult class aliases.
+				if !insideUse && (c.Node.Kind() == "name" || c.Node.Kind() == "qualified_name") {
+					op := p.ChildByFieldName("operator")
+					right := p.ChildByFieldName("right")
+					if !(op != nil && right != nil && strings.EqualFold(nodeText(op, doc.Content), "instanceof") && nodeContainsNode(right, &c.Node)) {
+						name = resolveConstUsageName(content, nsInfo, localNS)
+					}
+				}
 			case "function_call_expression":
 				// Bare unqualified function calls resolve through `use function`
 				// aliases first, then the enclosing namespace. Explicit alias
@@ -3304,7 +3333,7 @@ func resolveFunctionCallUsageName(raw string, nsInfo *NamespaceInfo, localNS str
 	info := nsInfo
 	if localNS != "" && (info == nil || info.Namespace != localNS) {
 		if info == nil {
-			info = &NamespaceInfo{}
+			info = &NamespaceInfo{ConstAliases: make(map[string]string)}
 		} else {
 			copy := *info
 			info = &copy
@@ -3332,6 +3361,46 @@ func namespaceClassAlias(nsInfo *NamespaceInfo, name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// namespaceConstAlias resolves an exact-case `use const` alias. PHP constant
+// aliases are case-sensitive and never fall back to class/function tables.
+func namespaceConstAlias(nsInfo *NamespaceInfo, name string) (string, bool) {
+	if nsInfo == nil || name == "" || len(nsInfo.ConstAliases) == 0 {
+		return "", false
+	}
+	target, ok := nsInfo.ConstAliases[name]
+	if !ok {
+		return "", false
+	}
+	canonical := canonicalNamespaceText(target)
+	if canonical == "" {
+		return "", false
+	}
+	return canonical, true
+}
+
+// resolveConstUsageName resolves a constant-expression usage name: qualified
+// names keep their existing form, unqualified names check exact `use const`
+// aliases, and remaining names qualify with the enclosing namespace.
+func resolveConstUsageName(raw string, nsInfo *NamespaceInfo, localNS string) string {
+	name := stripNamespaceTrivia(raw)
+	if name == "" {
+		return ""
+	}
+	if strings.Contains(name, "\\") {
+		return name
+	}
+	if target, ok := namespaceConstAlias(nsInfo, name); ok {
+		return target
+	}
+	if localNS == "" && nsInfo != nil {
+		localNS = nsInfo.Namespace
+	}
+	if localNS != "" && !strings.HasPrefix(name, "\\") {
+		return localNS + "\\" + name
+	}
+	return name
 }
 
 func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, namespace string) string {
