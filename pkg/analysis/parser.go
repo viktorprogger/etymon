@@ -91,15 +91,16 @@ const maxTraitAdaptationRecoveryPasses = 16
 //
 // It also repairs leading-backslash group use declarations (`use \App\{...}`),
 // which the grammar rejects by collapsing the declaration and the rest of the
-// file into an ERROR node, and nowdoc/heredoc closers whose closing label is
-// followed by a `.` concatenation (`EOD."\n",`, `SQL . ' '`), which the
-// tree-sitter scanner only accepts when followed by `;`, `,`, `)` or a
-// newline and otherwise swallows code up to a later ordinary closer (even with
-// zero parse errors). Each offending construct is sanitized in place while preserving
-// byte length and line breaks, so every recovered node keeps its original
-// source offset. This lets downstream extraction and type resolution see the
-// recovered members and imports while raw scanners still read the original
-// clause text.
+// file into an ERROR node, narrow PHPStorm reserved-keyword stub declarations
+// (`class object`, `function clone`, `interface iterable`), and nowdoc/heredoc
+// closers whose closing label is followed by a `.` concatenation
+// (`EOD."\n",`, `SQL . ' '`), which the tree-sitter scanner only accepts when
+// followed by `;`, `,`, `)` or a newline and otherwise swallows code up to a
+// later ordinary closer (even with zero parse errors). Each offending
+// construct is sanitized in place while preserving byte length and line
+// breaks, so every recovered node keeps its original source offset. This lets
+// downstream extraction and type resolution see the recovered members and
+// imports while raw scanners still read the original clause text.
 func recoverTraitAdaptationClassClose(content []byte, tree *treesitter.Tree) *treesitter.Tree {
 	if len(content) == 0 || tree == nil {
 		return tree
@@ -159,6 +160,13 @@ func recoverTraitAdaptationClassClose(content []byte, tree *treesitter.Tree) *tr
 				}
 			}
 		}
+		if root.HasError() {
+			var reservedChanged bool
+			working, scan, reservedChanged = recoverReservedStubDeclarations(working, content, scan, root)
+			if reservedChanged {
+				changed = true
+			}
+		}
 		if !changed && bytes.Contains(scan, []byte("<<<")) {
 			// The tree is in sync with `scan` here, so flexible heredoc
 			// closers can be matched against the current tree. This also runs
@@ -186,6 +194,331 @@ func recoverTraitAdaptationClassClose(content []byte, tree *treesitter.Tree) *tr
 		tree = next
 	}
 	return tree
+}
+
+// reservedStubCandidate describes one lexically matched, narrow PHPStorm
+// reserved-keyword declaration: `class object`, `function clone`, or
+// `interface iterable`. Offsets point into the source being scanned and span
+// the keyword and the exact reserved name token.
+type reservedStubCandidate struct {
+	keyword      string
+	keywordStart int
+	nameStart    int
+	nameEnd      int
+}
+
+// findReservedStubCandidates lexically walks [start, end) inside PHP blocks and
+// collects the exact lowercase reserved-keyword declaration forms. It reuses
+// the same block/string/comment/attribute/heredoc skipping conventions as the
+// other recovery scanners, so keywords in inline HTML or literal text never
+// become candidates, and it consumes whole identifier tokens so prefix
+// lookalikes (`objectLike`, `cloneIt`, `iterableLike`) never match.
+func findReservedStubCandidates(buf []byte, start, end int) []reservedStubCandidate {
+	var out []reservedStubCandidate
+	inPHP := false
+	for i := start; i < end; {
+		c := buf[i]
+		if !inPHP {
+			if c == '<' {
+				if tagEnd, ok := phpOpenTagEnd(buf, i, end); ok {
+					inPHP = true
+					i = tagEnd
+					continue
+				}
+			}
+			i++
+			continue
+		}
+		switch {
+		case c == '?' && i+1 < end && buf[i+1] == '>':
+			inPHP = false
+			i += 2
+		case isPHPSpaceByte(c):
+			i++
+		case c == '\'' || c == '"' || c == '`':
+			i = skipPHPQuotedString(buf, i, end)
+		case c == '/' && i+1 < end && buf[i+1] == '/':
+			i = skipPHPLineComment(buf, i, end)
+		case c == '#' && i+1 < end && buf[i+1] == '[':
+			i = skipPHP8Attribute(buf, i, end)
+		case c == '#':
+			i = skipPHPLineComment(buf, i, end)
+		case c == '/' && i+1 < end && buf[i+1] == '*':
+			i = skipPHPBlockComment(buf, i, end)
+		case c == '<' && i+2 < end && buf[i+1] == '<' && buf[i+2] == '<':
+			i = skipPHPHeredoc(buf, i)
+		case isPHPNameStartByte(c):
+			tokStart := i
+			for i < end && isPHPNameByte(buf[i]) {
+				i++
+			}
+			keyword := string(buf[tokStart:i])
+			var target string
+			switch keyword {
+			case "class":
+				if precededByClassConstantAccess(buf, tokStart) {
+					continue // `Foo::class` is a name reference, not a declaration
+				}
+				target = "object"
+			case "function":
+				target = "clone"
+			case "interface":
+				target = "iterable"
+			default:
+				continue
+			}
+			if cand, ok := matchReservedStubName(buf, i, end, target); ok {
+				cand.keyword = keyword
+				cand.keywordStart = tokStart
+				out = append(out, cand)
+			}
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// matchReservedStubName matches the exact lowercase reserved name that must
+// follow a declaration keyword, allowing only whitespace/comments between the
+// keyword and the name. Whitespace normalization is lexical; sanitization
+// later replaces only the name token bytes, leaving all gaps and offsets
+// untouched.
+func matchReservedStubName(buf []byte, pos, end int, name string) (reservedStubCandidate, bool) {
+	pos = skipPHPSpaceAndComments(buf, pos, end)
+	if pos >= end || !isPHPNameStartByte(buf[pos]) {
+		return reservedStubCandidate{}, false
+	}
+	nameStart := pos
+	for pos < end && isPHPNameByte(buf[pos]) {
+		pos++
+	}
+	if string(buf[nameStart:pos]) != name {
+		return reservedStubCandidate{}, false
+	}
+	return reservedStubCandidate{nameStart: nameStart, nameEnd: pos}, true
+}
+
+// recoverReservedStubDeclarations attempts narrow recovery for every lexical
+// reserved-keyword declaration candidate in `scan`. Each candidate's name bytes
+// are replaced with same-length underscores in the shared working copy and
+// verified through a trial parse; rejected candidates are restored exactly so
+// malformed or non-declaration occurrences keep the original bytes and errors.
+func recoverReservedStubDeclarations(working, content, scan []byte, root *treesitter.Node) ([]byte, []byte, bool) {
+	if root == nil || !root.HasError() || len(scan) == 0 {
+		return working, scan, false
+	}
+	candidates := findReservedStubCandidates(scan, 0, len(scan))
+	if len(candidates) == 0 {
+		return working, scan, false
+	}
+	changed := false
+	for _, cand := range candidates {
+		if cand.nameStart < 0 || cand.nameEnd > len(scan) || cand.nameStart >= cand.nameEnd {
+			continue
+		}
+		saved := append([]byte(nil), scan[cand.nameStart:cand.nameEnd]...)
+		if working == nil {
+			working = append([]byte(nil), content...)
+			scan = working
+		}
+		if !sanitizeReservedStubCandidate(working, cand) {
+			continue
+		}
+		if reservedStubCandidateValid(working, cand) {
+			changed = true
+			continue
+		}
+		copy(working[cand.nameStart:cand.nameEnd], saved)
+	}
+	return working, scan, changed
+}
+
+// sanitizeReservedStubCandidate replaces only the candidate name token bytes
+// with underscores in place, preserving byte length and line breaks.
+func sanitizeReservedStubCandidate(buf []byte, cand reservedStubCandidate) bool {
+	if cand.nameStart < 0 || cand.nameEnd > len(buf) || cand.nameStart >= cand.nameEnd {
+		return false
+	}
+	changed := false
+	for i := cand.nameStart; i < cand.nameEnd; i++ {
+		if buf[i] != '_' {
+			buf[i] = '_'
+			changed = true
+		}
+	}
+	return changed
+}
+
+// reservedStubCandidateValid trial-parses content and confirms that it contains
+// the intended, error-free declaration node at the candidate's exact keyword
+// and name byte ranges. Namespace/global functions additionally require a
+// declaration parent (never a class method or nested function). Malformed
+// targets (unclosed class body, incomplete parameter list, dangling extends)
+// leave ERROR/MISSING nodes inside the declaration and are rejected.
+func reservedStubCandidateValid(content []byte, cand reservedStubCandidate) bool {
+	tree, err := parsePHPTree(content)
+	if err != nil || tree == nil {
+		return false
+	}
+	defer tree.Close()
+	return treeHasReservedStubDeclaration(tree.RootNode(), cand)
+}
+
+// treeHasReservedStubDeclaration reports whether root contains the expected,
+// error-free declaration node for cand.
+func treeHasReservedStubDeclaration(root *treesitter.Node, cand reservedStubCandidate) bool {
+	if root == nil {
+		return false
+	}
+	wantKind := ""
+	switch cand.keyword {
+	case "class":
+		wantKind = "class_declaration"
+	case "interface":
+		wantKind = "interface_declaration"
+	case "function":
+		wantKind = "function_definition"
+	default:
+		return false
+	}
+	found := false
+	var walk func(n *treesitter.Node, cleanAncestors bool)
+	walk = func(n *treesitter.Node, cleanAncestors bool) {
+		if n == nil || found {
+			return
+		}
+		if cleanAncestors && n.Kind() == wantKind && reservedStubNodeMatches(n, cand) &&
+			!nodeContainsParseError(n) {
+			if cand.keyword != "function" || reservedFunctionInDeclarationScope(n) {
+				found = true
+				return
+			}
+		}
+		nextClean := cleanAncestors && !n.IsError() && !n.IsMissing()
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i), nextClean)
+		}
+	}
+	walk(root, true)
+	return found
+}
+
+// reservedStubCompositionErrorCount reports the parse-error count of content
+// after tentatively sanitizing only reserved-stub declaration names that are
+// structurally proven valid declarations. It is used only to decide whether a
+// lexically valid flexible heredoc closer may be accepted when repairing it
+// exposes reserved-keyword declaration errors that the recovery loop will
+// repair on the next pass. Invalid or non-declaration candidates are excluded
+// from the error-count trial so they cannot artificially lower the count; at
+// least one candidate must be proven valid, and the valid-only trial count
+// must still not exceed baseline.
+func reservedStubCompositionErrorCount(content []byte, baseline int) (int, bool) {
+	candidates := findReservedStubCandidates(content, 0, len(content))
+	if len(candidates) == 0 {
+		return 0, false
+	}
+	// First trial: sanitize every lexical candidate and use the resulting
+	// tree only to prove which candidates become clean declaration nodes.
+	trial := append([]byte(nil), content...)
+	sanitized := false
+	for _, cand := range candidates {
+		if sanitizeReservedStubCandidate(trial, cand) {
+			sanitized = true
+		}
+	}
+	if !sanitized {
+		return 0, false
+	}
+	tree, err := parsePHPTree(trial)
+	if err != nil || tree == nil {
+		return 0, false
+	}
+	root := tree.RootNode()
+	if root == nil {
+		tree.Close()
+		return 0, false
+	}
+	var proven []reservedStubCandidate
+	for _, cand := range candidates {
+		if treeHasReservedStubDeclaration(root, cand) {
+			proven = append(proven, cand)
+		}
+	}
+	tree.Close()
+	if len(proven) == 0 {
+		return 0, false
+	}
+	// Second trial: start from the untouched content and sanitize only the
+	// proven-valid candidates, matching what reserved recovery will accept.
+	validOnly := append([]byte(nil), content...)
+	changed := false
+	for _, cand := range proven {
+		if sanitizeReservedStubCandidate(validOnly, cand) {
+			changed = true
+		}
+	}
+	if !changed {
+		return 0, false
+	}
+	validTree, err := parsePHPTree(validOnly)
+	if err != nil || validTree == nil {
+		return 0, false
+	}
+	defer validTree.Close()
+	validRoot := validTree.RootNode()
+	if validRoot == nil {
+		return 0, false
+	}
+	errors := countParseErrorNodes(validRoot)
+	if errors > baseline {
+		return 0, false
+	}
+	return errors, true
+}
+
+// reservedStubNodeMatches reports whether n is the declaration node for cand,
+// checking the expected keyword/name byte ranges from the original source.
+func reservedStubNodeMatches(n *treesitter.Node, cand reservedStubCandidate) bool {
+	if n == nil || int(n.StartByte()) > cand.keywordStart || int(n.EndByte()) < cand.nameEnd {
+		return false
+	}
+	nameNode := n.ChildByFieldName("name")
+	if nameNode == nil {
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			if ch := n.NamedChild(i); ch != nil && ch.Kind() == "name" {
+				nameNode = ch
+				break
+			}
+		}
+	}
+	if nameNode == nil {
+		return false
+	}
+	return int(nameNode.StartByte()) == cand.nameStart && int(nameNode.EndByte()) == cand.nameEnd
+}
+
+// reservedFunctionInDeclarationScope reports whether a function_definition is a
+// namespace/global function: a direct child of the program or of the body of a
+// braced namespace_definition. Class methods are method_declaration nodes and
+// nested/conditional functions are rejected conservatively.
+func reservedFunctionInDeclarationScope(n *treesitter.Node) bool {
+	if n == nil {
+		return false
+	}
+	parent := n.Parent()
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind() {
+	case "program":
+		return true
+	case "compound_statement":
+		grand := parent.Parent()
+		return grand != nil && grand.Kind() == "namespace_definition"
+	default:
+		return false
+	}
 }
 
 // findLeadingBackslashGroupUseRanges returns [slash, slash+1) ranges for
@@ -1368,8 +1701,18 @@ func sanitizeFlexibleHeredocClosers(working []byte, tree *treesitter.Tree, close
 		for _, delimiter := range flexibleHeredocCloserDelimiters {
 			working[dot] = delimiter
 			errors, valid := parseFlexibleHeredocTrial(working, closer)
-			if !valid || errors > baseline {
+			if !valid {
 				continue
+			}
+			if errors > baseline {
+				// Repairing a valid closer can expose declaration errors that
+				// were previously swallowed by the unterminated heredoc; allow
+				// that only when reserved-stub recovery can remove them.
+				if reduced, ok := reservedStubCompositionErrorCount(working, baseline); ok {
+					errors = reduced
+				} else {
+					continue
+				}
 			}
 			if best == 0 || errors < bestErrors {
 				best, bestErrors = delimiter, errors
