@@ -13,12 +13,20 @@ func (r *localResolver) recordMethodCall(n *treesitter.Node) {
 		return
 	}
 
+	method := nodeText(nameNode, r.doc.Content)
+	position := uint32(nameNode.Range().StartByte) //nolint:gosec // tree-sitter positions are non-negative
+	isThis := obj.Kind() == "variable_name" && nodeText(obj, r.doc.Content) == "$this"
+
 	classes := r.exprType(obj).TopLevelClassNames()
 	if len(classes) == 0 {
+		if isThis {
+			// An unbound `$this` must never retain the extractor's provisional
+			// EnclosingClass::member owner; leave the member bare.
+			r.fixes[position] = method
+		}
 		return
 	}
 
-	method := nodeText(nameNode, r.doc.Content)
 	var matches []string
 	for _, class := range classes {
 		if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
@@ -41,7 +49,12 @@ func (r *localResolver) recordMethodCall(n *treesitter.Node) {
 	// bind the usage to an arbitrary one of them.
 	matches = dedupeFold(matches)
 	if len(matches) == 1 {
-		r.fixes[uint32(nameNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+		r.fixes[position] = matches[0]
+	} else if isThis {
+		// A bound `$this` whose member cannot be resolved through the local
+		// class or the inheritance/trait lookup must not keep the provisional
+		// enclosing-class owner; degrade to the bare member name.
+		r.fixes[position] = method
 	}
 }
 

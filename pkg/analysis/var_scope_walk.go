@@ -67,6 +67,193 @@ func declaredClassName(n *treesitter.Node, doc *Document, ns *NamespaceInfo) str
 	return resolveDeclarationNameWithNamespace(nodeText(nameNode, doc.Content), ns, "")
 }
 
+// functionScopeContext is the single declaration-context classification for a
+// function-like scope. It is shared by the type-inference scope walker and by
+// extractor provisional-owner decisions so both agree on which
+// function_definition nodes are parser-recovered class methods versus genuine
+// nested functions.
+type functionScopeContext struct {
+	// class is the nearest named class-like declaration that owns the scope.
+	// It is empty when no class-like ancestor exists or when an anonymous-class
+	// body boundary is crossed first.
+	class string
+	// recovered reports that a function_definition is a class method recovered
+	// from a malformed class body (preceded by a modifier ERROR sibling).
+	recovered bool
+	// static reports whether the scope itself is static, including a static
+	// modifier carried by a recovered method's modifier ERROR sibling.
+	static bool
+}
+
+// classifyFunctionScope classifies a function-like node using the one recovery
+// heuristic: a function_definition is a recovered class method only when a
+// named class-like declaration encloses it without crossing an anonymous-class
+// body and its immediate previous named sibling is an ERROR containing only
+// declaration modifiers.
+func classifyFunctionScope(n *treesitter.Node, doc *Document, ns *NamespaceInfo) functionScopeContext {
+	if n == nil {
+		return functionScopeContext{}
+	}
+	ctx := functionScopeContext{
+		class:  enclosingNamedClass(n, doc, ns),
+		static: scopeIsStatic(n),
+	}
+	if n.Kind() == "function_definition" {
+		recovered, recoveredStatic := recoveredClassMethodModifiers(n)
+		if recovered && ctx.class != "" {
+			ctx.recovered = true
+			if recoveredStatic {
+				ctx.static = true
+			}
+		}
+	}
+	return ctx
+}
+
+// recoveredClassMethodModifiers inspects the immediate previous named sibling
+// of a function_definition. Recovery leaves declaration modifiers in a
+// preceding ERROR node; mixed, non-modifier and empty ERROR shapes are
+// conservatively rejected so genuine nested functions are never promoted.
+func recoveredClassMethodModifiers(fn *treesitter.Node) (recovered, static bool) {
+	if fn == nil || fn.Kind() != "function_definition" {
+		return false, false
+	}
+	prev := previousNamedSiblingNode(fn)
+	if prev == nil || prev.Kind() != "ERROR" || prev.NamedChildCount() == 0 {
+		return false, false
+	}
+	for i := uint(0); i < prev.NamedChildCount(); i++ {
+		ch := prev.NamedChild(i)
+		if ch == nil {
+			return false, false
+		}
+		switch ch.Kind() {
+		case "visibility_modifier", "abstract_modifier", "final_modifier":
+		case "static_modifier":
+			static = true
+		default:
+			return false, false
+		}
+	}
+	return true, static
+}
+
+func previousNamedSiblingNode(n *treesitter.Node) *treesitter.Node {
+	if n == nil {
+		return nil
+	}
+	parent := n.Parent()
+	if parent == nil {
+		return nil
+	}
+	for i := uint(0); i < parent.NamedChildCount(); i++ {
+		ch := parent.NamedChild(i)
+		if ch == nil || ch.Id() != n.Id() {
+			continue
+		}
+		if i == 0 {
+			return nil
+		}
+		return parent.NamedChild(i - 1)
+	}
+	return nil
+}
+
+// enclosingNamedClass returns the nearest named class-like declaration that
+// owns n. An anonymous-class declaration_list boundary blocks the outer class;
+// constructor arguments (siblings of declaration_list) still belong to the
+// enclosing scope.
+func enclosingNamedClass(n *treesitter.Node, doc *Document, ns *NamespaceInfo) string {
+	if n == nil || doc == nil {
+		return ""
+	}
+	child := n
+	for parent := n.Parent(); parent != nil; parent = parent.Parent() {
+		switch parent.Kind() {
+		case "anonymous_class":
+			if child.Kind() == "declaration_list" {
+				return ""
+			}
+		case "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration":
+			if nameNode := parent.ChildByFieldName("name"); nameNode != nil {
+				if name := resolveDeclarationNameWithNamespace(nodeText(nameNode, doc.Content), ns, ""); name != "" {
+					return name
+				}
+			}
+		}
+		child = parent
+	}
+	return ""
+}
+
+// scopeThisBinding derives the `$this` binding rule for a scope from the
+// shared declaration context. Recovered non-static class methods bind `$this`
+// to their enclosing class; recovered static methods stay unbound. All other
+// scopes follow the existing thisBindingFor rules.
+func scopeThisBinding(scope *treesitter.Node, ctx functionScopeContext) thisBinding {
+	if scope == nil {
+		return thisUnbound
+	}
+	if scope.Kind() == "function_definition" && ctx.recovered {
+		if ctx.static {
+			return thisUnbound
+		}
+		return thisFromClass
+	}
+	return thisBindingFor(scope, ctx.class != "")
+}
+
+// thisClassAtNode returns the class `$this` is bound to at node, walking the
+// enclosing scope chain through closures, or "" when `$this` is unbound.
+func thisClassAtNode(node *treesitter.Node, doc *Document, ns *NamespaceInfo) string {
+	if node == nil {
+		return ""
+	}
+	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
+		if !isScopeKind(parent.Kind()) {
+			continue
+		}
+		ctx := classifyFunctionScope(parent, doc, ns)
+		switch scopeThisBinding(parent, ctx) {
+		case thisUnbound:
+			return ""
+		case thisFromClass:
+			return ctx.class
+		case thisInherited:
+			// Closures inherit `$this` from the enclosing scope; keep walking.
+		}
+	}
+	return ""
+}
+
+// classScopeAtNode returns the class scope (self/static) available at node.
+// Unlike `$this`, class scope survives in static methods and static closures,
+// but is cut by genuine named functions and anonymous-class bodies.
+func classScopeAtNode(node *treesitter.Node, doc *Document, ns *NamespaceInfo) string {
+	if node == nil {
+		return ""
+	}
+	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
+		if !isScopeKind(parent.Kind()) {
+			continue
+		}
+		if isClosureKind(parent.Kind()) {
+			continue
+		}
+		ctx := classifyFunctionScope(parent, doc, ns)
+		switch parent.Kind() {
+		case "method_declaration":
+			return ctx.class
+		case "function_definition":
+			if ctx.recovered {
+				return ctx.class
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // walkAnonymousClass walks an anonymous class without leaking the enclosing
 // class scope into its body. The class name (and therefore any own-class
 // binding) is unavailable, so `$this` and relative scopes inside its methods
@@ -90,10 +277,16 @@ func (r *localResolver) walkAnonymousClass(n *treesitter.Node) {
 func (r *localResolver) walkFunction(n *treesitter.Node) {
 	outerEnv := r.env
 	outerClass := r.class
+	ctx := classifyFunctionScope(n, r.doc, r.ns)
 	if n.Kind() == "function_definition" {
-		// A named function declared inside a method is still a global
-		// function: it does not inherit the enclosing class scope.
-		r.class = ""
+		if ctx.recovered {
+			// A parser-recovered method stays in its enclosing class scope.
+			r.class = ctx.class
+		} else {
+			// A genuine named function declared inside a method is still a
+			// global function: it does not inherit the enclosing class scope.
+			r.class = ""
+		}
 	}
 
 	env := ScopeTypes{}
@@ -115,7 +308,7 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 		}
 	}
 
-	switch thisBindingFor(n, r.class != "") {
+	switch scopeThisBinding(n, ctx) {
 	case thisUnbound:
 		delete(env, "$this")
 	case thisInherited:
@@ -124,7 +317,7 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 			env["$this"] = this
 		}
 	case thisFromClass:
-		env["$this"] = namedClassType(r.class)
+		env["$this"] = namedClassType(ctx.class)
 	}
 
 	r.env = env

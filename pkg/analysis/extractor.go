@@ -3136,11 +3136,13 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 					}
 				}
 			case "member_call_expression", "nullsafe_member_call_expression":
-				// For $this->method() and $this?->method(), the class is known — store with full context.
-				// For $obj->method() where $obj type is unknown, store bare method name.
+				// For $this->method() and $this?->method(), the class is known only
+				// when the shared scope model binds $this at this node. Unbound
+				// $this (static/nested/anonymous/top-level) stays bare so no
+				// provisional EnclosingClass::member can survive.
 				objNode := p.ChildByFieldName("object")
 				if objNode != nil && objNode.Kind() == "variable_name" && nodeText(objNode, doc.Content) == "$this" {
-					if className := findEnclosingClassName(&c.Node, doc, nsInfo); className != "" {
+					if className := thisClassAtNode(&c.Node, doc, nsInfo); className != "" {
 						name = className + "::" + content
 					} else {
 						name = content
@@ -3161,11 +3163,13 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 					if scopeNode != nil {
 						switch scopeNode.Kind() {
 						case "relative_scope":
-							// self:: and static:: resolve to the enclosing class.
+							// self:: and static:: resolve to the class scope available
+							// at this node (kept in static/recovered methods, cut by
+							// genuine nested functions and anonymous-class bodies).
 							// parent:: would require an inheritance lookup — fall back to bare name.
 							scopeText := nodeText(scopeNode, doc.Content)
 							if scopeText == "self" || scopeText == "static" {
-								className = findEnclosingClassName(&c.Node, doc, nsInfo)
+								className = classScopeAtNode(&c.Node, doc, nsInfo)
 							}
 						case "name", "qualified_name":
 							className = resolveQualifiedNameWithNamespace(nodeText(scopeNode, doc.Content), nsInfo, localNS)
@@ -3598,25 +3602,10 @@ func enclosingNamespace(node *treesitter.Node, doc *Document) string {
 }
 
 func findEnclosingClassName(node *treesitter.Node, doc *Document, nsInfo *NamespaceInfo) string {
-	parent := node.Parent()
-	for parent != nil {
-		kindID := parent.KindId()
-		if parent.Kind() == "anonymous_class" {
-			// Do not attribute anonymous-class members or $this to an outer class.
-			return ""
-		}
-		if kindID == kindClassDeclaration || kindID == kindInterfaceDeclaration || kindID == kindTraitDeclaration || kindID == kindEnumDeclaration {
-			for i := uint(0); i < parent.ChildCount(); i++ {
-				child := parent.Child(i)
-				if child.KindId() == kindName {
-					className := nodeText(child, doc.Content)
-					return resolveDeclarationNameWithNamespace(className, nsInfo, "")
-				}
-			}
-		}
-		parent = parent.Parent()
-	}
-	return ""
+	// Declarations and trait uses stay owned by the nearest named class-like
+	// declaration; anonymous-class body members have no stable owner. This
+	// shares the same class-like traversal as scope binding classification.
+	return enclosingNamedClass(node, doc, nsInfo)
 }
 
 func makeRangeFromNode(node treesitter.Node) Range {
