@@ -76,11 +76,10 @@
 (function_call_expression
   function: (name) @usage)
 
-; Function import clause imported names, e.g. `use function helper;`,
-; `use function helper as h;`, or `use function App\{helper as h};`.
-; The extractor filters out alias names and class/const clauses.
-(namespace_use_clause
-  (name) @function_use_clause_name)
+; Every namespace import clause emits its canonical imported-name row here.
+; The extractor validates the enclosing declaration/group and ignores
+; malformed clauses so aliases and usages are never invented.
+(namespace_use_clause) @import_clause
 
 ; Static property access, e.g. Foo::$property or \Ns\Foo::$property
 (scoped_property_access_expression

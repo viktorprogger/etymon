@@ -80,11 +80,13 @@ function t(B $b): void { $b->run(); }`
 		got := groupUseNormalizeUsages(t, usages, fx.consumerPath)
 		groupUseAssertUsagesExact(t, "Consumer stored usages", got,
 			groupUseExpectedUsage(t, consumerSrc,
+				`use \A\{B} ?>`, "B", 1, `A\B`),
+			groupUseExpectedUsage(t, consumerSrc,
 				"function t(B $b): void {", "B", 1, `A\B`),
 			groupUseExpectedUsage(t, consumerSrc,
 				"$b->run();", "run", 1, `A\B::run`),
 		)
-		assert.Len(t, got, 2, "Consumer must have exactly the type-hint and call usages")
+		assert.Len(t, got, 3, "Consumer must have exactly the import-clause, type-hint, and call usages")
 	})
 
 	t.Run("HandleDefinition", func(t *testing.T) {
@@ -203,14 +205,21 @@ class C16 {
 		usages, err := fx.idx.FindUsagesByFile(fx.consumerPath)
 		require.NoError(t, err)
 		got := groupUseNormalizeUsages(t, usages, fx.consumerPath)
-		groupUseAssertUsagesExact(t, "Consumer stored usages", got,
+		want := []string{
 			groupUseExpectedUsage(t, consumerSrc,
 				"function t(C16 $c): void {", "C16", 1, `N16\C16`),
 			groupUseExpectedUsage(t, consumerSrc,
 				"$c->run();", "run", 1, `N16\C16::run`),
-		)
-		assert.Len(t, got, 2,
-			"Consumer must have exactly the final type-hint and call usages")
+		}
+		for i := 0; i < blockCount; i++ {
+			want = append(want, groupUseExpectedUsage(t, consumerSrc,
+				fmt.Sprintf("use \\N%d\\{C%d} ?>", i, i),
+				fmt.Sprintf("C%d", i), 1,
+				fmt.Sprintf(`N%d\C%d`, i, i)))
+		}
+		groupUseAssertUsagesExact(t, "Consumer stored usages", got, want...)
+		assert.Len(t, got, blockCount+2,
+			"Consumer must have exactly the import-clause, final type-hint, and call usages")
 	})
 
 	t.Run("HandleDefinition", func(t *testing.T) {

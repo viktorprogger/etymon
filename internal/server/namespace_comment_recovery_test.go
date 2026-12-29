@@ -182,11 +182,13 @@ func TestLeadingBackslashGroupUseInlineHTMLRecovery(t *testing.T) {
 					t, tc.consumerSrc, hintMarker, "Foo", 1, classSymbol)
 				wantCall := groupUseExpectedUsage(
 					t, tc.consumerSrc, callMarker, "run", 1, classSymbol+"::run")
+				wantClause := groupUseExpectedUsage(
+					t, tc.consumerSrc, clauseMarker, "Foo", 1, classSymbol)
 
 				groupUseAssertUsagesExact(t,
-					tc.name+" Consumer stored usages", got, wantHint, wantCall)
-				assert.Len(t, got, 2,
-					"%s: Consumer must have exactly the type-hint and call usages", tc.name)
+					tc.name+" Consumer stored usages", got, wantClause, wantHint, wantCall)
+				assert.Len(t, got, 3,
+					"%s: Consumer must have exactly the import-clause, type-hint, and call usages", tc.name)
 			})
 
 			t.Run("HandleDefinition", func(t *testing.T) {

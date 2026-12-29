@@ -8,11 +8,9 @@ import (
 	"testing"
 )
 
-// Exp12 characterization: these tests pin the observable namespace-local
-// resolution behavior through Parse + ExtractSymbols before enclosingNamespace
-// is refactored to a range index. They describe the current implementation,
-// including places where the result is surprising (for example, semicolon-form
-// sibling namespaces all resolve against the document's first namespace).
+// Exp12 characterization: these tests pin namespace-local resolution behavior
+// through Parse + ExtractSymbols. Each namespace block (braced, nested, or
+// semicolon-delimited) owns its own declarations, usages, and alias table.
 
 func exp12Parse(t *testing.T, src string) *Document {
 	t.Helper()
@@ -196,14 +194,9 @@ namespace B {
 		[]string{"Thing", "Other", "Lib"})
 }
 
-// CHARACTERIZATION: this test pins current (surprising) behavior, not desired
-// behavior. It must be updated deliberately when semicolon-form namespace
-// handling is fixed.
-//
-// TestExp12SemicolonSiblingNamespaces pins the current semicolon-form behavior:
-// the first non-empty namespace is used for every declaration, including those
-// after a later `namespace B;` switch. Use aliases are still collected from all
-// blocks and are resolved document-wide.
+// TestExp12SemicolonSiblingNamespaces pins per-block semicolon namespace
+// scoping: declarations and usages following `namespace B;` belong to B, each
+// block has its own alias table, and nothing leaks across the boundary.
 func TestExp12SemicolonSiblingNamespaces(t *testing.T) {
 	src := `<?php
 namespace A;
@@ -223,20 +216,14 @@ function g(Other $x): void {}
 	exp12CheckDecls(t, symbols, []exp12Decl{
 		{Kind: SymbolKindClass, Name: "A\\C"},
 		{Kind: SymbolKindMethod, Name: "A\\C::m", Parent: "A\\C"},
-		{Kind: SymbolKindClass, Name: "A\\D"},
-		{Kind: SymbolKindMethod, Name: "A\\D::m", Parent: "A\\D"},
-		{Kind: SymbolKindFunction, Name: "A\\g"},
+		{Kind: SymbolKindClass, Name: "B\\D"},
+		{Kind: SymbolKindMethod, Name: "B\\D::m", Parent: "B\\D"},
+		{Kind: SymbolKindFunction, Name: "B\\g"},
 	})
 
 	exp12CheckUsageSet(t, symbols,
-		[]string{"Vendor\\One", "Vendor\\Two", "A\\Other"},
-		[]string{"One", "Two", "Other", "B\\Other"})
-
-	for _, s := range symbols {
-		if strings.HasPrefix(s.Name, "B\\") {
-			t.Fatalf("semicolon-form namespace B leaked into symbol %+v", s)
-		}
-	}
+		[]string{"Vendor\\One", "Vendor\\Two", "B\\Other"},
+		[]string{"One", "Two", "Other", "A\\Other", "A\\Two", "B\\One"})
 
 	info := CachedNamespaceInfo(doc)
 	if info == nil {
@@ -247,11 +234,11 @@ function g(Other $x): void {}
 	}
 }
 
-// TestExp12NestedNamespaceScoping pins two different lookups for nested braced
-// namespaces: declaration names use the concatenated enclosing namespace
-// (Outer\Inner), while methods, properties, parents and interfaces resolve
-// against the document's first namespace (Outer). A sibling declaration after
-// the inner block proves the inner prefix does not leak.
+// TestExp12NestedNamespaceScoping pins per-block scoping for nested braced
+// namespaces: everything inside the inner block (declarations, members,
+// parents, interfaces, usages, and trait edges) resolves against the
+// concatenated scope Outer\Inner, while declarations after the inner block
+// continue to resolve against Outer and never inherit the Inner prefix.
 func TestExp12NestedNamespaceScoping(t *testing.T) {
 	src := `<?php
 namespace Outer {
@@ -277,10 +264,10 @@ namespace Outer {
 		{Kind: SymbolKindInterface, Name: "Outer\\Inner\\Contract"},
 		{Kind: SymbolKindClass, Name: "Outer\\Inner\\Base"},
 		{Kind: SymbolKindTrait, Name: "Outer\\Inner\\Helper"},
-		{Kind: SymbolKindMethod, Name: "Outer\\Helper::help", Parent: "Outer\\Helper"},
-		{Kind: SymbolKindClass, Name: "Outer\\Inner\\Inside", Parent: "Outer\\Base", Interfaces: "Outer\\Contract"},
-		{Kind: SymbolKindProperty, Name: "Outer\\Inside::$p", Parent: "Outer\\Inside"},
-		{Kind: SymbolKindMethod, Name: "Outer\\Inside::m", Parent: "Outer\\Inside"},
+		{Kind: SymbolKindMethod, Name: "Outer\\Inner\\Helper::help", Parent: "Outer\\Inner\\Helper"},
+		{Kind: SymbolKindClass, Name: "Outer\\Inner\\Inside", Parent: "Outer\\Inner\\Base", Interfaces: "Outer\\Inner\\Contract"},
+		{Kind: SymbolKindProperty, Name: "Outer\\Inner\\Inside::$p", Parent: "Outer\\Inner\\Inside"},
+		{Kind: SymbolKindMethod, Name: "Outer\\Inner\\Inside::m", Parent: "Outer\\Inner\\Inside"},
 		{Kind: SymbolKindClass, Name: "Outer\\After"},
 		{Kind: SymbolKindFunction, Name: "Outer\\outerFn"},
 	})
@@ -296,21 +283,16 @@ namespace Outer {
 		[]string{"Outer\\Inner\\After", "Outer\\Inner\\outerFn", "Outer\\Inner\\OuterDep"})
 
 	wantEdges := []exp12TraitEdge{
-		{Kind: SymbolKindTraitUse, Class: "Outer\\Inside", Trait: "Outer\\Helper"},
+		{Kind: SymbolKindTraitUse, Class: "Outer\\Inner\\Inside", Trait: "Outer\\Inner\\Helper"},
 	}
 	if got := exp12TraitEdges(symbols); !reflect.DeepEqual(got, wantEdges) {
 		t.Fatalf("trait edges = %#v, want %#v", got, wantEdges)
 	}
 }
 
-// CHARACTERIZATION: this test pins current (surprising) behavior, not desired
-// behavior. Global declarations falling back to the first namespace is a known
-// quirk; update this test deliberately if it is fixed.
-//
-// TestExp12GlobalNamespaceFallback pins that top-level declarations outside a
-// braced namespace are not left unprefixed: they fall back to the document's
-// first non-empty namespace. A second named block keeps its own prefix, but
-// later global declarations still use the first namespace.
+// TestExp12GlobalNamespaceFallback pins global-block semantics: top-level
+// declarations and usages outside any braced namespace stay global, both before
+// and after named blocks, while each named block keeps its own prefix.
 func TestExp12GlobalNamespaceFallback(t *testing.T) {
 	src := `<?php
 class GlobalBefore {}
@@ -331,17 +313,17 @@ function globalAfter(AfterDep $x): void {}
 	}
 
 	exp12CheckDecls(t, symbols, []exp12Decl{
-		{Kind: SymbolKindClass, Name: "N\\GlobalBefore"},
-		{Kind: SymbolKindFunction, Name: "N\\globalFn"},
+		{Kind: SymbolKindClass, Name: "GlobalBefore"},
+		{Kind: SymbolKindFunction, Name: "globalFn"},
 		{Kind: SymbolKindClass, Name: "N\\Inside"},
 		{Kind: SymbolKindClass, Name: "M\\InM"},
-		{Kind: SymbolKindClass, Name: "N\\GlobalAfter"},
-		{Kind: SymbolKindFunction, Name: "N\\globalAfter"},
+		{Kind: SymbolKindClass, Name: "GlobalAfter"},
+		{Kind: SymbolKindFunction, Name: "globalAfter"},
 	})
 
 	exp12CheckUsageSet(t, symbols,
-		[]string{"N\\GlobalDep", "N\\AfterDep"},
-		[]string{"GlobalDep", "AfterDep", "M\\GlobalDep", "M\\AfterDep"})
+		[]string{"GlobalDep", "AfterDep"},
+		[]string{"N\\GlobalDep", "N\\AfterDep", "M\\GlobalDep", "M\\AfterDep"})
 
 	info := CachedNamespaceInfo(doc)
 	if info == nil {
@@ -354,8 +336,9 @@ function globalAfter(AfterDep $x): void {}
 
 // TestExp12UsageNamespaceCapture pins how a usage token is resolved: simple
 // names get the enclosing namespace, aliases resolve through use declarations,
-// names containing a backslash are kept verbatim (with or without a leading
-// backslash), and a leading backslash is never prefixed.
+// relative qualified names are prefixed with the enclosing namespace (with
+// alias expansion on the first segment), and leading-backslash names stay
+// global with the leading backslash preserved.
 func TestExp12UsageNamespaceCapture(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -393,13 +376,13 @@ class C { public function m(Alias $a): void { new Alias(); } }
 			forbidden: []string{"Alias", "App\\Alias"},
 		},
 		{
-			name: "qualified without leading backslash is verbatim",
+			name: "qualified without leading backslash gets enclosing namespace",
 			src: `<?php
 namespace App;
 class C { public function m(Sub\Thing $a): void { new Sub\Thing(); } }
 `,
-			want:      []string{"Sub\\Thing"},
-			forbidden: []string{"App\\Sub\\Thing", "Thing"},
+			want:      []string{"App\\Sub\\Thing"},
+			forbidden: []string{"Sub\\Thing", "Thing"},
 		},
 	}
 

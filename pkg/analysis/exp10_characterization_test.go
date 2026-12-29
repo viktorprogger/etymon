@@ -157,9 +157,10 @@ class UsesTraits {
 }
 
 // TestExp10TraitUseQualifiedNames pins how qualified and nested trait names
-// are recorded: names containing a backslash are kept verbatim (including a
-// leading backslash) and are not prefixed with the enclosing namespace or
-// resolved through an alias; simple names are namespace/alias resolved.
+// are recorded: relative qualified names are prefixed with the enclosing
+// namespace (their first segment may still resolve through a class alias),
+// leading-backslash names stay global with the leading backslash preserved,
+// and simple names are namespace/alias resolved.
 func TestExp10TraitUseQualifiedNames(t *testing.T) {
 	src := `<?php
 namespace App;
@@ -175,9 +176,9 @@ class Q {
 
 	want := []traitEdge{
 		{Kind: SymbolKindTraitUse, Class: "App\\Q", Trait: "\\Vendor\\Pkg\\Alpha"},
-		{Kind: SymbolKindTraitUse, Class: "App\\Q", Trait: "Vendor\\Pkg\\Beta"},
+		{Kind: SymbolKindTraitUse, Class: "App\\Q", Trait: "App\\Vendor\\Pkg\\Beta"},
 		{Kind: SymbolKindTraitUse, Class: "App\\Q", Trait: "App\\Local"},
-		{Kind: SymbolKindTraitUse, Class: "App\\Q", Trait: "Deep\\Nested\\Gamma"},
+		{Kind: SymbolKindTraitUse, Class: "App\\Q", Trait: "App\\Deep\\Nested\\Gamma"},
 		{Kind: SymbolKindTraitUse, Class: "App\\Q", Trait: "Vendor\\Pkg\\Aliased"},
 	}
 	got := traitEdges(exp10ExtractSymbols(t, src))

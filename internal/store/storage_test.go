@@ -96,7 +96,6 @@ func TestIndexFormatVersionMismatch_RecreatesDatabase(t *testing.T) {
 func TestIndexFormatVersion31_RecreatesPersistedSemanticRows(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test_version31_semantic_rows.db")
 	const oldIndexFormatVersion = 31
-	const plannedIndexFormatVersion = 32
 
 	storage, err := NewStorage(dbPath)
 	if err != nil {
@@ -149,8 +148,8 @@ func TestIndexFormatVersion31_RecreatesPersistedSemanticRows(t *testing.T) {
 	if err := storage.DB().QueryRow("PRAGMA user_version").Scan(&gotVersion); err != nil {
 		t.Fatalf("Failed to read user_version: %v", err)
 	}
-	if gotVersion != plannedIndexFormatVersion {
-		t.Fatalf("Expected user_version %d after recreating format %d, got %d", plannedIndexFormatVersion, oldIndexFormatVersion, gotVersion)
+	if gotVersion != IndexFormatVersion {
+		t.Fatalf("Expected user_version %d after recreating format %d, got %d", IndexFormatVersion, oldIndexFormatVersion, gotVersion)
 	}
 }
 

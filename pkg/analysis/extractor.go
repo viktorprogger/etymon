@@ -903,23 +903,179 @@ func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 	return info
 }
 
-func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byte, out map[string]string, classOut map[string]string, functionOut map[string]string, constOut map[string]string, explicitFunctionOut map[string]bool) {
-	if useDecl == nil {
-		return
-	}
+type parsedUseClause struct {
+	nameNode      *treesitter.Node
+	base          string
+	target        string
+	alias         string
+	explicitAlias bool
+	importType    string
+}
 
-	groupBase := ""
+// canonicalUseName validates and canonicalizes an imported name token. A
+// single leading backslash is allowed and dropped; empty segments, trailing
+// separators, repeated separators and non-identifier segments are rejected so
+// malformed use declarations never invent aliases or usage rows.
+func canonicalUseName(raw string) (string, bool) {
+	stripped := stripNamespaceTrivia(raw)
+	if stripped == "" {
+		return "", false
+	}
+	if strings.HasPrefix(stripped, "\\") {
+		stripped = stripped[1:]
+		if stripped == "" || strings.HasPrefix(stripped, "\\") {
+			return "", false
+		}
+	}
+	if strings.HasSuffix(stripped, "\\") || !isPHPQualifiedName(stripped) {
+		return "", false
+	}
+	return stripped, true
+}
+
+// useClauseHasAsToken reports whether the clause carries an `as` keyword. A
+// clause with `as` but no alias node is syntactically incomplete.
+func useClauseHasAsToken(clause *treesitter.Node) bool {
+	if clause == nil {
+		return false
+	}
+	for i := uint(0); i < clause.ChildCount(); i++ {
+		c := clause.Child(i)
+		if c != nil && c.Kind() == "as" {
+			return true
+		}
+	}
+	return false
+}
+
+// useDeclarationGroupBase returns the namespace prefix of a group use
+// declaration. The prefix is a direct named child of the declaration outside
+// the group node.
+func useDeclarationGroupBase(useDecl *treesitter.Node, content []byte) (string, bool) {
+	if useDecl == nil {
+		return "", false
+	}
 	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
 		c := useDecl.NamedChild(i)
 		if c == nil {
 			continue
 		}
-		if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
-			groupBase = canonicalNamespaceText(nodeText(c, content))
-			break
+		switch c.Kind() {
+		case "namespace_use_group":
+			return "", false
+		case "qualified_name", "namespace_name":
+			if c.HasError() {
+				return "", false
+			}
+			base, ok := canonicalUseName(nodeText(c, content))
+			if !ok || base == "" {
+				return "", false
+			}
+			return base, true
 		}
 	}
+	return "", false
+}
 
+// parseUseClause validates one namespace_use_clause and computes its canonical
+// target, implicit/explicit alias and effective import kind. Malformed clauses
+// report ok=false instead of producing guessed bindings.
+func parseUseClause(clause, useDecl, group *treesitter.Node, content []byte) (parsedUseClause, bool) {
+	if clause == nil || clause.Kind() != "namespace_use_clause" || clause.HasError() {
+		return parsedUseClause{}, false
+	}
+	nameNode := useClauseImportedNameNode(clause)
+	if nameNode == nil || nameNode.HasError() {
+		return parsedUseClause{}, false
+	}
+	imported, ok := canonicalUseName(nodeText(nameNode, content))
+	if !ok || imported == "" {
+		return parsedUseClause{}, false
+	}
+	aliasNode := useClauseAliasNode(clause, nameNode)
+	if aliasNode == nil && useClauseHasAsToken(clause) {
+		return parsedUseClause{}, false
+	}
+	alias := ""
+	explicitAlias := false
+	if aliasNode != nil {
+		if aliasNode.HasError() {
+			return parsedUseClause{}, false
+		}
+		alias = strings.TrimSpace(stripNamespaceTrivia(nodeText(aliasNode, content)))
+		if !isPHPIdentifier(alias) {
+			return parsedUseClause{}, false
+		}
+		explicitAlias = true
+	}
+	base := ""
+	if group != nil {
+		if group.HasError() {
+			return parsedUseClause{}, false
+		}
+		base, ok = useDeclarationGroupBase(useDecl, content)
+		if !ok || base == "" {
+			return parsedUseClause{}, false
+		}
+	}
+	target := imported
+	if base != "" {
+		target = base + "\\" + imported
+	}
+	if strings.HasPrefix(target, "\\") || !isPHPQualifiedName(target) {
+		return parsedUseClause{}, false
+	}
+	if alias == "" {
+		if idx := strings.LastIndex(target, "\\"); idx >= 0 {
+			alias = target[idx+1:]
+		} else {
+			alias = target
+		}
+	}
+	if !isPHPIdentifier(alias) {
+		return parsedUseClause{}, false
+	}
+	return parsedUseClause{
+		nameNode:      nameNode,
+		base:          base,
+		target:        target,
+		alias:         alias,
+		explicitAlias: explicitAlias,
+		importType:    useClauseEffectiveImportType(clause, content),
+	}, true
+}
+
+func applyUseAlias(parsed parsedUseClause, out map[string]string, classOut map[string]string, functionOut map[string]string, constOut map[string]string, explicitFunctionOut map[string]bool) {
+	alias := parsed.alias
+	target := parsed.target
+	if alias == "" || target == "" {
+		return
+	}
+	if out != nil {
+		out[alias] = target
+	}
+	if parsed.importType == "" && classOut != nil {
+		classOut[alias] = target
+	}
+	if parsed.importType == "function" && functionOut != nil {
+		functionOut[alias] = target
+		if explicitFunctionOut != nil {
+			if parsed.explicitAlias {
+				explicitFunctionOut[alias] = true
+			} else {
+				delete(explicitFunctionOut, alias)
+			}
+		}
+	}
+	if parsed.importType == "const" && constOut != nil {
+		constOut[alias] = target
+	}
+}
+
+func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byte, out map[string]string, classOut map[string]string, functionOut map[string]string, constOut map[string]string, explicitFunctionOut map[string]bool) {
+	if useDecl == nil || useDecl.HasError() {
+		return
+	}
 	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
 		child := useDecl.NamedChild(i)
 		if child == nil {
@@ -927,37 +1083,20 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 		}
 		switch child.Kind() {
 		case "namespace_use_clause":
-			clauseType := useClauseEffectiveImportType(child, content)
-			extractUseAliasFromUseClause(child, content, out, classOut, "", clauseType, functionOut, constOut, explicitFunctionOut)
+			if parsed, ok := parseUseClause(child, useDecl, nil, content); ok {
+				applyUseAlias(parsed, out, classOut, functionOut, constOut, explicitFunctionOut)
+			}
 		case "namespace_use_group":
-			baseNode := child.ChildByFieldName("prefix")
-			if baseNode == nil {
-				baseNode = child.ChildByFieldName("name")
-			}
-			if baseNode == nil {
-				for j := uint(0); j < child.NamedChildCount(); j++ {
-					c := child.NamedChild(j)
-					if c == nil {
-						continue
-					}
-					if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
-						baseNode = c
-						break
-					}
-				}
-			}
-			base := canonicalNamespaceText(nodeText(baseNode, content))
-			if base == "" {
-				base = groupBase
+			if child.HasError() {
+				continue
 			}
 			for j := uint(0); j < child.NamedChildCount(); j++ {
 				clause := child.NamedChild(j)
-				if clause == nil {
+				if clause == nil || clause.Kind() != "namespace_use_clause" {
 					continue
 				}
-				if clause.Kind() == "namespace_use_clause" {
-					clauseType := useClauseEffectiveImportType(clause, content)
-					extractUseAliasFromUseClause(clause, content, out, classOut, base, clauseType, functionOut, constOut, explicitFunctionOut)
+				if parsed, ok := parseUseClause(clause, useDecl, child, content); ok {
+					applyUseAlias(parsed, out, classOut, functionOut, constOut, explicitFunctionOut)
 				}
 			}
 		}
@@ -980,75 +1119,6 @@ func useDeclarationImportType(n *treesitter.Node, content []byte) string {
 		return kind
 	}
 	return ""
-}
-
-func extractUseAliasFromUseClause(clause *treesitter.Node, content []byte, out map[string]string, classOut map[string]string, basePrefix string, importType string, functionOut map[string]string, constOut map[string]string, explicitFunctionOut map[string]bool) {
-	if clause == nil {
-		return
-	}
-
-	nameNode := clause.ChildByFieldName("name")
-	aliasNode := clause.ChildByFieldName("alias")
-	if nameNode == nil {
-		for i := uint(0); i < clause.NamedChildCount(); i++ {
-			c := clause.NamedChild(i)
-			if c == nil {
-				continue
-			}
-			if c.Kind() == "qualified_name" || c.Kind() == "name" {
-				nameNode = c
-				break
-			}
-		}
-	}
-	if aliasNode == nil {
-		for i := uint(0); i < clause.NamedChildCount(); i++ {
-			c := clause.NamedChild(i)
-			if c == nil {
-				continue
-			}
-			if c.Kind() == "name" && (nameNode == nil || c.Id() != nameNode.Id()) {
-				aliasNode = c
-				break
-			}
-		}
-	}
-
-	full := canonicalNamespaceText(nodeText(nameNode, content))
-	if basePrefix != "" {
-		full = strings.TrimSuffix(basePrefix, "\\") + "\\" + strings.TrimPrefix(full, "\\")
-		full = strings.TrimPrefix(full, "\\")
-	}
-	if full == "" {
-		return
-	}
-
-	alias := canonicalNamespaceText(nodeText(aliasNode, content))
-	explicitAlias := alias != "" && aliasNode != nil
-	if alias == "" {
-		parts := strings.Split(full, "\\")
-		alias = parts[len(parts)-1]
-	}
-	if alias == "" {
-		return
-	}
-	out[alias] = full
-	if importType == "" && classOut != nil {
-		classOut[alias] = full
-	}
-	if importType == "function" && functionOut != nil {
-		functionOut[alias] = full
-		if explicitFunctionOut != nil {
-			if explicitAlias {
-				explicitFunctionOut[alias] = true
-			} else {
-				delete(explicitFunctionOut, alias)
-			}
-		}
-	}
-	if importType == "const" && constOut != nil {
-		constOut[alias] = full
-	}
 }
 
 // useClauseImportedNameNode returns the token node naming what a
@@ -1426,12 +1496,7 @@ func phpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext {
 		return []phpDocNamespaceContext{{Start: 0, End: len(content), Info: newEmptyNamespaceInfo()}}
 	}
 
-	type namespaceDef struct {
-		start, end int
-		name       string
-		braced     bool
-	}
-	var defs []namespaceDef
+	var defs []treesitter.Node
 	var uses []treesitter.Node
 	var walk func(*treesitter.Node)
 	walk = func(n *treesitter.Node) {
@@ -1440,22 +1505,7 @@ func phpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext {
 		}
 		switch n.Kind() {
 		case "namespace_definition":
-			r := n.Range()
-			name := ""
-			if nameNode := n.ChildByFieldName("name"); nameNode != nil {
-				name = canonicalNamespaceText(nodeText(nameNode, content))
-			}
-			body := n.ChildByFieldName("body")
-			end := int(r.EndByte) //nolint:gosec // tree-sitter positions are non-negative
-			if body != nil {
-				end = int(body.Range().EndByte) //nolint:gosec // tree-sitter positions are non-negative
-			}
-			defs = append(defs, namespaceDef{
-				start:  int(r.StartByte), //nolint:gosec // tree-sitter positions are non-negative
-				end:    end,
-				name:   name,
-				braced: body != nil,
-			})
+			defs = append(defs, *n)
 		case "namespace_use_declaration":
 			uses = append(uses, *n)
 		}
@@ -1464,52 +1514,225 @@ func phpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext {
 		}
 	}
 	walk(doc.Tree.RootNode())
-	sort.Slice(defs, func(i, j int) bool { return defs[i].start < defs[j].start })
 
-	buildInfo := func(start, end int, name string) phpDocNamespaceContext {
-		info := newEmptyNamespaceInfo()
-		info.Namespace = name
-		for i := range uses {
-			useStart := int(uses[i].Range().StartByte) //nolint:gosec // tree-sitter positions are non-negative
-			if useStart < start || useStart >= end {
-				continue
-			}
-			extractUseAliasesFromUseDeclaration(&uses[i], content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.ConstAliases, info.explicitFunctionAliases)
-		}
-		return phpDocNamespaceContext{Start: start, End: end, Info: info}
+	scopes := buildNamespaceScopes(defs, uses, content)
+	contexts := make([]phpDocNamespaceContext, 0, len(scopes.scopes)+1)
+	if len(content) > 0 {
+		contexts = append(contexts, phpDocNamespaceContext{Start: 0, End: len(content), Info: scopes.global})
 	}
-
-	if len(defs) == 0 {
-		return []phpDocNamespaceContext{buildInfo(0, len(content), "")}
-	}
-
-	contexts := make([]phpDocNamespaceContext, 0, len(defs)+1)
-	if defs[0].start > 0 {
-		contexts = append(contexts, buildInfo(0, defs[0].start, ""))
-	}
-	for i, def := range defs {
-		end := def.end
-		if !def.braced {
-			end = len(content)
-			if i+1 < len(defs) {
-				end = defs[i+1].start
-			}
+	for _, sc := range scopes.scopes {
+		if sc.end > sc.start {
+			contexts = append(contexts, phpDocNamespaceContext{Start: sc.start, End: sc.end, Info: sc.info})
 		}
-		if end <= def.start {
-			end = len(content)
-		}
-		contexts = append(contexts, buildInfo(def.start, end, def.name))
+	}
+	if len(contexts) == 0 {
+		contexts = append(contexts, phpDocNamespaceContext{Start: 0, End: len(content), Info: scopes.global})
 	}
 	return contexts
 }
 
 func phpDocNamespaceContextAt(contexts []phpDocNamespaceContext, offset int) *NamespaceInfo {
+	var best *phpDocNamespaceContext
+	bestSpan := 0
 	for i := range contexts {
-		if offset >= contexts[i].Start && offset < contexts[i].End {
-			return contexts[i].Info
+		c := &contexts[i]
+		if offset < c.Start || offset >= c.End {
+			continue
+		}
+		span := c.End - c.Start
+		if best == nil || span < bestSpan {
+			best = c
+			bestSpan = span
 		}
 	}
+	if best != nil && best.Info != nil {
+		return best.Info
+	}
 	return newEmptyNamespaceInfo()
+}
+
+// namespaceScopeRange maps one namespace block (or a semicolon namespace's
+// declaration-to-next-declaration range) to its own immutable NamespaceInfo.
+type namespaceScopeRange struct {
+	start int
+	end   int
+	info  *NamespaceInfo
+}
+
+// namespaceScopeIndex is the per-document namespace/alias scope table built
+// from the same query controls used for extraction.
+type namespaceScopeIndex struct {
+	scopes []namespaceScopeRange
+	global *NamespaceInfo
+}
+
+func (index *namespaceScopeIndex) atOffset(offset int) *NamespaceInfo {
+	if index == nil {
+		return newEmptyNamespaceInfo()
+	}
+	var best *NamespaceInfo
+	bestSpan := 0
+	for _, sc := range index.scopes {
+		if offset < sc.start || offset >= sc.end {
+			continue
+		}
+		span := sc.end - sc.start
+		if best == nil || span < bestSpan {
+			best = sc.info
+			bestSpan = span
+		}
+	}
+	if best != nil {
+		return best
+	}
+	if index.global != nil {
+		return index.global
+	}
+	return newEmptyNamespaceInfo()
+}
+
+func (index *namespaceScopeIndex) atNode(n *treesitter.Node) *NamespaceInfo {
+	if n == nil {
+		if index == nil {
+			return newEmptyNamespaceInfo()
+		}
+		if index.global != nil {
+			return index.global
+		}
+		return newEmptyNamespaceInfo()
+	}
+	return index.atOffset(int(n.Range().StartByte)) //nolint:gosec // tree-sitter positions are non-negative
+}
+
+// buildNamespaceScopes builds per-block namespace/alias scopes for braced
+// namespaces, unnamed global blocks, and semicolon namespace declarations.
+// Blocks never share alias tables and unnamed/global scopes never inherit a
+// namespace prefix.
+func buildNamespaceScopes(defNodes, useNodes []treesitter.Node, content []byte) *namespaceScopeIndex {
+	index := &namespaceScopeIndex{global: newEmptyNamespaceInfo()}
+	if len(defNodes) == 0 {
+		for i := range useNodes {
+			extractUseAliasesFromUseDeclaration(&useNodes[i], content, index.global.Aliases, index.global.ClassAliases, index.global.FunctionAliases, index.global.ConstAliases, index.global.explicitFunctionAliases)
+		}
+		return index
+	}
+
+	type defRange struct {
+		start  int
+		end    int
+		name   string
+		braced bool
+		info   *NamespaceInfo
+	}
+	recs := make([]defRange, 0, len(defNodes))
+	for i := range defNodes {
+		n := &defNodes[i]
+		r := n.Range()
+		start := int(r.StartByte) //nolint:gosec // tree-sitter positions are non-negative
+		end := int(r.EndByte)     //nolint:gosec // tree-sitter positions are non-negative
+		if start < 0 {
+			start = 0
+		}
+		if end > len(content) {
+			end = len(content)
+		}
+		if end < start {
+			end = start
+		}
+		name := ""
+		if nameNode := n.ChildByFieldName("name"); nameNode != nil {
+			name = canonicalNamespaceText(nodeText(nameNode, content))
+		}
+		recs = append(recs, defRange{
+			start:  start,
+			end:    end,
+			name:   name,
+			braced: n.ChildByFieldName("body") != nil,
+		})
+	}
+	sort.SliceStable(recs, func(i, j int) bool {
+		if recs[i].start != recs[j].start {
+			return recs[i].start < recs[j].start
+		}
+		return recs[i].end > recs[j].end
+	})
+	for i := range recs {
+		if recs[i].braced {
+			continue
+		}
+		end := len(content)
+		for j := i + 1; j < len(recs); j++ {
+			if recs[j].start > recs[i].start {
+				end = recs[j].start
+				break
+			}
+		}
+		if end < recs[i].start {
+			end = recs[i].start
+		}
+		recs[i].end = end
+	}
+	effectiveNames := make([]string, len(recs))
+	for i := range recs {
+		if recs[i].name == "" {
+			effectiveNames[i] = ""
+			recs[i].info = newEmptyNamespaceInfo()
+			continue
+		}
+		prefix := ""
+		bestParent := -1
+		bestSpan := 0
+		for j := 0; j < i; j++ {
+			if recs[j].start <= recs[i].start && recs[i].end <= recs[j].end {
+				span := recs[j].end - recs[j].start
+				if bestParent == -1 || span < bestSpan {
+					bestParent = j
+					bestSpan = span
+				}
+			}
+		}
+		if bestParent >= 0 && effectiveNames[bestParent] != "" {
+			prefix = effectiveNames[bestParent] + "\\"
+		}
+		effectiveNames[i] = prefix + recs[i].name
+		recs[i].info = newEmptyNamespaceInfo()
+		recs[i].info.Namespace = effectiveNames[i]
+	}
+
+	useOrder := make([]int, len(useNodes))
+	for i := range useOrder {
+		useOrder[i] = i
+	}
+	sort.SliceStable(useOrder, func(i, j int) bool {
+		return useNodes[useOrder[i]].StartByte() < useNodes[useOrder[j]].StartByte()
+	})
+	for _, idx := range useOrder {
+		u := &useNodes[idx]
+		start := int(u.StartByte()) //nolint:gosec // tree-sitter positions are non-negative
+		target := index.global
+		bestDef := -1
+		bestSpan := 0
+		for i := range recs {
+			if start < recs[i].start || start >= recs[i].end {
+				continue
+			}
+			span := recs[i].end - recs[i].start
+			if bestDef == -1 || span < bestSpan {
+				bestDef = i
+				bestSpan = span
+			}
+		}
+		if bestDef >= 0 {
+			target = recs[bestDef].info
+		}
+		extractUseAliasesFromUseDeclaration(u, content, target.Aliases, target.ClassAliases, target.FunctionAliases, target.ConstAliases, target.explicitFunctionAliases)
+	}
+
+	index.scopes = make([]namespaceScopeRange, 0, len(recs))
+	for i := range recs {
+		index.scopes = append(index.scopes, namespaceScopeRange{start: recs[i].start, end: recs[i].end, info: recs[i].info})
+	}
+	return index
 }
 
 func CountNamespaceDefinitions(content []byte) int {
@@ -1968,19 +2191,20 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		}
 	}
 
+	scopes := buildNamespaceScopes(namespaceDefs, namespaceUses, doc.Content)
 	nsInfo := namespaceInfoFromControls(namespaceDefs, namespaceUses, doc.Content)
 	doc.nsOnce.Do(func() {
 		doc.nsInfo = nsInfo
 	})
-	nsIndex := buildNamespaceRangeIndex(namespaceDefs, doc.Content)
 	useIndex := buildNamespaceUseRangeIndex(namespaceUses)
 
 	symbols := make([]Symbol, 0, len(pending))
 	usageSpans := make([]usageSpan, 0)
 	for i := range pending {
 		pc := &pending[i]
-		localNS := nsIndex.enclosing(&pc.node)
-		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, nsInfo, localNS, useIndex, useErrorFallback); s != nil {
+		scopeInfo := scopes.atNode(&pc.node)
+		localNS := scopeInfo.Namespace
+		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, scopeInfo, localNS, useIndex, useErrorFallback); s != nil {
 			symbols = append(symbols, *s)
 			if s.Kind == SymbolKindUsage {
 				usageSpans = append(usageSpans, usageSpan{
@@ -2002,8 +2226,8 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 			}
 			if n.Kind() == "function_call_expression" {
 				if fn := n.ChildByFieldName("function"); fn != nil && fn.Kind() == "relative_name" && !usageSpanCovered(usageSpans, int(fn.Range().StartByte), int(fn.Range().EndByte)) {
-					localNS := nsIndex.enclosing(fn)
-					if s := createSymbolFromCapture("usage", treesitter.QueryCapture{Node: *fn}, doc, nsInfo, localNS, useIndex, useErrorFallback); s != nil {
+					scopeInfo := scopes.atNode(fn)
+					if s := createSymbolFromCapture("usage", treesitter.QueryCapture{Node: *fn}, doc, scopeInfo, scopeInfo.Namespace, useIndex, useErrorFallback); s != nil {
 						symbols = append(symbols, *s)
 						usageSpans = append(usageSpans, usageSpan{start: int(s.Range.StartByte), end: int(s.Range.EndByte)})
 					}
@@ -2021,7 +2245,8 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	// adaptation clauses are query-equivalent, so they stay ahead of the edges.
 	var traitEdges []Symbol
 	for i := range traitUses {
-		usages, edges := extractTraitUseSymbolsFromDeclaration(&traitUses[i], doc, nsInfo, usageSpans)
+		scopeInfo := scopes.atNode(&traitUses[i])
+		usages, edges := extractTraitUseSymbolsFromDeclaration(&traitUses[i], doc, scopeInfo, usageSpans)
 		symbols = append(symbols, usages...)
 		traitEdges = append(traitEdges, edges...)
 	}
@@ -3097,13 +3322,49 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			FilePath:   doc.Path,
 		}
 
+	case "import_clause":
+		clause := &c.Node
+		var decl, group *treesitter.Node
+		for p := clause.Parent(); p != nil; p = p.Parent() {
+			switch p.Kind() {
+			case "namespace_use_group":
+				if group == nil {
+					group = p
+				}
+			case "namespace_use_declaration":
+				decl = p
+			}
+			if decl != nil {
+				break
+			}
+		}
+		if decl != nil && decl.HasError() {
+			return nil
+		}
+		if group != nil && group.HasError() {
+			return nil
+		}
+		parsed, ok := parseUseClause(clause, decl, group, doc.Content)
+		if !ok || parsed.nameNode == nil || parsed.target == "" {
+			return nil
+		}
+		return &Symbol{
+			Name:       parsed.target,
+			Kind:       SymbolKindUsage,
+			ParentName: "",
+			Interfaces: []string{},
+			Range:      makeRangeFromNode(*parsed.nameNode),
+			FilePath:   doc.Path,
+		}
+
 	case "usage":
 		name := resolveQualifiedNameWithNamespace(content, nsInfo, localNS)
-		// Import targets are already declaration-qualified in PHP; they are not
-		// resolved relative to the namespace containing the use statement.
+		// Import targets are emitted by the dedicated import_clause capture at
+		// their canonical name token; generic captures inside use declarations
+		// must not duplicate or invent malformed rows.
 		insideUse := useIndex.containsStart(c.Node.StartByte()) || (useErrorFallback && isInsideUseDeclaration(&c.Node))
 		if insideUse {
-			name = canonicalNamespaceText(content)
+			return nil
 		}
 		if p := c.Node.Parent(); p != nil {
 			switch p.Kind() {
@@ -3384,24 +3645,65 @@ func namespaceConstAlias(nsInfo *NamespaceInfo, name string) (string, bool) {
 	return canonical, true
 }
 
+// namespaceKeywordRest strips a leading case-insensitive `namespace\`
+// relative-name prefix, returning the remainder after the separator.
+func namespaceKeywordRest(name string) (string, bool) {
+	const prefix = "namespace\\"
+	if len(name) <= len(prefix) || !strings.EqualFold(name[:len(prefix)], prefix) {
+		return "", false
+	}
+	return name[len(prefix):], true
+}
+
+// expandQualifiedAlias expands an alias target followed by the remaining
+// qualified-name segments (which include their leading separator).
+func expandQualifiedAlias(target, suffix string) string {
+	target = canonicalNamespaceText(target)
+	if target == "" {
+		return ""
+	}
+	if suffix == "" || suffix == "\\" {
+		return target
+	}
+	return target + suffix
+}
+
 // resolveConstUsageName resolves a constant-expression usage name: qualified
-// names keep their existing form, unqualified names check exact `use const`
-// aliases, and remaining names qualify with the enclosing namespace.
+// names resolve first-segment class aliases or the enclosing namespace,
+// unqualified names check exact `use const` aliases, and leading-backslash
+// names remain global with the backslash preserved.
 func resolveConstUsageName(raw string, nsInfo *NamespaceInfo, localNS string) string {
 	name := stripNamespaceTrivia(raw)
 	if name == "" {
 		return ""
 	}
-	if strings.Contains(name, "\\") {
+	if strings.HasPrefix(name, "\\") {
+		return name
+	}
+	if localNS == "" && nsInfo != nil {
+		localNS = nsInfo.Namespace
+	}
+	if rest, ok := namespaceKeywordRest(name); ok {
+		if localNS != "" {
+			return localNS + "\\" + rest
+		}
+		return rest
+	}
+	if idx := strings.Index(name, "\\"); idx >= 0 {
+		first := name[:idx]
+		suffix := name[idx:]
+		if target, ok := namespaceClassAlias(nsInfo, first); ok {
+			return expandQualifiedAlias(target, suffix)
+		}
+		if localNS != "" {
+			return localNS + "\\" + name
+		}
 		return name
 	}
 	if target, ok := namespaceConstAlias(nsInfo, name); ok {
 		return target
 	}
-	if localNS == "" && nsInfo != nil {
-		localNS = nsInfo.Namespace
-	}
-	if localNS != "" && !strings.HasPrefix(name, "\\") {
+	if localNS != "" {
 		return localNS + "\\" + name
 	}
 	return name
@@ -3412,16 +3714,33 @@ func resolveQualifiedNameWithNamespace(name string, nsInfo *NamespaceInfo, names
 	if name == "" {
 		return ""
 	}
-	if strings.Contains(name, "\\") {
+	if strings.HasPrefix(name, "\\") {
+		return name
+	}
+	if namespace == "" && nsInfo != nil {
+		namespace = nsInfo.Namespace
+	}
+	if rest, ok := namespaceKeywordRest(name); ok {
+		if namespace != "" {
+			return namespace + "\\" + rest
+		}
+		return rest
+	}
+	if idx := strings.Index(name, "\\"); idx >= 0 {
+		first := name[:idx]
+		suffix := name[idx:]
+		if target, ok := namespaceClassAlias(nsInfo, first); ok {
+			return expandQualifiedAlias(target, suffix)
+		}
+		if namespace != "" {
+			return namespace + "\\" + name
+		}
 		return name
 	}
 	if alias, ok := namespaceClassAlias(nsInfo, name); ok {
 		return alias
 	}
-	if namespace == "" && nsInfo != nil {
-		namespace = nsInfo.Namespace
-	}
-	if namespace != "" && !strings.HasPrefix(name, "\\") {
+	if namespace != "" {
 		return namespace + "\\" + name
 	}
 	return name

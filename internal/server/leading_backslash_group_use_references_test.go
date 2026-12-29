@@ -146,11 +146,15 @@ function t(Foo $f): void {
 		got := groupUseNormalizeUsages(t, usages, fx.consumerPath)
 		groupUseAssertUsagesExact(t, "Consumer stored usages", got,
 			groupUseExpectedUsage(t, consumerSrc,
+				`use \App\{Foo, Bar};`, "Foo", 1, `App\Foo`),
+			groupUseExpectedUsage(t, consumerSrc,
+				`use \App\{Foo, Bar};`, "Bar", 1, `App\Bar`),
+			groupUseExpectedUsage(t, consumerSrc,
 				"function t(Foo $f): void {", "Foo", 1, `App\Foo`),
 			groupUseExpectedUsage(t, consumerSrc,
 				"$f->run();", "run", 1, `App\Foo::run`),
 		)
-		assert.Len(t, got, 2, "Consumer must have exactly the type-hint and call usages")
+		assert.Len(t, got, 4, "Consumer must have exactly the import-clause, type-hint, and call usages")
 	})
 
 	t.Run("HandleDefinition", func(t *testing.T) {
@@ -167,6 +171,9 @@ function t(Foo $f): void {
 			t, fx.fooSrc, "class Foo", "Foo", 1)
 		got := leadingBackslashReferenceSiteHandleReferences(t, fx.ts, fx.fooPath, declPos)
 		want := []protocol.Location{
+			leadingBackslashReferenceSiteLocation(
+				t, fx.consumerPath, consumerSrc,
+				`use \App\{Foo, Bar};`, "Foo", 1),
 			leadingBackslashReferenceSiteLocation(
 				t, fx.consumerPath, consumerSrc,
 				"function t(Foo $f): void {", "Foo", 1),
@@ -220,11 +227,15 @@ function t(F $f): void {
 		got := groupUseNormalizeUsages(t, usages, fx.consumerPath)
 		groupUseAssertUsagesExact(t, "Consumer stored usages", got,
 			groupUseExpectedUsage(t, consumerSrc,
+				`use \App\{Bar, Foo as F};`, "Bar", 1, `App\Bar`),
+			groupUseExpectedUsage(t, consumerSrc,
+				`use \App\{Bar, Foo as F};`, "Foo", 1, `App\Foo`),
+			groupUseExpectedUsage(t, consumerSrc,
 				"function t(F $f): void {", "F", 1, `App\Foo`),
 			groupUseExpectedUsage(t, consumerSrc,
 				"$f->run();", "run", 1, `App\Foo::run`),
 		)
-		assert.Len(t, got, 2, "aliased Consumer must have exactly the type-hint and call usages")
+		assert.Len(t, got, 4, "aliased Consumer must have exactly the import-clause, type-hint, and call usages")
 	})
 
 	t.Run("HandleDefinition", func(t *testing.T) {
@@ -241,6 +252,9 @@ function t(F $f): void {
 			t, fx.fooSrc, "class Foo", "Foo", 1)
 		got := leadingBackslashReferenceSiteHandleReferences(t, fx.ts, fx.fooPath, declPos)
 		want := []protocol.Location{
+			leadingBackslashReferenceSiteLocation(
+				t, fx.consumerPath, consumerSrc,
+				`use \App\{Bar, Foo as F};`, "Foo", 1),
 			leadingBackslashReferenceSiteLocation(
 				t, fx.consumerPath, consumerSrc,
 				"function t(F $f): void {", "F", 1),

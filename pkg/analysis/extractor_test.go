@@ -681,6 +681,10 @@ class C {
 	})
 }
 
+// TestExtractSymbolsTreeSitter_TraitInsteadofQualifiedNamesStayWhole pins that
+// trait adaptation qualified names stay whole tokens while resolving against the
+// enclosing namespace: a leading-backslash name stays global, and a relative
+// qualified name is prefixed with the enclosing namespace.
 func TestExtractSymbolsTreeSitter_TraitInsteadofQualifiedNamesStayWhole(t *testing.T) {
 	src := `<?php
 namespace App;
@@ -694,7 +698,7 @@ class C {
 	got := extractTraitAdaptationsForTest(t, src)
 	assertExtractedTraitAdaptations(t, got, []extractedTraitAdaptation{
 		{trait: "\\Vendor\\A", method: "foo"},
-		{trait: "Sub\\B", method: "foo", excluded: true},
+		{trait: "App\\Sub\\B", method: "foo", excluded: true},
 	})
 }
 
