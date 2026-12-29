@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"runtime"
@@ -90,19 +91,29 @@ const maxTraitAdaptationRecoveryPasses = 16
 //
 // It also repairs leading-backslash group use declarations (`use \App\{...}`),
 // which the grammar rejects by collapsing the declaration and the rest of the
-// file into an ERROR node. Each offending construct is sanitized in place while
-// preserving byte length and line breaks, so every recovered node keeps its
-// original source offset. This lets downstream extraction and type resolution
-// see the recovered members and imports while raw scanners still read the
-// original clause text.
+// file into an ERROR node, and nowdoc/heredoc closers whose closing label is
+// followed by a `.` concatenation (`EOD."\n",`, `SQL . ' '`), which the
+// tree-sitter scanner only accepts when followed by `;`, `,`, `)` or a
+// newline and otherwise swallows code up to a later ordinary closer (even with
+// zero parse errors). Each offending construct is sanitized in place while preserving
+// byte length and line breaks, so every recovered node keeps its original
+// source offset. This lets downstream extraction and type resolution see the
+// recovered members and imports while raw scanners still read the original
+// clause text.
 func recoverTraitAdaptationClassClose(content []byte, tree *treesitter.Tree) *treesitter.Tree {
 	if len(content) == 0 || tree == nil {
 		return tree
 	}
 	root := tree.RootNode()
-	if root == nil || !root.HasError() {
-		// Every repaired artifact originates from a parse error, so a tree
-		// without one never needs the recovery passes or the working copy.
+	if root == nil {
+		return tree
+	}
+	// Trait-adaptation and leading-backslash artifacts always leave parse
+	// errors behind, but a flexible heredoc closer can also be swallowed
+	// silently by a later ordinary closer, producing a clean tree that lost
+	// declarations. Only clean trees with no heredoc opener at all can skip
+	// recovery outright.
+	if !root.HasError() && !bytes.Contains(content, []byte("<<<")) {
 		return tree
 	}
 	// The working copy is allocated lazily: the first pass scans the original
@@ -110,35 +121,58 @@ func recoverTraitAdaptationClassClose(content []byte, tree *treesitter.Tree) *tr
 	var working []byte
 	scan := content
 	for pass := 0; pass < maxTraitAdaptationRecoveryPasses; pass++ {
-		ranges := findTraitAdaptationClassCloseRanges(tree.RootNode(), content)
-		ranges = append(ranges, findHiddenClassTraitAdaptationRanges(tree.RootNode(), scan)...)
-		groupRanges := findLeadingBackslashGroupUseRanges(tree, scan)
-		if len(ranges) == 0 && len(groupRanges) == 0 {
+		root = tree.RootNode()
+		if root == nil {
 			return tree
 		}
-		if working == nil {
-			working = append([]byte(nil), content...)
-			scan = working
+		var ranges [][2]int
+		var groupRanges [][2]int
+		if root.HasError() {
+			ranges = findTraitAdaptationClassCloseRanges(root, content)
+			ranges = append(ranges, findHiddenClassTraitAdaptationRanges(root, scan)...)
+			groupRanges = findLeadingBackslashGroupUseRanges(tree, scan)
 		}
-		seen := map[[2]int]bool{}
 		changed := false
-		for _, r := range ranges {
-			if seen[r] {
-				continue
+		if len(ranges) > 0 || len(groupRanges) > 0 {
+			if working == nil {
+				working = append([]byte(nil), content...)
+				scan = working
 			}
-			seen[r] = true
-			if sanitizeTraitAdaptationBlock(working, r[0], r[1]) {
-				changed = true
+			seen := map[[2]int]bool{}
+			for _, r := range ranges {
+				if seen[r] {
+					continue
+				}
+				seen[r] = true
+				if sanitizeTraitAdaptationBlock(working, r[0], r[1]) {
+					changed = true
+				}
+			}
+			seenGroup := map[int]bool{}
+			for _, r := range groupRanges {
+				if seenGroup[r[0]] {
+					continue
+				}
+				seenGroup[r[0]] = true
+				if sanitizeLeadingBackslashGroupUse(working, r[0]) {
+					changed = true
+				}
 			}
 		}
-		seenGroup := map[int]bool{}
-		for _, r := range groupRanges {
-			if seenGroup[r[0]] {
-				continue
-			}
-			seenGroup[r[0]] = true
-			if sanitizeLeadingBackslashGroupUse(working, r[0]) {
-				changed = true
+		if !changed && bytes.Contains(scan, []byte("<<<")) {
+			// The tree is in sync with `scan` here, so flexible heredoc
+			// closers can be matched against the current tree. This also runs
+			// for clean trees because a later ordinary closer can silently
+			// swallow code after a valid flexible `.` closer.
+			closers := candidateFlexibleHeredocClosers(findFlexibleHeredocClosers(scan), root, scan)
+			if len(closers) > 0 {
+				if working == nil {
+					working = append([]byte(nil), content...)
+					scan = working
+				}
+				if sanitizeFlexibleHeredocClosers(working, tree, closers) {
+					changed = true
+				}
 			}
 		}
 		if !changed {
@@ -1005,6 +1039,381 @@ func skipPHPHeredoc(content []byte, start int) int {
 		}
 	}
 	return len(content)
+}
+
+// flexibleHeredocCloserDelimiters lists, in preference order, the single-byte
+// substitutions the recovery tries at a flexible closer's `.`. `;` closes the
+// enclosing statement (assignment/return/expression context) and `,` closes an
+// argument or array element; both keep byte length and newlines intact so all
+// recovered node offsets and points still describe the original source.
+var flexibleHeredocCloserDelimiters = [...]byte{';', ','}
+
+// flexibleHeredocCloser identifies one lexically valid flexible heredoc
+// closer: the `.` continuation offset and the exact span of the matching
+// closing label. The label span is used to verify that a trial parse actually
+// ends that heredoc at the candidate instead of spanning to a later closer.
+type flexibleHeredocCloser struct {
+	dot        int
+	labelStart int
+	labelEnd   int
+}
+
+// findFlexibleHeredocClosers returns the valid flexible heredoc/nowdoc closers
+// whose closing line continues the expression with `.` (`LABEL . x` or
+// `LABEL.x`). tree-sitter's scanner generally only ends a heredoc when the
+// closing label is followed by `;`, `,`, `)` or a line break, so these valid
+// PHP flexible closers are not recognized reliably and can swallow the rest of
+// the file (or silently close at a later ordinary closer).
+//
+// The walk tracks heredoc/nowdoc state, so body text is never mistaken for a
+// closer, and a closing label must match the currently open opener label byte
+// for byte. Lines such as `SQLite .` (label followed by an identifier byte) or
+// `OTHER .` (non-matching label) stay body text, so malformed heredocs produce
+// no candidate and remain unrecovered.
+func findFlexibleHeredocClosers(buf []byte) []flexibleHeredocCloser {
+	var out []flexibleHeredocCloser
+	inPHP := false
+	for i := 0; i < len(buf); {
+		c := buf[i]
+		if !inPHP {
+			if c == '<' {
+				if tagEnd, ok := phpOpenTagEnd(buf, i, len(buf)); ok {
+					inPHP = true
+					i = tagEnd
+					continue
+				}
+			}
+			i++
+			continue
+		}
+		switch {
+		case c == '?' && i+1 < len(buf) && buf[i+1] == '>':
+			inPHP = false
+			i += 2
+		case isPHPSpaceByte(c):
+			i++
+		case c == '\'' || c == '"' || c == '`':
+			i = skipPHPQuotedString(buf, i, len(buf))
+		case c == '/' && i+1 < len(buf) && buf[i+1] == '/':
+			i = skipPHPLineComment(buf, i, len(buf))
+		case c == '#' && i+1 < len(buf) && buf[i+1] == '[':
+			i = skipPHP8Attribute(buf, i, len(buf))
+		case c == '#':
+			i = skipPHPLineComment(buf, i, len(buf))
+		case c == '/' && i+1 < len(buf) && buf[i+1] == '*':
+			i = skipPHPBlockComment(buf, i, len(buf))
+		case c == '<' && i+2 < len(buf) && buf[i+1] == '<' && buf[i+2] == '<':
+			label, bodyStart, ok := scanPHPHeredocOpening(buf, i)
+			if !ok {
+				i++
+				continue
+			}
+			dot, labelStart, labelEnd, resume := scanPHPHeredocClose(buf, label, bodyStart)
+			if dot >= 0 {
+				out = append(out, flexibleHeredocCloser{dot: dot, labelStart: labelStart, labelEnd: labelEnd})
+			}
+			i = resume
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// scanPHPHeredocOpening parses the heredoc/nowdoc opener at start (`<<<`) and
+// returns its unquoted label plus the offset of the first body byte, mirroring
+// the opener rules of skipPHPHeredoc.
+func scanPHPHeredocOpening(buf []byte, start int) (label []byte, bodyStart int, ok bool) {
+	if start < 0 || start+3 > len(buf) || buf[start] != '<' || buf[start+1] != '<' || buf[start+2] != '<' {
+		return nil, 0, false
+	}
+	i := start + 3
+	for i < len(buf) && (buf[i] == ' ' || buf[i] == '\t') {
+		i++
+	}
+	quote := byte(0)
+	if i < len(buf) && (buf[i] == '\'' || buf[i] == '"') {
+		quote = buf[i]
+		i++
+	}
+	labelStart := i
+	for i < len(buf) && isPHPHeredocLabelByte(buf[i]) {
+		i++
+	}
+	if i == labelStart {
+		return nil, 0, false
+	}
+	label = buf[labelStart:i]
+	if quote != 0 {
+		if i >= len(buf) || buf[i] != quote {
+			return nil, 0, false
+		}
+		i++
+	}
+	for i < len(buf) && buf[i] != '\n' {
+		i++
+	}
+	if i < len(buf) {
+		i++ // first byte of the body line
+	}
+	return label, i, true
+}
+
+// scanPHPHeredocClose searches the heredoc/nowdoc body starting at bodyStart
+// for a closing line for label. It returns the offset of the `.` of a flexible
+// closer (`LABEL . x` / `LABEL.x`), the closing label's span, and the offset
+// where PHP scanning resumes; dot is -1 when the heredoc ends in any other way
+// or is unterminated.
+//
+// PHP ends the string at the first line whose label is not followed by an
+// identifier byte, so a label line followed by any other tail (`LABEL 'x'`)
+// ends the heredoc without being a recoverable closer: scanning never looks
+// past it for a later line, which keeps recovery conservative.
+func scanPHPHeredocClose(buf []byte, label []byte, bodyStart int) (dot, labelStart, labelEnd, resume int) {
+	for i := bodyStart; i < len(buf); {
+		lineEnd := i
+		for lineEnd < len(buf) && buf[lineEnd] != '\n' && buf[lineEnd] != '\r' {
+			lineEnd++
+		}
+		next := lineEnd
+		if next < len(buf) {
+			if buf[next] == '\r' && next+1 < len(buf) && buf[next+1] == '\n' {
+				next += 2
+			} else {
+				next++
+			}
+		}
+		j := i
+		for j < lineEnd && (buf[j] == ' ' || buf[j] == '\t') {
+			j++
+		}
+		if lineEnd-j >= len(label) && bytesEqual(buf[j:j+len(label)], label) {
+			after := j + len(label)
+			if after == lineEnd || !isPHPHeredocLabelByte(buf[after]) {
+				k := after
+				for k < lineEnd && (buf[k] == ' ' || buf[k] == '\t') {
+					k++
+				}
+				switch {
+				case k >= lineEnd:
+					return -1, 0, 0, next
+				case buf[k] == '.':
+					return k, j, after, k + 1
+				case buf[k] == ';' || buf[k] == ',' || buf[k] == ')':
+					return -1, 0, 0, k + 1
+				default:
+					// The label closes the heredoc but with a tail that is neither
+					// a supported delimiter nor a `.` continuation; leave it alone.
+					return -1, 0, 0, after
+				}
+			}
+		}
+		i = next
+	}
+	return -1, 0, 0, len(buf)
+}
+
+// candidateFlexibleHeredocClosers keeps candidate closers that the current
+// tree actually misparses: either a heredoc/nowdoc node spans across the
+// candidate dot (the silent swallow case, which can occur with zero parse
+// errors), or the candidate line overlaps a parse error. A heredoc the parser
+// already closes at the candidate is never rewritten just because some
+// unrelated construct in the file failed to parse.
+func candidateFlexibleHeredocClosers(closers []flexibleHeredocCloser, root *treesitter.Node, buf []byte) []flexibleHeredocCloser {
+	if len(closers) == 0 || root == nil {
+		return nil
+	}
+	errRanges := collectParseErrorRanges(root, len(buf))
+	out := make([]flexibleHeredocCloser, 0, len(closers))
+	for _, closer := range closers {
+		dot := closer.dot
+		if dot < 0 || dot >= len(buf) {
+			continue
+		}
+		if treeHeredocEndsAtLabel(root, closer) {
+			// The current tree already ends this heredoc at the candidate.
+			continue
+		}
+		if heredocSpansOffset(root, dot) {
+			out = append(out, closer)
+			continue
+		}
+		if flexibleHeredocLineOverlapsErrors(dot, errRanges, buf) {
+			out = append(out, closer)
+		}
+	}
+	return out
+}
+
+// heredocSpansOffset reports whether a heredoc or nowdoc node strictly
+// contains offset, which means the parser has not ended that string at a
+// flexible closer located at offset.
+func heredocSpansOffset(root *treesitter.Node, offset int) bool {
+	found := false
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		switch n.Kind() {
+		case "heredoc", "nowdoc":
+			if int(n.StartByte()) < offset && offset < int(n.EndByte()) {
+				found = true
+				return
+			}
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+	walk(root)
+	return found
+}
+
+// flexibleHeredocLineOverlapsErrors reports whether any parse error range
+// overlaps the line carrying the candidate dot.
+func flexibleHeredocLineOverlapsErrors(dot int, errRanges [][2]int, buf []byte) bool {
+	if len(errRanges) == 0 || dot < 0 || dot >= len(buf) {
+		return false
+	}
+	lineStart := dot
+	for lineStart > 0 && buf[lineStart-1] != '\n' && buf[lineStart-1] != '\r' {
+		lineStart--
+	}
+	lineEnd := dot
+	for lineEnd < len(buf) && buf[lineEnd] != '\n' && buf[lineEnd] != '\r' {
+		lineEnd++
+	}
+	for _, r := range errRanges {
+		if r[0] < lineEnd && lineStart < r[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// collectParseErrorRanges returns the byte ranges of every ERROR and MISSING
+// node in the tree, clamped to contentLen.
+func collectParseErrorRanges(n *treesitter.Node, contentLen int) [][2]int {
+	var out [][2]int
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.IsError() || n.IsMissing() {
+			start, end := clampNodeByteRange(n, contentLen)
+			out = append(out, [2]int{start, end})
+			return
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+	walk(n)
+	return out
+}
+
+// treeHeredocEndsAtLabel reports whether the trial tree has a heredoc/nowdoc
+// that opened before the closer and ends exactly at the candidate closing
+// label, with no heredoc/nowdoc spanning across the candidate dot.
+func treeHeredocEndsAtLabel(root *treesitter.Node, closer flexibleHeredocCloser) bool {
+	if root == nil {
+		return false
+	}
+	endsAtLabel := false
+	spansDot := false
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
+		if n == nil {
+			return
+		}
+		switch n.Kind() {
+		case "heredoc", "nowdoc":
+			start, end := int(n.StartByte()), int(n.EndByte())
+			if end == closer.labelEnd && start < closer.labelStart {
+				endsAtLabel = true
+			}
+			if start < closer.dot && closer.dot < end {
+				spansDot = true
+			}
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
+		}
+	}
+	walk(root)
+	return endsAtLabel && !spansDot
+}
+
+// sanitizeFlexibleHeredocClosers rewrites each flexible closer's `.` in the
+// working copy with a delimiter that keeps the parse no worse than baseline
+// and structurally ends the heredoc at the candidate closing label. A trial is
+// only accepted when the heredoc no longer spans across the candidate dot, so
+// malformed input is never rewritten speculatively. The function reports
+// whether anything changed.
+func sanitizeFlexibleHeredocClosers(working []byte, tree *treesitter.Tree, closers []flexibleHeredocCloser) bool {
+	if len(working) == 0 || tree == nil || len(closers) == 0 {
+		return false
+	}
+	baseline := countParseErrorNodes(tree.RootNode())
+	changed := false
+	for _, closer := range closers {
+		dot := closer.dot
+		if dot < 0 || dot >= len(working) || working[dot] != '.' {
+			continue
+		}
+		best := byte(0)
+		bestErrors := baseline
+		for _, delimiter := range flexibleHeredocCloserDelimiters {
+			working[dot] = delimiter
+			errors, valid := parseFlexibleHeredocTrial(working, closer)
+			if !valid || errors > baseline {
+				continue
+			}
+			if best == 0 || errors < bestErrors {
+				best, bestErrors = delimiter, errors
+			}
+		}
+		if best == 0 {
+			working[dot] = '.'
+			continue
+		}
+		working[dot] = best
+		baseline = bestErrors
+		changed = true
+	}
+	return changed
+}
+
+// parseFlexibleHeredocTrial parses content and reports its ERROR/MISSING node
+// count plus whether the candidate heredoc structurally ends at the closer.
+func parseFlexibleHeredocTrial(content []byte, closer flexibleHeredocCloser) (int, bool) {
+	tree, err := parsePHPTree(content)
+	if err != nil || tree == nil {
+		return 0, false
+	}
+	defer tree.Close()
+	root := tree.RootNode()
+	if root == nil {
+		return 0, false
+	}
+	return countParseErrorNodes(root), treeHeredocEndsAtLabel(root, closer)
+}
+
+// countParseErrorNodes counts the ERROR and MISSING nodes in a subtree.
+func countParseErrorNodes(n *treesitter.Node) int {
+	if n == nil {
+		return 0
+	}
+	count := 0
+	if n.IsError() || n.IsMissing() {
+		count++
+	}
+	for i := uint(0); i < n.ChildCount(); i++ {
+		count += countParseErrorNodes(n.Child(i))
+	}
+	return count
 }
 
 func isPHPHeredocLabelByte(c byte) bool {
