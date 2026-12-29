@@ -17,7 +17,8 @@ func (r *localResolver) recordMethodCall(n *treesitter.Node) {
 	position := uint32(nameNode.Range().StartByte) //nolint:gosec // tree-sitter positions are non-negative
 	isThis := obj.Kind() == "variable_name" && nodeText(obj, r.doc.Content) == "$this"
 
-	classes := r.exprType(obj).TopLevelClassNames()
+	receiver := r.exprType(obj)
+	classes := receiver.TopLevelClassNames()
 	if len(classes) == 0 {
 		if isThis {
 			// An unbound `$this` must never retain the extractor's provisional
@@ -46,8 +47,15 @@ func (r *localResolver) recordMethodCall(n *treesitter.Node) {
 	}
 
 	// Only a unique target is safe: two candidate branches would otherwise
-	// bind the usage to an arbitrary one of them.
+	// bind the usage to an arbitrary one of them. A union whose candidates all
+	// declare the same member spelling and share one candidate ancestor can
+	// collapse to that ancestor declaration.
 	matches = dedupeFold(matches)
+	if len(matches) > 1 && receiverAllowsAncestorCollapse(receiver) {
+		if collapsed, ok := r.collapseAncestorMethodMatch(matches); ok {
+			matches = []string{collapsed}
+		}
+	}
 	if len(matches) == 1 {
 		r.fixes[position] = matches[0]
 	} else if isThis {
@@ -56,6 +64,118 @@ func (r *localResolver) recordMethodCall(n *treesitter.Node) {
 		// enclosing-class owner; degrade to the bare member name.
 		r.fixes[position] = method
 	}
+}
+
+// receiverAllowsAncestorCollapse reports whether a receiver union is eligible
+// for ancestor collapse. An empty/unknown conjunct or member, or a builtin
+// member that is object-capable or ambiguous (for example `scalar` or `object`),
+// leaves open a non-class branch, so the class candidates must not be collapsed
+// onto one ancestor declaration. `null` and non-object value builtins such as
+// `string` cannot be the runtime receiver class branch and stay eligible.
+func receiverAllowsAncestorCollapse(receiver Type) bool {
+	if receiver.IsUnknown() {
+		return false
+	}
+	for _, conjunct := range receiver.Union {
+		if len(conjunct.Members) == 0 {
+			return false
+		}
+		for _, member := range conjunct.Members {
+			if member.Name == "" {
+				return false
+			}
+			if member.Builtin && receiverBlocksAncestorCollapseBuiltin(member.Name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// receiverBlocksAncestorCollapseBuiltin reports whether a builtin member name is
+// object-capable or ambiguous enough to be the runtime receiver branch, in which
+// case ancestor collapse of the class candidates would be unsound.
+func receiverBlocksAncestorCollapseBuiltin(name string) bool {
+	switch {
+	case strings.EqualFold(name, "scalar"),
+		strings.EqualFold(name, "mixed"),
+		strings.EqualFold(name, "object"),
+		strings.EqualFold(name, "callable"),
+		strings.EqualFold(name, "iterable"):
+		return true
+	default:
+		return false
+	}
+}
+
+// collapseAncestorMethodMatch resolves a union of method candidates to one
+// declaration when every candidate shares the same declared member spelling
+// (case-insensitive) and one candidate owner is an ancestor of every other
+// candidate owner. Sibling, unrelated, differently-spelled or unverifiable
+// candidates are left unresolved.
+func (r *localResolver) collapseAncestorMethodMatch(matches []string) (string, bool) {
+	if len(matches) < 2 || r.resolution == nil {
+		return "", false
+	}
+	type candidate struct {
+		match    string
+		owner    string
+		declared string
+	}
+	cands := make([]candidate, 0, len(matches))
+	for _, match := range matches {
+		idx := strings.LastIndex(match, "::")
+		if idx <= 0 || idx+2 >= len(match) {
+			return "", false
+		}
+		owner := normalizeLookupSymbol(match[:idx])
+		declared := match[idx+2:]
+		if owner == "" || declared == "" {
+			return "", false
+		}
+		cands = append(cands, candidate{match: match, owner: owner, declared: declared})
+	}
+	for _, c := range cands[1:] {
+		if !strings.EqualFold(c.declared, cands[0].declared) {
+			return "", false
+		}
+	}
+	ancestry := make([]map[string]bool, len(cands))
+	for i, c := range cands {
+		names := r.ancestorNames(c.owner)
+		if len(names) == 0 {
+			return "", false
+		}
+		set := make(map[string]bool, len(names)+1)
+		set[strings.ToLower(c.owner)] = true
+		for _, name := range names {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			r.recordDep(name)
+			set[strings.ToLower(normalizeLookupSymbol(name))] = true
+		}
+		ancestry[i] = set
+	}
+	for i, root := range cands {
+		rootKey := strings.ToLower(root.owner)
+		coversAll := true
+		for j := range cands {
+			if i == j {
+				continue
+			}
+			if !ancestry[j][rootKey] {
+				coversAll = false
+				break
+			}
+		}
+		if coversAll {
+			r.recordDep(root.owner)
+			return root.match, true
+		}
+	}
+	return "", false
 }
 
 func (r *localResolver) recordScopedCall(n *treesitter.Node) {
@@ -175,12 +295,14 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 			args := r.callArguments(argumentsNode(n))
 			if sig, ok := r.methods[strings.ToLower(named.Name+"::"+method)]; ok {
 				bindings := r.ownerScopedReceiverBindings(named.Name, named.Args, sig.Class)
-				callTemplates := append(append(TemplateParams{}, r.templateParamsOf(sig.Class)...), sig.Params...)
+				classTemplates := r.templateParamsOf(sig.Class)
 				methodTemplates := r.templateParamsOf(sig.Class + "::" + method)
 				if len(methodTemplates) == 0 {
 					methodTemplates = sig.Params
 				}
+				callTemplates := append(append(TemplateParams{}, classTemplates...), methodTemplates...)
 				bindings = mergeMethodCallTemplateBindings(bindings, methodTemplates, bindCallTemplates(callTemplates, r.paramTypesOf(sig.Class+"::"+method), args))
+				bindings = fillTemplateFallbacks(bindings, methodTemplates, classTemplates)
 				out = unionTypes(out, r.resolveMarkers(sig.Return.Substitute(bindings), sig.Class))
 				continue
 			}
@@ -197,15 +319,17 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 					}
 					bindings = r.ownerScopedReceiverBindings(named.Name, named.Args, source)
 					methodTemplates := r.templateParamsOf(source + "::" + method)
-					callTemplates := append(append(TemplateParams{}, r.templateParamsOf(source)...), methodTemplates...)
+					classTemplates := r.templateParamsOf(source)
+					callTemplates := append(append(TemplateParams{}, classTemplates...), methodTemplates...)
 					bindings = mergeMethodCallTemplateBindings(bindings, methodTemplates, bindCallTemplates(callTemplates, r.paramTypesOf(source+"::"+method), args))
+					bindings = fillTemplateFallbacks(bindings, methodTemplates, classTemplates)
 					if !strings.EqualFold(source, owner) {
 						if sourceType, ok := r.methodReturn(source, method); ok {
 							typ = sourceType
 						}
 					}
 				} else {
-					bindings = r.seedUnknownTemplateParams(bindings, named.Name, named.Name+"::"+method)
+					bindings = r.seedUnknownTemplateParams(bindings, named.Name+"::"+method, named.Name)
 				}
 				out = unionTypes(out, typ.Substitute(bindings))
 			}
@@ -237,7 +361,7 @@ func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
 			if typ, ok := r.propertyType(named.Name, prop); ok {
 				owner := r.propertyOwner(named.Name, prop)
 				bindings := r.ownerScopedReceiverBindings(named.Name, named.Args, owner)
-				bindings = r.seedUnknownTemplateParams(bindings, named.Name, owner)
+				bindings = r.seedUnknownTemplateParams(bindings, owner, named.Name)
 				out = unionTypes(out, typ.Substitute(bindings))
 				continue
 			}
@@ -276,35 +400,55 @@ func (r *localResolver) ownerScopedReceiverBindings(receiver string, args []Type
 	return r.ancestorBindings(receiver, args, owner)
 }
 
-// seedUnknownTemplateParams makes every declared template parameter of the
-// supplied declarations explicitly unknown unless already bound, so unresolved
-// template names never survive substitution as literal class identifiers.
-func (r *localResolver) seedUnknownTemplateParams(bindings TemplateBindings, classes ...string) TemplateBindings {
+// fillTemplateFallbacks fills absent or unknown template bindings from the
+// declared bounds of the supplied template parameter lists, highest precedence
+// first. A non-empty bound seeds the binding; an unbounded template is seeded
+// as unknown so unresolved template names never survive substitution as
+// literal class identifiers. Concrete bindings are never overridden, and a
+// name declared by a higher-precedence list shadows lower-precedence bounds.
+func fillTemplateFallbacks(bindings TemplateBindings, declarations ...TemplateParams) TemplateBindings {
 	var out TemplateBindings
-	for name, value := range bindings {
-		if out == nil {
-			out = make(TemplateBindings, len(bindings))
+	if len(bindings) > 0 {
+		out = make(TemplateBindings, len(bindings))
+		for name, value := range bindings {
+			out[name] = value
 		}
-		out[name] = value
 	}
-	for _, class := range classes {
-		if strings.TrimSpace(class) == "" {
-			continue
-		}
-		for _, param := range r.templateParamsOf(class) {
-			if param.Name == "" {
+	seen := make(map[string]bool)
+	for _, params := range declarations {
+		for _, param := range params {
+			if param.Name == "" || seen[param.Name] {
 				continue
 			}
-			if _, ok := out[param.Name]; ok {
+			seen[param.Name] = true
+			if old, ok := out[param.Name]; ok && !old.IsUnknown() {
 				continue
 			}
 			if out == nil {
 				out = make(TemplateBindings)
 			}
-			out[param.Name] = Type{}
+			if !param.Bound.IsUnknown() {
+				out[param.Name] = param.Bound
+			} else {
+				out[param.Name] = Type{}
+			}
 		}
 	}
 	return out
+}
+
+// seedUnknownTemplateParams seeds every declared template parameter of the
+// supplied symbols (highest precedence first) with its declared bound when
+// present, or unknown otherwise.
+func (r *localResolver) seedUnknownTemplateParams(bindings TemplateBindings, symbols ...string) TemplateBindings {
+	declarations := make([]TemplateParams, 0, len(symbols))
+	for _, symbol := range symbols {
+		if strings.TrimSpace(symbol) == "" {
+			continue
+		}
+		declarations = append(declarations, r.templateParamsOf(symbol))
+	}
+	return fillTemplateFallbacks(bindings, declarations...)
 }
 
 func (r *localResolver) scopedCallType(n *treesitter.Node) Type {
@@ -318,11 +462,30 @@ func (r *localResolver) scopedCallType(n *treesitter.Node) Type {
 		return Type{}
 	}
 	method := nodeText(nameNode, r.doc.Content)
+	args := r.callArguments(argumentsNode(n))
 	if sig, ok := r.methods[strings.ToLower(class+"::"+method)]; ok {
-		return r.resolveMarkers(sig.Return, sig.Class)
+		classTemplates := r.templateParamsOf(sig.Class)
+		methodTemplates := r.templateParamsOf(sig.Class + "::" + method)
+		if len(methodTemplates) == 0 {
+			methodTemplates = sig.Params
+		}
+		callTemplates := append(append(TemplateParams{}, classTemplates...), methodTemplates...)
+		bindings := bindCallTemplates(callTemplates, r.paramTypesOf(sig.Class+"::"+method), args)
+		bindings = fillTemplateFallbacks(bindings, methodTemplates, classTemplates)
+		return r.resolveMarkers(sig.Return.Substitute(bindings), sig.Class)
 	}
 	if typ, ok := r.methodReturn(class, method); ok {
-		return typ
+		owner, _ := r.methodOwner(class, method)
+		source := owner
+		if source == "" {
+			source = class
+		}
+		classTemplates := r.templateParamsOf(source)
+		methodTemplates := r.templateParamsOf(source + "::" + method)
+		callTemplates := append(append(TemplateParams{}, classTemplates...), methodTemplates...)
+		bindings := bindCallTemplates(callTemplates, r.paramTypesOf(source+"::"+method), args)
+		bindings = fillTemplateFallbacks(bindings, methodTemplates, classTemplates)
+		return typ.Substitute(bindings)
 	}
 	return Type{}
 }

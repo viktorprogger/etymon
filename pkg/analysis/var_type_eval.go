@@ -30,8 +30,16 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 				}
 				r.recordDep(class)
 				args := r.callArguments(argumentsNode(n))
-				constructorTemplates := append(append(TemplateParams{}, r.templateParamsOf(class)...), r.templateParamsOf(class+"::__construct")...)
+				classTemplates := r.templateParamsOf(class)
+				ctorTemplates := r.templateParamsOf(class + "::__construct")
+				if len(ctorTemplates) == 0 {
+					if sig, ok := r.methods[strings.ToLower(class+"::__construct")]; ok {
+						ctorTemplates = sig.Params
+					}
+				}
+				constructorTemplates := append(append(TemplateParams{}, classTemplates...), ctorTemplates...)
 				bindings := bindCallTemplates(constructorTemplates, r.paramTypesOf(class+"::__construct"), args)
+				bindings = fillTemplateFallbacks(bindings, ctorTemplates, classTemplates)
 				return r.genericClassType(class, bindings)
 			case "anonymous_class":
 				return Type{}
@@ -75,10 +83,13 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 		for _, candidate := range candidates {
 			if sig, ok := r.functions[strings.ToLower(candidate)]; ok {
 				bindings := bindCallTemplates(sig.Params, r.paramTypesOf(sig.Name), args)
+				bindings = fillTemplateFallbacks(bindings, sig.Params)
 				return r.resolveMarkers(sig.Return.Substitute(bindings), sig.Name)
 			}
 			if typ, ok := r.functionReturn(candidate); ok {
-				bindings := bindCallTemplates(r.templateParamsOf(candidate), r.paramTypesOf(candidate), args)
+				templates := r.templateParamsOf(candidate)
+				bindings := bindCallTemplates(templates, r.paramTypesOf(candidate), args)
+				bindings = fillTemplateFallbacks(bindings, templates)
 				return typ.Substitute(bindings)
 			}
 		}
@@ -162,9 +173,48 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 	return Type{}
 }
 
-// elementType interprets generic arguments of a container.
+// hasNonEmptyArray reports whether t carries a non-empty-array member.
+func hasNonEmptyArray(t Type) bool {
+	for _, conjunct := range t.Union {
+		for _, m := range conjunct.Members {
+			if m.Builtin && m.Name == "non-empty-array" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// elementType interprets generic arguments of a container, including builtin
+// non-empty-array<T> and non-empty-array<K,T> which match array semantics.
 func (r *localResolver) elementType(t Type) Type {
-	return t.ElementTypeWith(r.isTraversable)
+	if !hasNonEmptyArray(t) {
+		return t.ElementTypeWith(r.isTraversable)
+	}
+	var out Type
+	for _, conjunct := range t.Union {
+		if len(conjunct.Members) != 1 {
+			return Type{}
+		}
+		m := conjunct.Members[0]
+		if m.Builtin && m.Name == "non-empty-array" {
+			switch {
+			case len(m.Args) == 1:
+				out = unionTypes(out, m.Args[0])
+			case len(m.Args) >= 2:
+				out = unionTypes(out, m.Args[1])
+			default:
+				return Type{}
+			}
+			continue
+		}
+		elem := Type{Union: []Conjunct{conjunct}}.ElementTypeWith(r.isTraversable)
+		if elem.IsUnknown() {
+			return Type{}
+		}
+		out = unionTypes(out, elem)
+	}
+	return out
 }
 
 // classStringType is class-string<T> for one named class T.
@@ -216,9 +266,37 @@ func classStringTarget(t Type) (string, bool) {
 	return target.Name, true
 }
 
-// keyType interprets generic key arguments of a container.
+// keyType interprets generic key arguments of a container, including builtin
+// non-empty-array<T> (int keys) and non-empty-array<K,T>.
 func (r *localResolver) keyType(t Type) Type {
-	return t.KeyType()
+	if !hasNonEmptyArray(t) {
+		return t.KeyType()
+	}
+	intType := Type{Union: []Conjunct{{Members: []NamedType{{Name: "int", Builtin: true}}}}}
+	var out Type
+	for _, conjunct := range t.Union {
+		if len(conjunct.Members) != 1 {
+			return Type{}
+		}
+		m := conjunct.Members[0]
+		if m.Builtin && m.Name == "non-empty-array" {
+			switch {
+			case len(m.Args) == 1:
+				out = unionTypes(out, intType)
+			case len(m.Args) >= 2:
+				out = unionTypes(out, m.Args[0])
+			default:
+				return Type{}
+			}
+			continue
+		}
+		key := Type{Union: []Conjunct{conjunct}}.KeyType()
+		if key.IsUnknown() {
+			return Type{}
+		}
+		out = unionTypes(out, key)
+	}
+	return out
 }
 
 func namedClassType(name string) Type {
