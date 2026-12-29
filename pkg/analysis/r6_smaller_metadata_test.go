@@ -901,3 +901,616 @@ class RealWriter {
 		r6smAssertZeroEdits(t, "FindPhpDocEditsForMemberKind(method)", src, methodEdits)
 	})
 }
+
+// Regression tests for WS6b: by-reference and variadic PHPDoc parameters keep
+// declaration-side normalized metadata keys ($logger/$values) while markers
+// stay out of type ranges, edits, usages, and dependencies.
+
+func TestR6SmallerMetadataByRefParamTypes(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+use Vendor\Thing;
+
+/** @param int &$logger */
+function typeFirst(&$logger) {}
+
+/** @param int & $logger */
+function typeFirstSpaced(&$logger) {}
+
+/** @param $logger int */
+function varFirst(&$logger) {}
+
+/** @param &$logger int */
+function varFirstByRef(&$logger) {}
+
+/** @param Thing &$logger */
+function classTypeFirst(&$logger) {}
+
+/** @param $logger Thing */
+function classVarFirst(&$logger) {}
+`)
+	syms := r6smExtractSymbols(t, string(src))
+	wantParams := map[string]string{
+		"App\\typeFirst":       "$logger=int",
+		"App\\typeFirstSpaced": "$logger=int",
+		"App\\varFirst":        "$logger=int",
+		"App\\varFirstByRef":   "$logger=int",
+		"App\\classTypeFirst":  "$logger=Vendor\\Thing",
+		"App\\classVarFirst":   "$logger=Vendor\\Thing",
+	}
+	for symbol, want := range wantParams {
+		if got := r6smSymbolField(t, syms, symbol, "params"); got != want {
+			t.Errorf("%s ParamTypes = %q, want %q", symbol, got, want)
+		}
+	}
+
+	wantRanges := []string{"int", "int", "int", "int", "Thing", "Thing"}
+	if got := r6smRangeTexts(t, src); !reflect.DeepEqual(got, wantRanges) {
+		t.Errorf("FindPhpDocTypeRanges = %q, want %q", got, wantRanges)
+	}
+
+	usages := r6smUsageRows(t, src)
+	wantUsages := []string{
+		"Vendor\\Thing@Thing",
+		"Vendor\\Thing@Thing",
+	}
+	if got := r6smUsageSummaries(usages); !reflect.DeepEqual(got, wantUsages) {
+		t.Errorf("ExtractPhpDocUsageSymbols = %q, want %q", got, wantUsages)
+	}
+
+	thingEdits := FindPhpDocEditsForSymbol(src, "Vendor\\Thing", "Vendor\\RenamedThing")
+	if got, want := r6smEditSummaries(r6smEditRows(t, src, thingEdits)), []string{"Thing->RenamedThing", "Thing->RenamedThing"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("FindPhpDocEditsForSymbol(Vendor\\Thing) = %q, want %q", got, want)
+	}
+
+	r6smAssertNoRangesOverlapToken(t, src, "$logger", "by-ref param types")
+	r6smAssertNoRangesOverlapToken(t, src, "&", "by-ref param types")
+	r6smAssertNoEditsOverlapToken(t, src, "$logger", "by-ref param types", thingEdits)
+	r6smAssertNoEditsOverlapToken(t, src, "&", "by-ref param types", thingEdits)
+	r6smAssertNoUsagesOverlapToken(t, src, "$logger", "by-ref param types", usages)
+	r6smAssertNoUsagesOverlapToken(t, src, "&", "by-ref param types", usages)
+}
+
+func TestR6SmallerMetadataByRefVariadicMarkers(t *testing.T) {
+	tests := []struct {
+		name       string
+		native     string
+		doc        string
+		wantParams string
+		wantRanges []string
+	}{
+		{
+			name:       "variadic_plain",
+			native:     "...$values",
+			doc:        "@param int ...$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "variadic_byref_marker",
+			native:     "...$values",
+			doc:        "@param int &...$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "byref_variadic_native_plain_marker",
+			native:     "&...$values",
+			doc:        "@param int ...$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "byref_variadic_native_byref_marker",
+			native:     "&...$values",
+			doc:        "@param int &...$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "spaced_ellipsis",
+			native:     "&...$values",
+			doc:        "@param int ... $values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "spaced_amp_spread",
+			native:     "&...$values",
+			doc:        "@param int & ...$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "spaced_spread_var",
+			native:     "&...$values",
+			doc:        "@param int &... $values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "spaced_all",
+			native:     "&...$values",
+			doc:        "@param int & ... $values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "reversed_markers",
+			native:     "&...$values",
+			doc:        "@param int ... &$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "reversed_markers_spaced",
+			native:     "&...$values",
+			doc:        "@param int ... & $values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "compact_reversed_markers",
+			native:     "&...$values",
+			doc:        "@param int ...&$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "compact_reversed_markers_spaced_var",
+			native:     "&...$values",
+			doc:        "@param int ...& $values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "compact_type_amp_spread",
+			native:     "&...$values",
+			doc:        "@param int&...$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "compact_type_spread_amp",
+			native:     "&...$values",
+			doc:        "@param int...&$values",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "variable_first_spread",
+			native:     "&...$values",
+			doc:        "@param ...$values int",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "variable_first_amp_spread",
+			native:     "&...$values",
+			doc:        "@param &...$values int",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "variable_first_reversed",
+			native:     "&...$values",
+			doc:        "@param ... &$values int",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "variable_first_spaced",
+			native:     "&...$values",
+			doc:        "@param & ... $values int",
+			wantParams: "$values=int",
+			wantRanges: []string{"int"},
+		},
+		{
+			name:       "malformed_dotted_marker_rejected",
+			native:     "...$values",
+			doc:        "@param int ..$values",
+			wantParams: "$values=",
+			wantRanges: []string{},
+		},
+		{
+			name:       "malformed_overdotted_marker_rejected",
+			native:     "&...$values",
+			doc:        "@param int ....$values",
+			wantParams: "$values=",
+			wantRanges: []string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := []byte("<?php\nnamespace App;\n/** " + tt.doc + " */\nfunction g(" + tt.native + ") {}\n")
+			syms := r6smExtractSymbols(t, string(src))
+			if got := r6smSymbolField(t, syms, "App\\g", "params"); got != tt.wantParams {
+				t.Errorf("%s ParamTypes = %q, want %q", tt.doc, got, tt.wantParams)
+			}
+			if got := r6smRangeTexts(t, src); !reflect.DeepEqual(got, tt.wantRanges) {
+				t.Errorf("%s FindPhpDocTypeRanges = %q, want %q", tt.doc, got, tt.wantRanges)
+			}
+			if usages := r6smUsageRows(t, src); len(usages) != 0 {
+				t.Errorf("%s ExtractPhpDocUsageSymbols = %q, want no usages", tt.doc, r6smUsageSummaries(usages))
+			}
+			r6smAssertNoRangesOverlapToken(t, src, "$values", tt.doc)
+			r6smAssertNoRangesOverlapToken(t, src, "&", tt.doc)
+			r6smAssertNoRangesOverlapToken(t, src, "...", tt.doc)
+		})
+	}
+}
+
+func TestR6SmallerMetadataByRefMultiParamMetadata(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+
+class Multi {
+    /**
+     * @template T of object
+     * @param int $a
+     * @param string &$b
+     * @param class-string<T> &$c
+     * @param T ...$rest
+     */
+    public function aligned($a, &$b, string &$c, object ...$rest) {}
+
+    /**
+     * @param int $a
+     * @param string &$b
+     */
+    public function nativePrecedence(string $a, int &$b, bool ...$rest) {}
+
+    /**
+     * @template T of object
+     * @param class-string<T> $c
+     * @return T
+     */
+    public function genericTemplate(string $c): object {}
+}
+`)
+	syms := r6smExtractSymbols(t, string(src))
+	for _, tc := range []struct {
+		symbol string
+		field  string
+		want   string
+	}{
+		{symbol: "App\\Multi::aligned", field: "params", want: "$a=int;$b=string;$c=class-string<T>;$rest=T"},
+		{symbol: "App\\Multi::aligned", field: "template", want: "T=object"},
+		{symbol: "App\\Multi::nativePrecedence", field: "params", want: "$a=string;$b=int;$rest=bool"},
+		{symbol: "App\\Multi::genericTemplate", field: "params", want: "$c=class-string<T>"},
+		{symbol: "App\\Multi::genericTemplate", field: "return", want: "T"},
+		{symbol: "App\\Multi::genericTemplate", field: "template", want: "T=object"},
+	} {
+		if got := r6smSymbolField(t, syms, tc.symbol, tc.field); got != tc.want {
+			t.Errorf("%s %s = %q, want %q", tc.symbol, tc.field, got, tc.want)
+		}
+	}
+
+	wantRanges := []string{
+		"object",
+		"int",
+		"string",
+		"class-string<T>",
+		"T",
+		"int",
+		"string",
+		"object",
+		"class-string<T>",
+		"T",
+	}
+	if got := r6smRangeTexts(t, src); !reflect.DeepEqual(got, wantRanges) {
+		t.Errorf("FindPhpDocTypeRanges = %q, want %q", got, wantRanges)
+	}
+
+	if usages := r6smUsageRows(t, src); len(usages) != 0 {
+		t.Errorf("ExtractPhpDocUsageSymbols = %q, want no usages", r6smUsageSummaries(usages))
+	}
+	r6smAssertNoRangesOverlapToken(t, src, "&", "multi-param metadata")
+	r6smAssertNoRangesOverlapToken(t, src, "...", "multi-param metadata")
+}
+
+func TestR6SmallerMetadataByRefRangesEditsUsagesDeps(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+use Vendor\Thing;
+use Vendor\Phantom as logger;
+use Vendor\Other as values;
+
+class Consumer {
+    /**
+     * @param Thing &$logger
+     * @param Thing &...$values
+     * @param \Vendor\Extra ...$extras
+     */
+    public function consume(&$logger, &...$values, ...$extras) {}
+}
+`)
+	syms := r6smExtractSymbols(t, string(src))
+	if got, want := r6smSymbolField(t, syms, "App\\Consumer::consume", "params"), "$logger=Vendor\\Thing;$values=Vendor\\Thing;$extras=Vendor\\Extra"; got != want {
+		t.Errorf("App\\Consumer::consume ParamTypes = %q, want %q", got, want)
+	}
+
+	wantRanges := []string{"Thing", "Thing", "\\Vendor\\Extra"}
+	if got := r6smRangeTexts(t, src); !reflect.DeepEqual(got, wantRanges) {
+		t.Errorf("FindPhpDocTypeRanges = %q, want %q", got, wantRanges)
+	}
+
+	usages := r6smUsageRows(t, src)
+	wantUsages := []string{
+		"Vendor\\Thing@Thing",
+		"Vendor\\Thing@Thing",
+		"Vendor\\Extra@\\Vendor\\Extra",
+	}
+	if got := r6smUsageSummaries(usages); !reflect.DeepEqual(got, wantUsages) {
+		t.Errorf("ExtractPhpDocUsageSymbols = %q, want %q", got, wantUsages)
+	}
+
+	thingEdits := FindPhpDocEditsForSymbol(src, "Vendor\\Thing", "Vendor\\RenamedThing")
+	if got, want := r6smEditSummaries(r6smEditRows(t, src, thingEdits)), []string{"Thing->RenamedThing", "Thing->RenamedThing"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("FindPhpDocEditsForSymbol(Vendor\\Thing) = %q, want %q", got, want)
+	}
+	extraEdits := FindPhpDocEditsForSymbol(src, "Vendor\\Extra", "Vendor\\RenamedExtra")
+	if got, want := r6smEditSummaries(r6smEditRows(t, src, extraEdits)), []string{"\\Vendor\\Extra->\\Vendor\\RenamedExtra"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("FindPhpDocEditsForSymbol(Vendor\\Extra) = %q, want %q", got, want)
+	}
+
+	r6smAssertZeroEdits(t, "FindPhpDocEditsForSymbol(Vendor\\Phantom)", src,
+		FindPhpDocEditsForSymbol(src, "Vendor\\Phantom", "Vendor\\RenamedPhantom"))
+	r6smAssertZeroEdits(t, "FindPhpDocEditsForSymbol(Vendor\\Other)", src,
+		FindPhpDocEditsForSymbol(src, "Vendor\\Other", "Vendor\\RenamedOther"))
+	for _, member := range []struct {
+		class   string
+		oldName string
+	}{
+		{class: "App\\Consumer", oldName: "logger"},
+		{class: "App\\Consumer", oldName: "values"},
+		{class: "App\\Consumer", oldName: "extras"},
+	} {
+		r6smAssertZeroEdits(t, "FindPhpDocEditsForMember("+member.oldName+")", src,
+			FindPhpDocEditsForMember(src, member.class, member.oldName, "renamed"))
+		r6smAssertZeroEdits(t, "FindPhpDocEditsForMemberKind(property, "+member.oldName+")", src,
+			FindPhpDocEditsForMemberKind(src, member.class, member.oldName, "renamed", true))
+		r6smAssertZeroEdits(t, "FindPhpDocEditsForMemberKind(method, "+member.oldName+")", src,
+			FindPhpDocEditsForMemberKind(src, member.class, member.oldName, "renamed", false))
+	}
+
+	allEdits := append(append([]PhpDocEdit{}, thingEdits...), extraEdits...)
+	for _, token := range []string{"$logger", "$values", "$extras", "&$logger", "&...$values", "...$extras"} {
+		r6smAssertNoRangesOverlapToken(t, src, token, "by-ref consistency")
+		r6smAssertNoEditsOverlapToken(t, src, token, "by-ref consistency", allEdits)
+		r6smAssertNoUsagesOverlapToken(t, src, token, "by-ref consistency", usages)
+	}
+
+	doc := r6smParse(t, src)
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	_, withDeps := ResolveLocalUsageTypesWithDeps(doc, symbols)
+	collected := CollectTypeDependencies(doc, symbols)
+	if !reflect.DeepEqual(withDeps, collected) {
+		t.Fatalf("ResolveLocalUsageTypesWithDeps = %v, CollectTypeDependencies = %v", withDeps, collected)
+	}
+	depSet := make(map[string]struct{}, len(collected))
+	for _, dep := range collected {
+		if strings.Contains(dep, "$") || strings.Contains(dep, "&") || strings.Contains(dep, "...") {
+			t.Errorf("dependency %q contains invalid marker or variable token", dep)
+		}
+		depSet[strings.TrimPrefix(dep, "\\")] = struct{}{}
+	}
+	for _, want := range []string{"Vendor\\Thing", "Vendor\\Extra"} {
+		if _, ok := depSet[want]; !ok {
+			t.Errorf("dependencies %v missing %q", collected, want)
+		}
+	}
+	for _, forbidden := range []string{
+		"Vendor\\Phantom", "Vendor\\Other",
+		"logger", "values", "Phantom", "Other",
+		"$logger", "&$logger", "$values", "...$values", "&...$values",
+	} {
+		if _, ok := depSet[forbidden]; ok {
+			t.Errorf("dependencies %v unexpectedly contain %q", collected, forbidden)
+		}
+	}
+}
+
+func TestR6SmallerMetadataByRefThisNegative(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+use Vendor\Thing;
+
+class ThisNegative {
+    /** @param int &$this */
+    public function typeFirstRef(&$value) {}
+
+    /** @param int & $this */
+    public function typeFirstSpacedRef(&$value) {}
+
+    /** @param int $this */
+    public function typeFirstBare(&$value) {}
+
+    /** @param $this int */
+    public function variableFirst(&$value) {}
+
+    /** @param &$this int */
+    public function variableFirstRef(&$value) {}
+
+    /** @param Thing &$this */
+    public function classRef(&$value) {}
+
+    /** @param Thing &...$this */
+    public function classVariadicRef(&...$value) {}
+}
+`)
+
+	for _, comment := range []string{
+		"/** @param int &$this */",
+		"/** @param int & $this */",
+		"/** @param int $this */",
+		"/** @param $this int */",
+		"/** @param &$this int */",
+		"/** @param Thing &$this */",
+		"/** @param Thing &...$this */",
+	} {
+		params := phpDocParamTypes(comment, nil, "App\\ThisNegative", nil)
+		if _, ok := params["$this"]; ok {
+			t.Errorf("phpDocParamTypes(%s) recorded $this key with type %q, want no $this entry", comment, params["$this"].String())
+		}
+		if len(params) != 0 {
+			t.Errorf("phpDocParamTypes(%s) = %v, want no parameter entries", comment, params)
+		}
+	}
+
+	syms := r6smExtractSymbols(t, string(src))
+	for _, symbol := range []string{
+		"App\\ThisNegative::typeFirstRef",
+		"App\\ThisNegative::typeFirstSpacedRef",
+		"App\\ThisNegative::typeFirstBare",
+		"App\\ThisNegative::variableFirst",
+		"App\\ThisNegative::variableFirstRef",
+		"App\\ThisNegative::classRef",
+		"App\\ThisNegative::classVariadicRef",
+	} {
+		if got := r6smSymbolField(t, syms, symbol, "params"); got != "$value=" {
+			t.Errorf("%s ParamTypes = %q, want %q", symbol, got, "$value=")
+		}
+	}
+	for _, symbol := range syms {
+		for field, value := range map[string]string{
+			"ReturnType":   symbol.ReturnType.String(),
+			"DeclaredType": symbol.DeclaredType.String(),
+			"ParamTypes":   symbol.ParamTypes,
+		} {
+			if strings.Contains(value, "$this") {
+				t.Errorf("%s %s = %q, must not contain $this", symbol.Name, field, value)
+			}
+		}
+	}
+
+	if got := r6smRangeTexts(t, src); len(got) != 0 {
+		t.Errorf("FindPhpDocTypeRanges = %q, want no ranges", got)
+	}
+	usages := r6smUsageRows(t, src)
+	if len(usages) != 0 {
+		t.Errorf("ExtractPhpDocUsageSymbols = %q, want no usages", r6smUsageSummaries(usages))
+	}
+	r6smAssertZeroEdits(t, "FindPhpDocEditsForSymbol(Vendor\\Thing)", src,
+		FindPhpDocEditsForSymbol(src, "Vendor\\Thing", "Vendor\\RenamedThing"))
+
+	doc := r6smParse(t, src)
+	symbols, err := ExtractSymbols(doc)
+	if err != nil {
+		t.Fatalf("extract symbols error: %v", err)
+	}
+	if deps := CollectTypeDependencies(doc, symbols); len(deps) != 0 {
+		t.Errorf("CollectTypeDependencies = %v, want no dependencies from invalid $this parameter docs", deps)
+	}
+}
+
+func TestR6SmallerMetadataByRefNativeDeclarations(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+use Vendor\Thing;
+
+class AmpResolverLike {
+    public function __construct(
+        private array &$dnsMap,
+        string ...$values
+    ) {}
+
+    /** Resolve configured entries. */
+    public function described(string &$label, int ...$counts) {}
+
+    public function byRefNative(array &$logger, Thing &$thing) {}
+
+    public function variadicNative(string ...$values) {}
+
+    public function byRefVariadic(Thing &...$items) {}
+}
+`)
+	syms := r6smExtractSymbols(t, string(src))
+	wantParams := map[string]string{
+		"App\\AmpResolverLike::__construct":    "$dnsMap=array;$values=string",
+		"App\\AmpResolverLike::described":      "$label=string;$counts=int",
+		"App\\AmpResolverLike::byRefNative":    "$logger=array;$thing=Vendor\\Thing",
+		"App\\AmpResolverLike::variadicNative": "$values=string",
+		"App\\AmpResolverLike::byRefVariadic":  "$items=Vendor\\Thing",
+	}
+	for symbol, want := range wantParams {
+		if got := r6smSymbolField(t, syms, symbol, "params"); got != want {
+			t.Errorf("%s ParamTypes = %q, want %q", symbol, got, want)
+		}
+	}
+
+	if got := r6smRangeTexts(t, src); len(got) != 0 {
+		t.Errorf("FindPhpDocTypeRanges = %q, want no ranges", got)
+	}
+	if usages := r6smUsageRows(t, src); len(usages) != 0 {
+		t.Errorf("ExtractPhpDocUsageSymbols = %q, want no usages", r6smUsageSummaries(usages))
+	}
+	r6smAssertZeroEdits(t, "FindPhpDocEditsForSymbol(Vendor\\Thing)", src,
+		FindPhpDocEditsForSymbol(src, "Vendor\\Thing", "Vendor\\RenamedThing"))
+}
+
+func TestR6SmallerMetadataByRefPositiveControls(t *testing.T) {
+	src := []byte(`<?php
+namespace App;
+use Vendor\Thing;
+
+class Positive {
+    /** @param int $normal */
+    public function normalInt($normal) {}
+
+    /** @param Thing $normalThing */
+    public function normalClass($normalThing) {}
+
+    /** @param $legacyInt int description */
+    public function legacyInt($legacyInt) {}
+
+    /** @param $legacyParen (int) description */
+    public function legacyParen($legacyParen) {}
+
+    /** @param $legacyClass (Thing) description */
+    public function legacyClass($legacyClass) {}
+
+    /** @return $this */
+    public function fluent() {}
+}
+`)
+	syms := r6smExtractSymbols(t, string(src))
+	wantParams := map[string]string{
+		"App\\Positive::normalInt":   "$normal=int",
+		"App\\Positive::normalClass": "$normalThing=Vendor\\Thing",
+		"App\\Positive::legacyInt":   "$legacyInt=int",
+		"App\\Positive::legacyParen": "$legacyParen=int",
+		"App\\Positive::legacyClass": "$legacyClass=Vendor\\Thing",
+		"App\\Positive::fluent":      "",
+	}
+	for symbol, want := range wantParams {
+		if got := r6smSymbolField(t, syms, symbol, "params"); got != want {
+			t.Errorf("%s ParamTypes = %q, want %q", symbol, got, want)
+		}
+	}
+	if got := r6smSymbolField(t, syms, "App\\Positive::fluent", "return"); got != "App\\Positive" {
+		t.Errorf("App\\Positive::fluent ReturnType = %q, want %q", got, "App\\Positive")
+	}
+
+	wantRanges := []string{"int", "Thing", "int", "(int)", "(Thing)", "$this"}
+	if got := r6smRangeTexts(t, src); !reflect.DeepEqual(got, wantRanges) {
+		t.Errorf("FindPhpDocTypeRanges = %q, want %q", got, wantRanges)
+	}
+
+	usages := r6smUsageRows(t, src)
+	wantUsages := []string{
+		"Vendor\\Thing@Thing",
+		"Vendor\\Thing@Thing",
+	}
+	if got := r6smUsageSummaries(usages); !reflect.DeepEqual(got, wantUsages) {
+		t.Errorf("ExtractPhpDocUsageSymbols = %q, want %q", got, wantUsages)
+	}
+
+	thingEdits := FindPhpDocEditsForSymbol(src, "Vendor\\Thing", "Vendor\\RenamedThing")
+	if got, want := r6smEditSummaries(r6smEditRows(t, src, thingEdits)), []string{"Thing->RenamedThing", "Thing->RenamedThing"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("FindPhpDocEditsForSymbol(Vendor\\Thing) = %q, want %q", got, want)
+	}
+}
