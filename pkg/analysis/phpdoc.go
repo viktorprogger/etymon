@@ -238,11 +238,18 @@ func FindPhpDocTypeRanges(content []byte) []PhpDocTypeRange {
 		if innerEnd > innerStart {
 			spans := scanPhpDocTagSpans(content[innerStart:innerEnd], innerStart)
 			for _, span := range spans {
-				typeStart, typeEnd, ok := phpDocTagTypeSpan(content, span)
-				if !ok || typeEnd <= typeStart {
+				if !isSupportedPhpDocTypeTag(span.Name) {
 					continue
 				}
-				ranges = append(ranges, PhpDocTypeRange{Start: typeStart, End: typeEnd})
+				value := string(content[span.ValueStart:span.ValueEnd])
+				result, ok := phpDocParseTagValue(span.Name, value, false)
+				if !ok || !result.HasType || result.TypeEnd <= result.TypeStart {
+					continue
+				}
+				ranges = append(ranges, PhpDocTypeRange{
+					Start: span.ValueStart + result.TypeStart,
+					End:   span.ValueStart + result.TypeEnd,
+				})
 			}
 		}
 		idx = end
@@ -281,7 +288,7 @@ var templateTags = []string{
 func ExtractTemplateParams(comment string) TemplateParams {
 	type entry struct {
 		name  string
-		bound string
+		bound *phpDocTypeNode
 	}
 	var entries []entry
 	declared := make(map[string]bool)
@@ -292,15 +299,15 @@ func ExtractTemplateParams(comment string) TemplateParams {
 			continue
 		}
 		value := string(data[span.ValueStart:span.ValueEnd])
-		namesPart, bound := splitPhpDocTemplateValue(value)
-		if namesPart == "" {
+		result, ok := phpDocParseTagValue(span.Name, value, false)
+		if !ok {
 			continue
 		}
-		for _, name := range strings.Split(namesPart, ",") {
-			name = strings.TrimSpace(name)
-			if name == "" {
-				continue
-			}
+		var bound *phpDocTypeNode
+		if result.HasType {
+			bound = result.Type
+		}
+		for _, name := range result.TemplateNames {
 			entries = append(entries, entry{name: name, bound: bound})
 			declared[name] = true
 		}
@@ -310,8 +317,9 @@ func ExtractTemplateParams(comment string) TemplateParams {
 	out := make(TemplateParams, 0, len(entries))
 	for _, e := range entries {
 		param := TemplateParam{Name: e.name}
-		if e.bound != "" {
-			param.Bound = ParseTypeExprWithTemplates(e.bound, nil, "", declared)
+		if e.bound != nil {
+			bound, _ := phpDocResolveTypeNode(e.bound, nil, "", declared)
+			param.Bound = bound
 		}
 		if idx, ok := byName[e.name]; ok {
 			out[idx] = param
@@ -321,48 +329,6 @@ func ExtractTemplateParams(comment string) TemplateParams {
 		out = append(out, param)
 	}
 	return out
-}
-
-// splitPhpDocTemplateValue splits the value of a @template tag into its
-// (possibly comma-separated) template name list and its optional bound.
-func splitPhpDocTemplateValue(value string) (string, string) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return "", ""
-	}
-	sp := strings.IndexAny(value, " \t\r")
-	if sp < 0 {
-		return value, ""
-	}
-	namesPart := value[:sp]
-	rest := strings.TrimSpace(value[sp:])
-	if rest == "" {
-		return namesPart, ""
-	}
-	kwEnd := strings.IndexAny(rest, " \t\r")
-	if kwEnd < 0 {
-		return namesPart, ""
-	}
-	kw := strings.ToLower(rest[:kwEnd])
-	if kw != "of" && kw != "as" {
-		return namesPart, ""
-	}
-	boundStart := phpDocSkipSpaces(rest, kwEnd)
-	if boundStart >= len(rest) {
-		return namesPart, ""
-	}
-	s, e, ok := phpDocFirstTypeSpanFrom(rest, boundStart)
-	if !ok || e <= s {
-		return namesPart, ""
-	}
-	return namesPart, rest[s:e]
-}
-
-var templateArgsTags = []string{
-	"@extends", "@implements",
-	"@template-extends", "@template-implements",
-	"@phpstan-extends", "@phpstan-implements",
-	"@psalm-extends", "@psalm-implements",
 }
 
 // ExtractTemplateArgs parses @extends/@implements declarations into the
@@ -385,13 +351,11 @@ func ExtractTemplateArgs(comment string, ns *NamespaceInfo, selfClass string) st
 			continue
 		}
 		value := string(data[span.ValueStart:span.ValueEnd])
-		if s, e, ok := phpDocFirstTypeSpan(value); ok {
-			value = value[s:e]
-		}
-		if strings.TrimSpace(value) == "" {
+		result, ok := phpDocParseTagValue(span.Name, value, false)
+		if !ok || !result.HasType {
 			continue
 		}
-		typ := ParseTypeExprWithTemplates(value, ns, selfClass, declared)
+		typ, _ := phpDocResolveTypeNode(result.Type, ns, selfClass, declared)
 		if !typ.IsUnknown() {
 			parts = append(parts, typ.String())
 		}
@@ -746,114 +710,42 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 	}
 	inner := block[innerStart:innerEnd]
 
-	scanTypePart := func(typePart []byte, baseOffset int, skipFunctionLinks bool) []localEdit {
-		isIdentChar := func(c byte) bool {
-			if c >= 'a' && c <= 'z' {
-				return true
-			}
-			if c >= 'A' && c <= 'Z' {
-				return true
-			}
-			if c >= '0' && c <= '9' {
-				return true
-			}
-			if c == '_' || c == '\\' {
-				return true
-			}
-			return false
-		}
-
-		var edits []localEdit
-		for i := 0; i < len(typePart); i++ {
-			c := typePart[i]
-			if c != '\\' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '_' {
-				continue
-			}
-			j := i
-			for j < len(typePart) && isIdentChar(typePart[j]) {
-				j++
-			}
-			if j <= i {
-				continue
-			}
-			if skipFunctionLinks && j+1 < len(typePart) && typePart[j] == '(' && typePart[j+1] == ')' {
-				i = j - 1
-				continue
-			}
-			tok := string(typePart[i:j])
-			if repl, ok := replaceToken(tok); ok {
-				edits = append(edits, localEdit{Start: baseOffset + i, End: baseOffset + j, Text: repl})
-			}
-			i = j - 1
-		}
-		return edits
-	}
-
-	scanInlineDocTags := func(line []byte, baseOffset int) []localEdit {
-		// Detect inline tags like {@see Foo}.
-		// We intentionally keep parsing simple: extract the payload between tag and `}` and scan it for identifiers.
-		supportedInline := func(tag string) bool {
-			switch tag {
-			case "see", "uses", "link":
-				return true
-			default:
-				return false
-			}
-		}
-
-		out := make([]localEdit, 0, 2)
-		for i := 0; i+2 < len(line); i++ {
-			if line[i] != '{' || line[i+1] != '@' {
-				continue
-			}
-			j := i + 2
-			for j < len(line) {
-				c := line[j]
-				if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '}' {
-					break
-				}
-				j++
-			}
-			if j <= i+2 {
-				continue
-			}
-			tag := string(line[i+2 : j])
-			if !supportedInline(tag) {
-				continue
-			}
-			k := j
-			for k < len(line) && (line[k] == ' ' || line[k] == '\t' || line[k] == '\r') {
-				k++
-			}
-			end := bytes.IndexByte(line[k:], '}')
-			if end < 0 {
-				continue
-			}
-			end = k + end
-			payload := bytes.TrimSpace(line[k:end])
-			if len(payload) == 0 {
-				continue
-			}
-			out = append(out, scanTypePart(payload, baseOffset+k, true)...)
-			i = end
-		}
-		return out
-	}
-
 	out := make([]localEdit, 0, 8)
 	spans := scanPhpDocTagSpans(inner, innerStart)
 	for _, span := range spans {
 		if !isSupportedPhpDocTypeTag(span.Name) {
 			continue
 		}
-		typeStart, typeEnd, ok := phpDocEditTagTypeSpan(block, span)
-		if !ok || typeEnd <= typeStart {
+		value := string(block[span.ValueStart:span.ValueEnd])
+		result, ok := phpDocParseTagValue(span.Name, value, true)
+		if !ok || !result.HasType {
 			continue
 		}
-		out = append(out, scanTypePart(block[typeStart:typeEnd], typeStart, false)...)
+		for _, tok := range result.Names {
+			if tok.Start < result.TypeStart || tok.End > result.TypeEnd {
+				continue
+			}
+			if repl, ok := replaceToken(value[tok.Start:tok.End]); ok {
+				out = append(out, localEdit{
+					Start: span.ValueStart + tok.Start,
+					End:   span.ValueStart + tok.End,
+					Text:  repl,
+				})
+			}
+		}
 	}
 
-	// Inline tags like {@see Foo} or {@uses Foo}.
+	// Inline tags like {@see Foo} or {@uses Foo} follow the inline-reference
+	// path rather than the typed-tag grammar.
+	out = append(out, findPhpDocInlineSymbolEdits(inner, innerStart, replaceToken)...)
+	return out
+}
+
+// findPhpDocInlineSymbolEdits projects class-name tokens from inline
+// {@see}/{@uses}/{@link} payloads. It is the inline-reference path, not a
+// PHPDoc type-expression scanner.
+func findPhpDocInlineSymbolEdits(inner []byte, innerStart int, replaceToken func(string) (string, bool)) []localEdit {
+	out := make([]localEdit, 0, 2)
 	lineStart := 0
 	for lineStart < len(inner) {
 		lineEnd := bytes.IndexByte(inner[lineStart:], '\n')
@@ -869,15 +761,116 @@ func findPhpDocTypeEditsInBlock(block []byte, replaceToken func(string) (string,
 			trimLeft = bytes.TrimLeft(trimLeft[1:], " \t")
 		}
 		baseOffTrim := innerStart + lineStart + (len(line) - len(trimLeft))
-		out = append(out, scanInlineDocTags(trimLeft, baseOffTrim)...)
+		out = append(out, scanPhpDocInlineSymbolTags(trimLeft, baseOffTrim, replaceToken)...)
 
 		if lineEnd == len(inner) {
 			break
 		}
 		lineStart = lineEnd + 1
 	}
-
 	return out
+}
+
+func scanPhpDocInlineSymbolTags(line []byte, baseOffset int, replaceToken func(string) (string, bool)) []localEdit {
+	supportedInline := func(tag string) bool {
+		switch tag {
+		case "see", "uses", "link":
+			return true
+		default:
+			return false
+		}
+	}
+	out := make([]localEdit, 0, 2)
+	for i := 0; i+2 < len(line); i++ {
+		if line[i] != '{' || line[i+1] != '@' {
+			continue
+		}
+		j := i + 2
+		for j < len(line) {
+			c := line[j]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '}' {
+				break
+			}
+			j++
+		}
+		if j <= i+2 {
+			continue
+		}
+		tag := string(line[i+2 : j])
+		if !supportedInline(tag) {
+			continue
+		}
+		k := j
+		for k < len(line) && (line[k] == ' ' || line[k] == '\t' || line[k] == '\r') {
+			k++
+		}
+		end := bytes.IndexByte(line[k:], '}')
+		if end < 0 {
+			continue
+		}
+		end = k + end
+		payload := bytes.TrimSpace(line[k:end])
+		if len(payload) == 0 {
+			continue
+		}
+		out = append(out, scanPhpDocInlineReferencePart(payload, baseOffset+k, replaceToken)...)
+		i = end
+	}
+	return out
+}
+
+func scanPhpDocInlineReferencePart(part []byte, baseOffset int, replaceToken func(string) (string, bool)) []localEdit {
+	var edits []localEdit
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		if c == '\'' || c == '"' {
+			j := i + 1
+			for j < len(part) {
+				if part[j] == '\\' {
+					j += 2
+					continue
+				}
+				if part[j] == c {
+					j++
+					break
+				}
+				j++
+			}
+			if j > len(part) {
+				j = len(part)
+			}
+			i = j - 1
+			continue
+		}
+		if c == '$' {
+			j := i + 1
+			for j < len(part) && isPhpDocIdentContinue(part[j]) {
+				j++
+			}
+			i = j - 1
+			continue
+		}
+		if c != '\\' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '_' {
+			continue
+		}
+		j := i
+		for j < len(part) && (isPhpDocIdentContinue(part[j]) || part[j] == '\\') {
+			j++
+		}
+		if j <= i {
+			continue
+		}
+		if j+1 < len(part) && part[j] == '(' && part[j+1] == ')' {
+			i = j - 1
+			continue
+		}
+		tok := string(part[i:j])
+		if repl, ok := replaceToken(tok); ok {
+			edits = append(edits, localEdit{Start: baseOffset + i, End: baseOffset + j, Text: repl})
+		}
+		i = j - 1
+	}
+	return edits
 }
 
 var phpDocFunctionLinkTags = map[string]bool{
@@ -1277,31 +1270,1039 @@ func isPhpDocIdentContinue(c byte) bool {
 	return isPhpDocIdentStart(c) || (c >= '0' && c <= '9')
 }
 
-func phpDocMatchVariableToken(s string, pos int) (string, int, bool) {
-	i := pos
-	for i < len(s) {
-		if s[i] == '&' {
+type phpDocNameToken struct {
+	Start int
+	End   int
+}
+
+type phpDocTypeNodeKind uint8
+
+const (
+	phpDocNodeName phpDocTypeNodeKind = iota
+	phpDocNodeUnion
+	phpDocNodeIntersection
+	phpDocNodeNullable
+	phpDocNodePostfixArray
+	phpDocNodeGroup
+	phpDocNodeGeneric
+	phpDocNodeQuoted
+	phpDocNodeShape
+)
+
+// phpDocTypeNode is the canonical syntax representation of a PHPDoc type
+// expression. It is produced once by phpDocTypeParser and consumed by type
+// resolution (typeinfo.go) and by name-token projection (phpdoc.go). Node
+// offsets are relative to the parsed tag value string.
+type phpDocTypeNode struct {
+	Kind              phpDocTypeNodeKind
+	Name              string
+	NameStart         int
+	NameEnd           int
+	Start             int
+	End               int
+	BaseEnd           int
+	Closed            bool
+	QuoteCut          int
+	CallableSignature bool
+	Children          []*phpDocTypeNode
+	Args              []*phpDocTypeNode
+}
+
+type phpDocTypeParseOptions struct {
+	allowFormalMarkers bool
+	allowOuterFormal   bool
+}
+
+type phpDocTypeParseResult struct {
+	Root     *phpDocTypeNode
+	Valid    bool
+	Start    int
+	End      int
+	MetaEnd  int
+	ParseEnd int
+	Names    []phpDocNameToken
+}
+
+type phpDocTypeParser struct {
+	src     string
+	pos     int
+	invalid bool
+	names   []phpDocNameToken
+	metaEnd int
+}
+
+func isPhpDocTypeNameChar(c byte) bool {
+	if isPhpDocIdentContinue(c) {
+		return true
+	}
+	return c == '\\' || c == '-' || c == '$'
+}
+
+func phpDocExactThisToken(s string, pos int) bool {
+	if pos < 0 || pos >= len(s) || !strings.HasPrefix(s[pos:], "$this") {
+		return false
+	}
+	after := pos + len("$this")
+	return after >= len(s) || !isPhpDocTypeNameChar(s[after])
+}
+
+// phpDocQuotedStringEnd returns the offset just past the closing quote of the
+// quoted string starting at start, or -1 if the quote is unterminated.
+func phpDocQuotedStringEnd(s string, start int) int {
+	if start < 0 || start >= len(s) {
+		return -1
+	}
+	quote := s[start]
+	if quote != '\'' && quote != '"' {
+		return -1
+	}
+	for i := start + 1; i < len(s); {
+		switch s[i] {
+		case '\\':
+			i += 2
+			continue
+		case quote:
+			return i + 1
+		}
+		i++
+	}
+	return -1
+}
+
+// phpDocSkipBalanced returns the offset just past the delimiter matching the
+// one at start. Nested same-kind delimiters and quoted strings (with escapes)
+// are skipped. ok is false for an unterminated group or quote.
+func phpDocSkipBalanced(s string, start int, open, close byte) (int, bool) {
+	if start < 0 || start >= len(s) || s[start] != open {
+		return start, false
+	}
+	depth := 0
+	for i := start; i < len(s); {
+		c := s[i]
+		if c == '\'' || c == '"' {
+			end := phpDocQuotedStringEnd(s, i)
+			if end < 0 {
+				return start, false
+			}
+			i = end
+			continue
+		}
+		if c == open {
+			depth++
+		} else if c == close {
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+		i++
+	}
+	return start, false
+}
+
+func (p *phpDocTypeParser) skipSpaces() {
+	p.pos = phpDocSkipSpaces(p.src, p.pos)
+}
+
+func (p *phpDocTypeParser) parseVariableAt(pos int) (name string, end int, ok bool) {
+	if pos < 0 || pos >= len(p.src) || p.src[pos] != '$' {
+		return "", pos, false
+	}
+	end = pos + 1
+	if end >= len(p.src) || !isPhpDocIdentStart(p.src[end]) {
+		return "", pos, false
+	}
+	for end < len(p.src) && isPhpDocIdentContinue(p.src[end]) {
+		end++
+	}
+	return p.src[pos:end], end, true
+}
+
+func (p *phpDocTypeParser) parseMarkersAndVariable() (name string, end int, ok bool) {
+	i := p.pos
+	for {
+		i = phpDocSkipSpaces(p.src, i)
+		if i < len(p.src) && p.src[i] == '&' {
 			i++
 			continue
 		}
-		if strings.HasPrefix(s[i:], "...") {
+		if strings.HasPrefix(p.src[i:], "...") {
 			i += 3
 			continue
 		}
 		break
 	}
-	if i >= len(s) || s[i] != '$' {
-		return "", 0, false
+	i = phpDocSkipSpaces(p.src, i)
+	if i >= len(p.src) || p.src[i] != '$' {
+		return "", p.pos, false
 	}
-	start := i
-	i++
-	if i >= len(s) || !isPhpDocIdentStart(s[i]) {
-		return "", 0, false
+	return p.parseVariableAt(i)
+}
+
+func phpDocParseTypeExpression(src string, start int, opts phpDocTypeParseOptions) phpDocTypeParseResult {
+	p := &phpDocTypeParser{src: src, pos: start}
+	p.skipSpaces()
+	typeStart := p.pos
+	root := p.parseUnion(opts)
+	parseEnd := p.pos
+	if root == nil {
+		return phpDocTypeParseResult{
+			Valid:    false,
+			Start:    typeStart,
+			End:      typeStart,
+			MetaEnd:  typeStart,
+			ParseEnd: parseEnd,
+		}
 	}
-	for i < len(s) && isPhpDocIdentContinue(s[i]) {
-		i++
+	end := root.End
+	metaEnd := end
+	if p.metaEnd > metaEnd {
+		metaEnd = p.metaEnd
 	}
-	return s[start:i], i, true
+	if metaEnd > len(src) {
+		metaEnd = len(src)
+	}
+	valid := !p.invalid && end > typeStart
+	names := make([]phpDocNameToken, 0, len(p.names))
+	for _, tok := range p.names {
+		if tok.Start >= typeStart && tok.End <= end {
+			names = append(names, tok)
+		}
+	}
+	return phpDocTypeParseResult{
+		Root:     root,
+		Valid:    valid,
+		Start:    typeStart,
+		End:      end,
+		MetaEnd:  metaEnd,
+		ParseEnd: parseEnd,
+		Names:    names,
+	}
+}
+
+func (p *phpDocTypeParser) parseUnion(opts phpDocTypeParseOptions) *phpDocTypeNode {
+	if p.pos >= len(p.src) {
+		return nil
+	}
+	first := p.parseIntersection(opts)
+	if first == nil {
+		return nil
+	}
+	children := []*phpDocTypeNode{first}
+	for {
+		save := p.pos
+		p.skipSpaces()
+		if p.pos < len(p.src) && p.src[p.pos] == '|' {
+			p.pos++
+			p.skipSpaces()
+			rhs := p.parseIntersection(opts)
+			if rhs == nil {
+				p.invalid = true
+				break
+			}
+			children = append(children, rhs)
+			continue
+		}
+		p.pos = save
+		break
+	}
+	if len(children) == 1 {
+		return first
+	}
+	return &phpDocTypeNode{
+		Kind:     phpDocNodeUnion,
+		Start:    children[0].Start,
+		End:      children[len(children)-1].End,
+		QuoteCut: -1,
+		Children: children,
+	}
+}
+
+func (p *phpDocTypeParser) ampersandStartsFormalMarker(ampPos int) bool {
+	next := phpDocSkipSpaces(p.src, ampPos+1)
+	if next >= len(p.src) {
+		return true
+	}
+	if p.src[next] == '&' {
+		return true
+	}
+	if strings.HasPrefix(p.src[next:], "...") {
+		return true
+	}
+	if p.src[next] == '$' && !phpDocExactThisToken(p.src, next) {
+		return true
+	}
+	return false
+}
+
+func (p *phpDocTypeParser) parseIntersection(opts phpDocTypeParseOptions) *phpDocTypeNode {
+	first := p.parsePostfix(opts)
+	if first == nil {
+		return nil
+	}
+	members := []*phpDocTypeNode{first}
+	for {
+		save := p.pos
+		p.skipSpaces()
+		if p.pos >= len(p.src) || p.src[p.pos] != '&' {
+			p.pos = save
+			break
+		}
+		if opts.allowFormalMarkers && p.ampersandStartsFormalMarker(p.pos) {
+			p.pos = save
+			break
+		}
+		p.pos++
+		p.skipSpaces()
+		rhs := p.parsePostfix(opts)
+		if rhs == nil {
+			p.invalid = true
+			break
+		}
+		members = append(members, rhs)
+	}
+	if len(members) == 1 {
+		return first
+	}
+	return &phpDocTypeNode{
+		Kind:     phpDocNodeIntersection,
+		Start:    members[0].Start,
+		End:      members[len(members)-1].End,
+		QuoteCut: -1,
+		Children: members,
+	}
+}
+
+func (p *phpDocTypeParser) parsePostfix(opts phpDocTypeParseOptions) *phpDocTypeNode {
+	t := p.parsePrimary(opts)
+	if t == nil {
+		return nil
+	}
+	for {
+		save := p.pos
+		p.skipSpaces()
+		if strings.HasPrefix(p.src[p.pos:], "[]") {
+			p.pos += 2
+			t = &phpDocTypeNode{
+				Kind:     phpDocNodePostfixArray,
+				Start:    t.Start,
+				End:      p.pos,
+				QuoteCut: -1,
+				Children: []*phpDocTypeNode{t},
+			}
+			continue
+		}
+		p.pos = save
+		break
+	}
+	return t
+}
+
+func (p *phpDocTypeParser) parsePrimary(opts phpDocTypeParseOptions) *phpDocTypeNode {
+	p.skipSpaces()
+	if p.pos >= len(p.src) {
+		return nil
+	}
+	start := p.pos
+	switch p.src[p.pos] {
+	case '?':
+		p.pos++
+		inner := p.parsePrimary(phpDocTypeParseOptions{})
+		if inner == nil {
+			p.invalid = true
+			return &phpDocTypeNode{Kind: phpDocNodeNullable, Start: start, End: p.pos, QuoteCut: -1}
+		}
+		return &phpDocTypeNode{
+			Kind:     phpDocNodeNullable,
+			Start:    start,
+			End:      inner.End,
+			QuoteCut: -1,
+			Children: []*phpDocTypeNode{inner},
+		}
+	case '(':
+		p.pos++
+		p.skipSpaces()
+		if p.pos < len(p.src) && p.src[p.pos] == ')' {
+			p.invalid = true
+			p.pos++
+			return &phpDocTypeNode{Kind: phpDocNodeGroup, Start: start, End: p.pos, QuoteCut: -1}
+		}
+		inner := p.parseUnion(phpDocTypeParseOptions{})
+		if inner == nil {
+			p.invalid = true
+			if end, ok := phpDocSkipBalanced(p.src, start, '(', ')'); ok {
+				p.pos = end
+			} else {
+				p.pos = len(p.src)
+			}
+			return &phpDocTypeNode{Kind: phpDocNodeGroup, Start: start, End: p.pos, QuoteCut: -1}
+		}
+		p.skipSpaces()
+		if p.pos < len(p.src) && p.src[p.pos] == ')' {
+			p.pos++
+		} else {
+			p.invalid = true
+			p.pos = len(p.src)
+		}
+		return &phpDocTypeNode{
+			Kind:     phpDocNodeGroup,
+			Start:    start,
+			End:      p.pos,
+			QuoteCut: -1,
+			Children: []*phpDocTypeNode{inner},
+		}
+	case '\'', '"':
+		end := phpDocQuotedStringEnd(p.src, p.pos)
+		if end < 0 {
+			p.invalid = true
+			p.pos = len(p.src)
+			return &phpDocTypeNode{Kind: phpDocNodeQuoted, Start: start, End: p.pos, QuoteCut: -1}
+		}
+		p.pos = end
+		return &phpDocTypeNode{Kind: phpDocNodeQuoted, Start: start, End: end, QuoteCut: -1}
+	default:
+		return p.parseNamed(opts)
+	}
+}
+
+func phpDocDirectQuoteStart(n *phpDocTypeNode) int {
+	if n == nil {
+		return -1
+	}
+	switch n.Kind {
+	case phpDocNodeQuoted:
+		return n.Start
+	case phpDocNodeUnion, phpDocNodeIntersection:
+		best := -1
+		for _, ch := range n.Children {
+			q := phpDocDirectQuoteStart(ch)
+			if q >= 0 && (best < 0 || q < best) {
+				best = q
+			}
+		}
+		return best
+	case phpDocNodeNullable, phpDocNodePostfixArray, phpDocNodeGroup:
+		if len(n.Children) == 1 {
+			return phpDocDirectQuoteStart(n.Children[0])
+		}
+		return -1
+	case phpDocNodeName, phpDocNodeGeneric, phpDocNodeShape:
+		return -1
+	}
+	return -1
+}
+
+func (p *phpDocTypeParser) hasGenericClosingAhead(pos int) bool {
+	depth := 0
+	for i := pos; i < len(p.src); {
+		c := p.src[i]
+		switch c {
+		case '\'', '"':
+			end := phpDocQuotedStringEnd(p.src, i)
+			if end < 0 {
+				return false
+			}
+			i = end
+		case '(', '[', '{':
+			closing := byte(')')
+			if c == '[' {
+				closing = ']'
+			} else if c == '{' {
+				closing = '}'
+			}
+			end, ok := phpDocSkipBalanced(p.src, i, c, closing)
+			if !ok {
+				return false
+			}
+			i = end
+		case '<':
+			depth++
+			i++
+		case '>':
+			if depth == 0 {
+				return true
+			}
+			depth--
+			i++
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+func phpDocRemainderInvalid(s string) bool {
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch c {
+		case '\'', '"':
+			end := phpDocQuotedStringEnd(s, i)
+			if end < 0 {
+				return true
+			}
+			i = end
+		case '$':
+			if phpDocExactThisToken(s, i) {
+				i += len("$this")
+				continue
+			}
+			return true
+		case '(', '[', '{', '<':
+			closing := byte(')')
+			switch c {
+			case '[':
+				closing = ']'
+			case '{':
+				closing = '}'
+			case '<':
+				closing = '>'
+			}
+			end, ok := phpDocSkipBalanced(s, i, c, closing)
+			if !ok {
+				return true
+			}
+			i = end
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+func (p *phpDocTypeParser) parseGenericSuffix(base *phpDocTypeNode, opts phpDocTypeParseOptions) *phpDocTypeNode {
+	p.pos++ // consume '<'
+	var args []*phpDocTypeNode
+	closed := false
+	lastWasArg := false
+	for {
+		p.skipSpaces()
+		if p.pos >= len(p.src) {
+			break
+		}
+		if p.src[p.pos] == '>' {
+			p.pos++
+			closed = true
+			break
+		}
+		if p.src[p.pos] == ',' {
+			if !lastWasArg {
+				p.invalid = true
+			}
+			p.pos++
+			lastWasArg = false
+			continue
+		}
+		argStart := p.pos
+		arg := p.parseUnion(phpDocTypeParseOptions{})
+		if arg == nil || p.pos <= argStart {
+			p.invalid = true
+			if p.pos < len(p.src) {
+				p.pos++
+			}
+			if p.pos >= len(p.src) {
+				break
+			}
+			continue
+		}
+		args = append(args, arg)
+		lastWasArg = true
+		p.skipSpaces()
+		if p.pos < len(p.src) && p.src[p.pos] == ',' {
+			p.pos++
+			lastWasArg = false
+			continue
+		}
+		if p.pos < len(p.src) && p.src[p.pos] == '>' {
+			p.pos++
+			closed = true
+			break
+		}
+		if p.pos >= len(p.src) {
+			break
+		}
+		if !p.hasGenericClosingAhead(p.pos) {
+			if phpDocRemainderInvalid(p.src[p.pos:]) {
+				p.invalid = true
+			}
+			p.pos = len(p.src)
+			break
+		}
+		p.invalid = true
+		p.pos = len(p.src)
+		break
+	}
+	quoteCut := -1
+	for _, arg := range args {
+		if q := phpDocDirectQuoteStart(arg); q >= 0 && (quoteCut < 0 || q < quoteCut) {
+			quoteCut = q
+		}
+	}
+	node := &phpDocTypeNode{
+		Kind:      phpDocNodeGeneric,
+		Name:      base.Name,
+		NameStart: base.NameStart,
+		NameEnd:   base.NameEnd,
+		Start:     base.Start,
+		BaseEnd:   base.NameEnd,
+		Closed:    closed,
+		QuoteCut:  quoteCut,
+		Args:      args,
+	}
+	if closed {
+		node.End = p.pos
+	} else {
+		node.End = base.NameEnd
+		if p.pos > p.metaEnd {
+			p.metaEnd = p.pos
+		}
+		if p.metaEnd < p.pos {
+			p.metaEnd = p.pos
+		}
+	}
+	return node
+}
+
+func (p *phpDocTypeParser) parseShapeSuffix(base *phpDocTypeNode) *phpDocTypeNode {
+	shape := &phpDocTypeNode{Kind: phpDocNodeShape, Start: base.Start, End: p.pos, QuoteCut: -1}
+	p.pos++ // consume '{'
+	for {
+		p.skipSpaces()
+		if p.pos >= len(p.src) {
+			p.invalid = true
+			shape.End = p.pos
+			return shape
+		}
+		if p.src[p.pos] == '}' {
+			p.pos++
+			shape.End = p.pos
+			return shape
+		}
+		if p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		p.parseShapeEntry()
+		if p.invalid {
+			p.pos = len(p.src)
+			shape.End = p.pos
+			return shape
+		}
+		p.skipSpaces()
+		if p.pos < len(p.src) && p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.pos < len(p.src) && p.src[p.pos] == '}' {
+			p.pos++
+			shape.End = p.pos
+			return shape
+		}
+		p.invalid = true
+		p.pos = len(p.src)
+		shape.End = p.pos
+		return shape
+	}
+}
+
+func (p *phpDocTypeParser) parseShapeEntry() {
+	p.skipSpaces()
+	if p.pos >= len(p.src) {
+		p.invalid = true
+		return
+	}
+	if p.src[p.pos] == '\'' || p.src[p.pos] == '"' {
+		end := phpDocQuotedStringEnd(p.src, p.pos)
+		if end < 0 {
+			p.invalid = true
+			p.pos = len(p.src)
+			return
+		}
+		j := phpDocSkipSpaces(p.src, end)
+		if j < len(p.src) && p.src[j] == '?' {
+			j = phpDocSkipSpaces(p.src, j+1)
+		}
+		if j < len(p.src) && p.src[j] == ':' && !(j+1 < len(p.src) && p.src[j+1] == ':') {
+			p.pos = j + 1
+			p.parseShapeValue()
+			return
+		}
+		p.pos = end
+		return
+	}
+	keyEnd := p.pos
+	for keyEnd < len(p.src) && (isPhpDocIdentContinue(p.src[keyEnd]) || p.src[keyEnd] == '-') {
+		keyEnd++
+	}
+	if keyEnd > p.pos {
+		j := phpDocSkipSpaces(p.src, keyEnd)
+		if j < len(p.src) && p.src[j] == '?' {
+			j = phpDocSkipSpaces(p.src, j+1)
+		}
+		if j < len(p.src) && p.src[j] == ':' && !(j+1 < len(p.src) && p.src[j+1] == ':') {
+			p.pos = j + 1
+			p.parseShapeValue()
+			return
+		}
+	}
+	p.parseShapeValue()
+}
+
+func (p *phpDocTypeParser) parseShapeValue() {
+	p.skipSpaces()
+	if p.pos >= len(p.src) || p.src[p.pos] == '}' || p.src[p.pos] == ',' {
+		p.invalid = true
+		return
+	}
+	v := p.parseUnion(phpDocTypeParseOptions{})
+	if v == nil {
+		p.invalid = true
+		if p.pos < len(p.src) && p.src[p.pos] != '}' && p.src[p.pos] != ',' {
+			p.pos++
+		}
+		return
+	}
+	save := p.pos
+	p.skipSpaces()
+	if p.pos < len(p.src) && p.src[p.pos] != '}' && p.src[p.pos] != ',' {
+		p.invalid = true
+		p.pos = save
+		return
+	}
+	p.pos = save
+}
+
+func (p *phpDocTypeParser) parseCallableParamDefault() bool {
+	save := p.pos
+	p.skipSpaces()
+	if p.pos >= len(p.src) || p.src[p.pos] != '=' {
+		p.pos = save
+		return true
+	}
+	p.pos++
+	p.skipSpaces()
+	if p.pos >= len(p.src) || p.src[p.pos] == ')' || p.src[p.pos] == ',' {
+		p.invalid = true
+		return false
+	}
+	depth := 0
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		switch c {
+		case '\'', '"':
+			end := phpDocQuotedStringEnd(p.src, p.pos)
+			if end < 0 {
+				p.invalid = true
+				p.pos = len(p.src)
+				return false
+			}
+			p.pos = end
+		case '(', '[', '{':
+			depth++
+			p.pos++
+		case ')', ']', '}':
+			if depth == 0 && c == ')' {
+				return true
+			}
+			if depth > 0 {
+				depth--
+			}
+			p.pos++
+		case ',':
+			if depth == 0 {
+				return true
+			}
+			p.pos++
+		case '$':
+			if !phpDocExactThisToken(p.src, p.pos) {
+				p.invalid = true
+				return false
+			}
+			p.pos += len("$this")
+		default:
+			p.pos++
+		}
+	}
+	return true
+}
+
+func (p *phpDocTypeParser) parseCallableParam() bool {
+	p.skipSpaces()
+	if p.pos >= len(p.src) {
+		return false
+	}
+	if p.src[p.pos] == '&' || strings.HasPrefix(p.src[p.pos:], "...") ||
+		(p.src[p.pos] == '$' && !phpDocExactThisToken(p.src, p.pos)) {
+		name, end, ok := p.parseMarkersAndVariable()
+		if !ok || name == "$this" {
+			p.invalid = true
+			return false
+		}
+		p.pos = end
+		return p.parseCallableParamDefault()
+	}
+	typeStart := p.pos
+	pt := p.parseUnion(phpDocTypeParseOptions{allowFormalMarkers: true, allowOuterFormal: true})
+	if pt == nil || p.pos <= typeStart {
+		p.invalid = true
+		return false
+	}
+	save := p.pos
+	p.skipSpaces()
+	hasMarker := false
+	hasByRef := false
+	for {
+		p.skipSpaces()
+		if p.pos < len(p.src) && p.src[p.pos] == '&' {
+			hasMarker = true
+			hasByRef = true
+			p.pos++
+			continue
+		}
+		if strings.HasPrefix(p.src[p.pos:], "...") {
+			hasMarker = true
+			p.pos += 3
+			continue
+		}
+		break
+	}
+	p.skipSpaces()
+	hasFormal := false
+	if p.pos < len(p.src) && p.src[p.pos] == '$' {
+		name, end, ok := p.parseVariableAt(p.pos)
+		if !ok || name == "$this" {
+			p.invalid = true
+			return false
+		}
+		p.pos = end
+		hasFormal = true
+	} else {
+		if hasByRef {
+			p.invalid = true
+			return false
+		}
+		if !hasMarker {
+			p.pos = save
+		}
+	}
+	if !hasFormal {
+		if pt.Kind == phpDocNodeName && pt.Name == "$this" {
+			p.invalid = true
+			return false
+		}
+	}
+	return p.parseCallableParamDefault()
+}
+
+func (p *phpDocTypeParser) colonFollowedByFormal(pos int) bool {
+	i := phpDocSkipSpaces(p.src, pos)
+	for {
+		i = phpDocSkipSpaces(p.src, i)
+		if i < len(p.src) && p.src[i] == '&' {
+			i++
+			continue
+		}
+		if strings.HasPrefix(p.src[i:], "...") {
+			i += 3
+			continue
+		}
+		break
+	}
+	i = phpDocSkipSpaces(p.src, i)
+	if i >= len(p.src) || p.src[i] != '$' || phpDocExactThisToken(p.src, i) {
+		return false
+	}
+	_, _, ok := p.parseVariableAt(i)
+	return ok
+}
+
+func (p *phpDocTypeParser) parseCallableSignature(opts phpDocTypeParseOptions) (int, bool) {
+	p.pos++ // consume '('
+	for {
+		p.skipSpaces()
+		if p.pos >= len(p.src) {
+			p.invalid = true
+			return p.pos, false
+		}
+		if p.src[p.pos] == ')' {
+			p.pos++
+			break
+		}
+		if !p.parseCallableParam() {
+			p.invalid = true
+			return p.pos, false
+		}
+		p.skipSpaces()
+		if p.pos < len(p.src) && p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.pos < len(p.src) && p.src[p.pos] == ')' {
+			p.pos++
+			break
+		}
+		p.invalid = true
+		return p.pos, false
+	}
+	afterParen := p.pos
+	save := p.pos
+	p.skipSpaces()
+	if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+		p.pos = save
+		return afterParen, true
+	}
+	colon := p.pos
+	retLook := phpDocSkipSpaces(p.src, colon+1)
+	if opts.allowOuterFormal && p.colonFollowedByFormal(retLook) {
+		p.pos = colon + 1
+		return afterParen, true
+	}
+	if retLook >= len(p.src) {
+		p.pos = colon + 1
+		return afterParen, true
+	}
+	p.pos = retLook
+	ret := p.parseUnion(opts)
+	if ret == nil {
+		p.invalid = true
+		return afterParen, false
+	}
+	if p.pos < ret.End {
+		p.pos = ret.End
+	}
+	return ret.End, true
+}
+
+func (p *phpDocTypeParser) parseNamed(opts phpDocTypeParseOptions) *phpDocTypeNode {
+	p.skipSpaces()
+	start := p.pos
+	for p.pos < len(p.src) && isPhpDocTypeNameChar(p.src[p.pos]) {
+		p.pos++
+	}
+	if p.pos == start {
+		p.invalid = true
+		if p.pos < len(p.src) {
+			p.pos++
+		}
+		return nil
+	}
+	raw := p.src[start:p.pos]
+	nameEnd := p.pos
+	invalidName := strings.Contains(raw, "$") && raw != "$this"
+	if !invalidName && strings.Contains(raw, "\\") {
+		trimmed := strings.TrimPrefix(raw, "\\")
+		if trimmed == "" || strings.HasSuffix(trimmed, "\\") || strings.Contains(raw, "\\\\") {
+			invalidName = true
+		}
+	}
+	if invalidName {
+		p.invalid = true
+		return &phpDocTypeNode{
+			Kind:      phpDocNodeName,
+			Name:      raw,
+			NameStart: start,
+			NameEnd:   nameEnd,
+			Start:     start,
+			End:       nameEnd,
+			QuoteCut:  -1,
+		}
+	}
+	if raw != "$this" {
+		p.names = append(p.names, phpDocNameToken{Start: start, End: nameEnd})
+	}
+	node := &phpDocTypeNode{
+		Kind:      phpDocNodeName,
+		Name:      raw,
+		NameStart: start,
+		NameEnd:   nameEnd,
+		Start:     start,
+		End:       nameEnd,
+		QuoteCut:  -1,
+	}
+	node.End = p.parseClassConstantSuffix(node.End)
+	saveAfterName := p.pos
+	p.skipSpaces()
+	if p.pos < len(p.src) && p.src[p.pos] == '<' {
+		node = p.parseGenericSuffix(node, opts)
+	} else {
+		p.pos = saveAfterName
+	}
+	if p.pos < len(p.src) && p.src[p.pos] == '{' {
+		node = p.parseShapeSuffix(node)
+	}
+	if node.Kind == phpDocNodeName {
+		lower := strings.ToLower(node.Name)
+		if lower == "callable" || lower == "closure" || strings.HasSuffix(lower, "\\closure") {
+			save := p.pos
+			p.skipSpaces()
+			if p.pos < len(p.src) && p.src[p.pos] == '(' {
+				end, ok := p.parseCallableSignature(opts)
+				if !ok {
+					p.invalid = true
+				}
+				if end > node.End {
+					node.End = end
+				}
+				node.CallableSignature = true
+			} else {
+				p.pos = save
+			}
+		}
+	}
+	return node
+}
+
+func phpDocVariadicDotsAt(s string, pos int) bool {
+	if !strings.HasPrefix(s[pos:], "...") {
+		return false
+	}
+	return pos+3 >= len(s) || s[pos+3] != '.'
+}
+
+func (p *phpDocTypeParser) parseClassConstantSuffix(pos int) int {
+	if pos+1 >= len(p.src) || p.src[pos] != ':' || p.src[pos+1] != ':' {
+		return pos
+	}
+	nameStart := pos + 2
+	if nameStart >= len(p.src) {
+		p.invalid = true
+		return pos
+	}
+	end := 0
+	if p.src[nameStart] == '*' {
+		end = nameStart + 1
+	} else if isPhpDocIdentStart(p.src[nameStart]) {
+		end = nameStart + 1
+		for end < len(p.src) && isPhpDocIdentContinue(p.src[end]) {
+			end++
+		}
+	} else {
+		p.invalid = true
+		return pos
+	}
+	boundary := phpDocTypeBoundaryAt(p.src, end) || phpDocVariadicDotsAt(p.src, end)
+	if !boundary {
+		p.invalid = true
+		return pos
+	}
+	if p.src[nameStart] == '*' {
+		if next := phpDocSkipSpaces(p.src, end); next < len(p.src) && p.src[next] == '*' {
+			p.invalid = true
+			return pos
+		}
+	}
+	p.pos = end
+	return end
+}
+
+type phpDocTagResult struct {
+	HasType       bool
+	TypeStart     int
+	TypeEnd       int
+	MetaEnd       int
+	Type          *phpDocTypeNode
+	Names         []phpDocNameToken
+	Formal        string
+	TemplateNames []string
 }
 
 func phpDocIsVarFirstStart(s string, pos int) bool {
@@ -1319,345 +2320,387 @@ func phpDocTrailingNonEmpty(s string, pos int) bool {
 	return phpDocSkipSpaces(s, pos) < len(s)
 }
 
-func phpDocTypeSuffixContinuation(s string, consumed int) bool {
-	pos := phpDocSkipSpaces(s, consumed)
+// phpDocTypeBoundaryAt reports whether the tail at pos legally terminates a
+// parsed type expression. End of input, whitespace, structural delimiters,
+// closing brackets, and union/intersection operators are boundaries; a single
+// ':' starts a trailing description and is also a boundary. An unparsed "::"
+// class-constant chain is not a valid boundary.
+func phpDocTypeBoundaryAt(s string, pos int) bool {
 	if pos >= len(s) {
-		return false
+		return true
 	}
 	switch s[pos] {
-	case '(', '[', '{', ':':
+	case ' ', '\t', '\r', '\n', '>', '}', ',', ')', ']', '|', '&', '[':
 		return true
+	case ':':
+		return pos+1 >= len(s) || s[pos+1] != ':'
 	}
 	return false
 }
 
-type phpDocTypeLenScanner struct {
-	src string
-	pos int
-}
-
-func (p *phpDocTypeLenScanner) peek() byte {
-	if p.pos >= len(p.src) {
-		return 0
-	}
-	return p.src[p.pos]
-}
-
-func (p *phpDocTypeLenScanner) skipSpace() {
-	p.pos = phpDocSkipSpaces(p.src, p.pos)
-}
-
-func (p *phpDocTypeLenScanner) skipBalanced(open, close byte) bool {
-	if p.pos >= len(p.src) || p.src[p.pos] != open {
+func phpDocTypeTailStartsInvalidOperator(s string, pos int) bool {
+	i := phpDocSkipSpaces(s, pos)
+	if i >= len(s) {
 		return false
 	}
-	start := p.pos
-	depth := 0
-	for p.pos < len(p.src) {
-		c := p.src[p.pos]
-		p.pos++
-		if c == open {
-			depth++
-		} else if c == close {
-			depth--
-			if depth == 0 {
-				return true
-			}
-		}
+	switch s[i] {
+	case ',', '|', '&':
+		return true
+	case ':':
+		return !phpDocTypeBoundaryAt(s, i)
 	}
-	p.pos = start
 	return false
 }
 
-func (p *phpDocTypeLenScanner) parseType() bool {
-	if !p.parseIntersection() {
-		return false
-	}
+func phpDocTailStartsExtraFormal(s string, pos int) bool {
+	i := phpDocSkipSpaces(s, pos)
 	for {
-		save := p.pos
-		p.skipSpace()
-		if p.peek() != '|' {
-			p.pos = save
-			return true
-		}
-		p.pos++
-		p.skipSpace()
-		if !p.parseIntersection() {
-			p.pos = save
-			return true
-		}
-	}
-}
-
-func (p *phpDocTypeLenScanner) parseIntersection() bool {
-	if !p.parsePostfix() {
-		return false
-	}
-	for {
-		save := p.pos
-		p.skipSpace()
-		if p.peek() != '&' {
-			p.pos = save
-			return true
-		}
-		// "&$ref" / "&...$args" are by-ref parameter markers, not
-		// intersection types.
-		next := phpDocSkipSpaces(p.src, p.pos+1)
-		if next >= len(p.src) || p.src[next] == '$' || p.src[next] == '.' || p.src[next] == '&' {
-			p.pos = save
-			return true
-		}
-		p.pos++
-		p.skipSpace()
-		if !p.parsePostfix() {
-			p.pos = save
-			return true
-		}
-	}
-}
-
-func (p *phpDocTypeLenScanner) parsePostfix() bool {
-	if !p.parsePrimary() {
-		return false
-	}
-	for {
-		save := p.pos
-		p.skipSpace()
-		if strings.HasPrefix(p.src[p.pos:], "[]") {
-			p.pos += 2
+		i = phpDocSkipSpaces(s, i)
+		if i < len(s) && s[i] == '&' {
+			i++
 			continue
 		}
-		p.pos = save
-		return true
+		if strings.HasPrefix(s[i:], "...") {
+			i += 3
+			continue
+		}
+		break
 	}
-}
-
-func (p *phpDocTypeLenScanner) parsePrimary() bool {
-	p.skipSpace()
-	if p.pos >= len(p.src) {
+	i = phpDocSkipSpaces(s, i)
+	if i >= len(s) || s[i] != '$' {
 		return false
 	}
-	switch p.peek() {
-	case '?':
-		p.pos++
-		p.skipSpace()
-		return p.parsePrimary()
-	case '(':
-		p.pos++
-		if !p.parseType() {
-			return false
-		}
-		p.skipSpace()
-		if p.peek() == ')' {
-			p.pos++
-		}
-		return true
-	}
-	return p.parseNamed()
-}
-
-func (p *phpDocTypeLenScanner) parseNamed() bool {
-	p.skipSpace()
-	start := p.pos
-	for p.pos < len(p.src) && isPhpDocTypeNameChar(p.src[p.pos]) {
-		p.pos++
-	}
-	if p.pos == start {
+	j := i + 1
+	if j >= len(s) || !isPhpDocIdentStart(s[j]) {
 		return false
 	}
-	raw := p.src[start:p.pos]
-	if p.peek() == '<' || (isPhpDocSpace(p.peek()) && p.hasBalancedAfterSpace('<')) {
-		if p.peek() != '<' {
-			p.skipSpace()
-		}
-		if !p.skipBalanced('<', '>') {
-			p.pos = start + len(raw)
-		}
-	}
-	if p.peek() == '{' {
-		save := p.pos
-		if !p.skipBalanced('{', '}') {
-			p.pos = save
-		}
-	}
-	lower := strings.ToLower(raw)
-	if lower == "callable" || strings.HasSuffix(lower, "\\closure") {
-		saveCall := p.pos
-		p.skipSpace()
-		if p.peek() == '(' {
-			if p.skipBalanced('(', ')') {
-				afterParen := p.pos
-				p.skipSpace()
-				if p.peek() == ':' {
-					p.pos++
-					p.skipSpace()
-					if !p.parseType() {
-						p.pos = afterParen
-					}
-				} else {
-					p.pos = afterParen
-				}
-			} else {
-				p.pos = saveCall
-			}
-		} else {
-			p.pos = saveCall
-		}
+	for j < len(s) && isPhpDocIdentContinue(s[j]) {
+		j++
 	}
 	return true
 }
 
-func (p *phpDocTypeLenScanner) hasBalancedAfterSpace(c byte) bool {
-	save := p.pos
-	p.skipSpace()
-	ok := p.peek() == c
-	p.pos = save
-	return ok
-}
-
-func isPhpDocTypeNameChar(c byte) bool {
-	if isPhpDocIdentContinue(c) {
+func phpDocTypeNameIsExplicit(raw string, inParen bool) bool {
+	if raw == "$this" || raw == "self" || raw == "static" || raw == "parent" {
 		return true
 	}
-	return c == '\\' || c == '-' || c == '$'
+	lower := strings.ToLower(raw)
+	if _, ok := builtinTypes[lower]; ok {
+		return true
+	}
+	if strings.Contains(raw, "\\") {
+		return true
+	}
+	return inParen && raw != "" && raw[0] >= 'A' && raw[0] <= 'Z'
 }
 
-func phpDocFirstTypeSpanFrom(value string, start int) (int, int, bool) {
-	start = phpDocSkipSpaces(value, start)
+// phpDocTypeNodeIsExplicit reports whether the parsed node is an explicit type
+// form rather than a bare implicit class-like word. A generic suffix only makes
+// an implicit class-like base explicit when it is syntactically attached; a
+// whitespace-separated '<...>' after a bare word is a trailing description.
+func phpDocTypeNodeIsExplicit(src string, n *phpDocTypeNode, inParen bool) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Kind {
+	case phpDocNodeNullable, phpDocNodePostfixArray, phpDocNodeUnion, phpDocNodeIntersection, phpDocNodeShape:
+		return true
+	case phpDocNodeGeneric:
+		if phpDocTypeNameIsExplicit(n.Name, false) {
+			return true
+		}
+		if n.NameEnd >= 0 && n.NameEnd < len(src) {
+			if src[n.NameEnd] == '<' || strings.HasPrefix(src[n.NameEnd:], "::") {
+				return true
+			}
+		}
+		return false
+	case phpDocNodeGroup:
+		if len(n.Children) == 1 {
+			return phpDocTypeNodeIsExplicit(src, n.Children[0], true)
+		}
+		return false
+	case phpDocNodeName:
+		if n.CallableSignature || n.End > n.NameEnd {
+			return true
+		}
+		return phpDocTypeNameIsExplicit(n.Name, inParen)
+	}
+	return false
+}
+
+func phpDocParseFormalSuffixAt(s string, pos int, allowMarkers bool) (formal string, end int, ok bool) {
+	i := phpDocSkipSpaces(s, pos)
+	markers := 0
+	if allowMarkers {
+		for {
+			i = phpDocSkipSpaces(s, i)
+			if i < len(s) && s[i] == '&' {
+				markers++
+				i++
+				continue
+			}
+			if strings.HasPrefix(s[i:], "...") {
+				markers++
+				i += 3
+				continue
+			}
+			break
+		}
+	}
+	i = phpDocSkipSpaces(s, i)
+	if i >= len(s) || s[i] != '$' {
+		if markers > 0 {
+			return "", 0, false
+		}
+		return "", i, true
+	}
+	name, endTok, matched := phpDocParseVariableToken(s, i)
+	if !matched || name == "$this" {
+		return "", 0, false
+	}
+	if tail := phpDocSkipSpaces(s, endTok); tail < len(s) {
+		switch s[tail] {
+		case ':':
+			if !phpDocTypeBoundaryAt(s, tail) {
+				return "", 0, false
+			}
+		case ',':
+			if phpDocTailStartsExtraFormal(s, tail+1) {
+				return "", 0, false
+			}
+		}
+	}
+	if phpDocTailStartsExtraFormal(s, endTok) {
+		return "", 0, false
+	}
+	return name, endTok, true
+}
+
+func phpDocParseVariableToken(s string, pos int) (name string, end int, ok bool) {
+	if pos < 0 || pos >= len(s) || s[pos] != '$' {
+		return "", pos, false
+	}
+	end = pos + 1
+	if end >= len(s) || !isPhpDocIdentStart(s[end]) {
+		return "", pos, false
+	}
+	for end < len(s) && isPhpDocIdentContinue(s[end]) {
+		end++
+	}
+	return s[pos:end], end, true
+}
+
+func phpDocParseVariableFirstTagValue(value string) (phpDocTagResult, bool) {
+	start := phpDocSkipSpaces(value, 0)
+	if start >= len(value) || !phpDocIsVarFirstStart(value, start) {
+		return phpDocTagResult{}, false
+	}
+	p := &phpDocTypeParser{src: value, pos: start}
+	name, endTok, ok := p.parseMarkersAndVariable()
+	if !ok || name == "$this" {
+		return phpDocTagResult{}, false
+	}
+	typeStart := phpDocSkipSpaces(value, endTok)
+	if typeStart >= len(value) {
+		return phpDocTagResult{}, false
+	}
+	res := phpDocParseTypeExpression(value, typeStart, phpDocTypeParseOptions{})
+	if !res.Valid || res.Root == nil || res.End <= res.Start {
+		return phpDocTagResult{}, false
+	}
+	tailPos := res.End
+	if res.MetaEnd > tailPos {
+		tailPos = res.MetaEnd
+	}
+	if res.ParseEnd > tailPos {
+		tailPos = res.ParseEnd
+	}
+	if phpDocTailStartsExtraFormal(value, tailPos) {
+		return phpDocTagResult{}, false
+	}
+	if phpDocTypeTailStartsInvalidOperator(value, tailPos) {
+		return phpDocTagResult{}, false
+	}
+	explicit := phpDocTypeNodeIsExplicit(value, res.Root, false)
+	needsExplicit := value[res.Start] == '(' ||
+		phpDocTrailingNonEmpty(value, tailPos) ||
+		(res.Root.Kind == phpDocNodeGeneric && !explicit)
+	if needsExplicit && !explicit {
+		return phpDocTagResult{}, false
+	}
+	return phpDocTagResult{
+		HasType:   true,
+		TypeStart: res.Start,
+		TypeEnd:   res.End,
+		MetaEnd:   res.MetaEnd,
+		Type:      res.Root,
+		Names:     res.Names,
+		Formal:    name,
+	}, true
+}
+
+func phpDocParseParamTagValue(value string) (phpDocTagResult, bool) {
+	start := phpDocSkipSpaces(value, 0)
 	if start >= len(value) {
-		return 0, 0, false
+		return phpDocTagResult{}, false
 	}
-	p := &phpDocTypeLenScanner{src: value, pos: start}
-	if !p.parseType() {
-		return 0, 0, false
+	if phpDocIsVarFirstStart(value, start) {
+		return phpDocParseVariableFirstTagValue(value)
 	}
-	end := p.pos
-	if end <= start {
-		return 0, 0, false
+	opts := phpDocTypeParseOptions{allowFormalMarkers: true, allowOuterFormal: true}
+	res := phpDocParseTypeExpression(value, start, opts)
+	if !res.Valid || res.Root == nil || res.End <= res.Start {
+		return phpDocTagResult{}, false
 	}
-	return start, end, true
+	formal, _, ok := phpDocParseFormalSuffixAt(value, res.ParseEnd, true)
+	if !ok || formal == "" {
+		return phpDocTagResult{}, false
+	}
+	return phpDocTagResult{
+		HasType:   true,
+		TypeStart: res.Start,
+		TypeEnd:   res.End,
+		MetaEnd:   res.MetaEnd,
+		Type:      res.Root,
+		Names:     res.Names,
+		Formal:    formal,
+	}, true
 }
 
-func phpDocFirstTypeSpan(value string) (int, int, bool) {
-	return phpDocFirstTypeSpanFrom(value, 0)
+func phpDocParseVarTagValue(value string) (phpDocTagResult, bool) {
+	start := phpDocSkipSpaces(value, 0)
+	if start >= len(value) {
+		return phpDocTagResult{}, false
+	}
+	if phpDocIsVarFirstStart(value, start) {
+		return phpDocParseVariableFirstTagValue(value)
+	}
+	opts := phpDocTypeParseOptions{allowOuterFormal: true}
+	res := phpDocParseTypeExpression(value, start, opts)
+	if !res.Valid || res.Root == nil || res.End <= res.Start {
+		return phpDocTagResult{}, false
+	}
+	formal, _, ok := phpDocParseFormalSuffixAt(value, res.ParseEnd, false)
+	if !ok {
+		return phpDocTagResult{}, false
+	}
+	if formal == "" {
+		if phpDocTailStartsExtraFormal(value, res.ParseEnd) {
+			return phpDocTagResult{}, false
+		}
+		if phpDocTypeTailStartsInvalidOperator(value, res.ParseEnd) {
+			return phpDocTagResult{}, false
+		}
+	}
+	return phpDocTagResult{
+		HasType:   true,
+		TypeStart: res.Start,
+		TypeEnd:   res.End,
+		MetaEnd:   res.MetaEnd,
+		Type:      res.Root,
+		Names:     res.Names,
+		Formal:    formal,
+	}, true
 }
 
-func phpDocTemplateBoundSpan(value string) (int, int, bool) {
-	pos := phpDocSkipSpaces(value, 0)
-	namesEnd := pos
+func phpDocParseTypeOnlyTagValue(value string) (phpDocTagResult, bool) {
+	res := phpDocParseTypeExpression(value, 0, phpDocTypeParseOptions{})
+	if !res.Valid || res.Root == nil || res.End <= res.Start {
+		return phpDocTagResult{}, false
+	}
+	if phpDocTypeTailStartsInvalidOperator(value, res.ParseEnd) {
+		return phpDocTagResult{}, false
+	}
+	return phpDocTagResult{
+		HasType:   true,
+		TypeStart: res.Start,
+		TypeEnd:   res.End,
+		MetaEnd:   res.MetaEnd,
+		Type:      res.Root,
+		Names:     res.Names,
+	}, true
+}
+
+func phpDocParseTemplateTagValue(value string, allowBareTemplateType bool) (phpDocTagResult, bool) {
+	start := phpDocSkipSpaces(value, 0)
+	if start >= len(value) {
+		return phpDocTagResult{}, false
+	}
+	namesEnd := start
 	for namesEnd < len(value) && !isPhpDocSpace(value[namesEnd]) {
 		namesEnd++
 	}
-	if namesEnd == pos {
-		return 0, 0, false
-	}
-	pos = phpDocSkipSpaces(value, namesEnd)
-	if pos >= len(value) {
-		return 0, 0, false
-	}
-	kwEnd := pos
-	for kwEnd < len(value) && !isPhpDocSpace(value[kwEnd]) {
-		kwEnd++
-	}
-	kw := strings.ToLower(value[pos:kwEnd])
-	if kw != "of" && kw != "as" {
-		return 0, 0, false
-	}
-	boundStart := phpDocSkipSpaces(value, kwEnd)
-	if boundStart >= len(value) {
-		return 0, 0, false
-	}
-	return phpDocFirstTypeSpanFrom(value, boundStart)
-}
-
-func phpDocParamTypeSpan(value string) (int, int, bool) {
-	start := phpDocSkipSpaces(value, 0)
-	if start >= len(value) {
-		return 0, 0, false
-	}
-	if phpDocIsVarFirstStart(value, start) {
-		if _, endTok, ok := phpDocMatchVariableToken(value, start); ok {
-			pos := phpDocSkipSpaces(value, endTok)
-			if pos >= len(value) {
-				return 0, 0, false
-			}
-			s, e, ok := phpDocFirstTypeSpanFrom(value, pos)
-			if !ok {
-				return 0, 0, false
-			}
-			if phpDocTrailingNonEmpty(value, e) {
-				return 0, 0, false
-			}
-			return s, e, true
+	var names []string
+	for _, part := range strings.Split(value[start:namesEnd], ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			names = append(names, part)
 		}
 	}
-	return phpDocFirstTypeSpanFrom(value, start)
-}
-
-func phpDocVarTypeSpan(value string) (int, int, bool) {
-	start := phpDocSkipSpaces(value, 0)
-	if start >= len(value) {
-		return 0, 0, false
+	if len(names) == 0 {
+		return phpDocTagResult{}, false
 	}
-	if phpDocIsVarFirstStart(value, start) {
-		if _, endTok, ok := phpDocMatchVariableToken(value, start); ok {
-			pos := phpDocSkipSpaces(value, endTok)
-			if pos >= len(value) {
-				return 0, 0, false
+	result := phpDocTagResult{TemplateNames: names}
+	rest := phpDocSkipSpaces(value, namesEnd)
+	hasBoundKeyword := false
+	if rest < len(value) {
+		kwEnd := rest
+		for kwEnd < len(value) && !isPhpDocSpace(value[kwEnd]) {
+			kwEnd++
+		}
+		kw := strings.ToLower(value[rest:kwEnd])
+		if kw == "of" || kw == "as" {
+			hasBoundKeyword = true
+			boundStart := phpDocSkipSpaces(value, kwEnd)
+			if boundStart < len(value) {
+				res := phpDocParseTypeExpression(value, boundStart, phpDocTypeParseOptions{})
+				if res.Valid && res.Root != nil && res.End > res.Start &&
+					!phpDocTypeTailStartsInvalidOperator(value, res.ParseEnd) {
+					result.HasType = true
+					result.TypeStart = res.Start
+					result.TypeEnd = res.End
+					result.MetaEnd = res.MetaEnd
+					result.Type = res.Root
+					result.Names = res.Names
+				}
 			}
-			return phpDocFirstTypeSpanFrom(value, pos)
 		}
 	}
-	return phpDocFirstTypeSpanFrom(value, start)
+	if !hasBoundKeyword && allowBareTemplateType {
+		res := phpDocParseTypeExpression(value, start, phpDocTypeParseOptions{})
+		if res.Valid && res.Root != nil && res.End > res.Start &&
+			!phpDocTypeTailStartsInvalidOperator(value, res.ParseEnd) {
+			result.HasType = true
+			result.TypeStart = res.Start
+			result.TypeEnd = res.End
+			result.MetaEnd = res.MetaEnd
+			result.Type = res.Root
+			result.Names = res.Names
+		}
+	}
+	return result, true
 }
 
-func phpDocTypeSpanForTag(tagName, value string) (int, int, bool) {
-	return phpDocTypeSpanForTagMode(tagName, value, false)
-}
-
-// phpDocTypeSpanForTagMode resolves the type span of a tag value. When
-// allowBareTemplateType is true (edit scanning), a @template tag without an
-// "of"/"as" bound may still use a type token as its whole value. Strict callers
-// such as FindPhpDocTypeRanges keep bare template names out of type ranges.
-func phpDocTypeSpanForTagMode(tagName, value string, allowBareTemplateType bool) (int, int, bool) {
+// phpDocParseTagValue is the canonical PHPDoc tag-value grammar/validation
+// authority. It owns accept/reject, the projection type span, the metadata
+// type span, formal parameter shape, template declarations, and the ordered
+// name-token positions of actual type references. All consumers project this
+// single result: signature metadata resolves its syntax tree, ranges project
+// its type span, and edits/usages project its name tokens.
+func phpDocParseTagValue(tagName, value string, allowBareTemplateType bool) (phpDocTagResult, bool) {
 	switch {
 	case isTemplateTagName(tagName):
-		if start, end, ok := phpDocTemplateBoundSpan(value); ok {
-			return start, end, true
-		}
-		if allowBareTemplateType {
-			return phpDocFirstTypeSpan(value)
-		}
-		return 0, 0, false
+		return phpDocParseTemplateTagValue(value, allowBareTemplateType)
 	case isParamTagName(tagName):
-		return phpDocParamTypeSpan(value)
-	case isVarTagName(tagName):
-		return phpDocVarTypeSpan(value)
-	case isReturnTagName(tagName), isPropertyTagName(tagName),
-		isThrowsTagName(tagName), isTemplateArgsTagName(tagName):
-		return phpDocFirstTypeSpan(value)
+		return phpDocParseParamTagValue(value)
+	case isVarTagName(tagName), isPropertyTagName(tagName):
+		return phpDocParseVarTagValue(value)
+	case isReturnTagName(tagName), isThrowsTagName(tagName), isTemplateArgsTagName(tagName):
+		return phpDocParseTypeOnlyTagValue(value)
+	default:
+		return phpDocTagResult{}, false
 	}
-	return 0, 0, false
-}
-
-func phpDocTagTypeSpan(data []byte, tag phpDocTagSpan) (int, int, bool) {
-	return phpDocTagTypeSpanWithOptions(data, tag, false)
-}
-
-func phpDocEditTagTypeSpan(data []byte, tag phpDocTagSpan) (int, int, bool) {
-	return phpDocTagTypeSpanWithOptions(data, tag, true)
-}
-
-func phpDocTagTypeSpanWithOptions(data []byte, tag phpDocTagSpan, allowBareTemplateType bool) (int, int, bool) {
-	if tag.ValueEnd <= tag.ValueStart || tag.ValueStart < 0 || tag.ValueEnd > len(data) {
-		return 0, 0, false
-	}
-	value := string(data[tag.ValueStart:tag.ValueEnd])
-	start, end, ok := phpDocTypeSpanForTagMode(tag.Name, value, allowBareTemplateType)
-	if !ok {
-		return 0, 0, false
-	}
-	return tag.ValueStart + start, tag.ValueStart + end, true
 }
 
 // ---- kind-aware member PHPDoc edits ----

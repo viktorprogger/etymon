@@ -677,9 +677,15 @@ func ParseTypeExprWithTemplates(text string, ns *NamespaceInfo, selfClass string
 }
 
 func parseTypeExprStatus(text string, ns *NamespaceInfo, selfClass string, templates map[string]bool) (Type, bool) {
-	p := &typeParser{src: text, ns: ns, selfClass: selfClass, templates: templates, budget: &typeBudget{}}
-	t, _, overflowed := p.parseExpression()
-	return t, overflowed
+	res := phpDocParseTypeExpression(text, 0, phpDocTypeParseOptions{})
+	typ, overflowed := phpDocResolveTypeNode(res.Root, ns, selfClass, templates)
+	if overflowed {
+		return Type{}, true
+	}
+	if !res.Valid {
+		return Type{}, false
+	}
+	return typ, false
 }
 
 // ParseTypePrefix parses the longest type expression at the start of text and
@@ -697,277 +703,256 @@ func ParseTypePrefixWithTemplates(text string, ns *NamespaceInfo, selfClass stri
 }
 
 func parseTypePrefixStatus(text string, ns *NamespaceInfo, selfClass string, templates map[string]bool) (Type, int, bool) {
-	p := &typeParser{src: text, ns: ns, selfClass: selfClass, templates: templates, budget: &typeBudget{}}
-	t, end, overflowed := p.parseExpression()
-	return t, end, overflowed
+	res := phpDocParseTypeExpression(text, 0, phpDocTypeParseOptions{})
+	typ, overflowed := phpDocResolveTypeNode(res.Root, ns, selfClass, templates)
+	if overflowed {
+		return Type{}, res.End, true
+	}
+	if !res.Valid {
+		return Type{}, res.End, false
+	}
+	return typ, res.End, false
 }
 
 // ParsePHPDocTypeTag extracts the type from a PHPDoc tag value. It accepts
-// both "@var Foo $x" and "@var $x Foo" shapes and ignores trailing prose.
+// both "@var Foo $x" and "@var $x Foo" shapes and ignores trailing prose, and
+// routes through the canonical PHPDoc tag parser/validator.
 func ParsePHPDocTypeTag(value string, ns *NamespaceInfo, selfClass string) Type {
-	value = strings.TrimSpace(value)
-	if value == "" {
+	result, ok := phpDocParseTagValue("@var", value, false)
+	if !ok || !result.HasType {
 		return Type{}
 	}
-	if strings.HasPrefix(value, "$") {
-		idx := strings.IndexAny(value, " \t")
-		if idx < 0 {
-			return Type{}
-		}
-		value = strings.TrimSpace(value[idx:])
-	}
-	t, _ := ParseTypePrefix(value, ns, selfClass)
-	return t
+	typ, _ := phpDocResolveTypeNode(result.Type, ns, selfClass, nil)
+	return typ
 }
 
-type typeParser struct {
-	src       string
-	pos       int
+// phpDocTypeResolver resolves a canonical syntax tree into a Type. It owns
+// name resolution and the shared analysis budget, and never re-scans source
+// text or decides PHPDoc validity.
+type phpDocTypeResolver struct {
 	ns        *NamespaceInfo
-	templates map[string]bool
 	selfClass string
+	templates map[string]bool
 	budget    *typeBudget
 }
 
-func (p *typeParser) eof() bool {
-	return p.pos >= len(p.src)
+// phpDocResolveTypeNode resolves accepted canonical PHPDoc type syntax. The
+// second result reports whether the bounded analysis budget overflowed; on
+// overflow the returned Type is canonical unknown.
+func phpDocResolveTypeNode(n *phpDocTypeNode, ns *NamespaceInfo, selfClass string, templates map[string]bool) (Type, bool) {
+	r := &phpDocTypeResolver{
+		ns:        ns,
+		selfClass: selfClass,
+		templates: templates,
+		budget:    &typeBudget{},
+	}
+	typ := r.resolve(n)
+	if r.budget.overflowed {
+		return Type{}, true
+	}
+	return typ, false
 }
 
-func (p *typeParser) skipSpace() {
-	for !p.eof() {
-		switch p.src[p.pos] {
-		case ' ', '\t', '\n', '\r':
-			p.pos++
-		default:
-			return
+func (r *phpDocTypeResolver) resolve(n *phpDocTypeNode) Type {
+	if n == nil || r.budget.overflowed {
+		return Type{}
+	}
+	switch n.Kind {
+	case phpDocNodeName:
+		if n.Name == "" {
+			return Type{}
 		}
-	}
-}
-
-func (p *typeParser) peek() byte {
-	if p.eof() {
-		return 0
-	}
-	return p.src[p.pos]
-}
-
-// parseExpression parses one bounded type expression and reports whether the
-// shared analysis budget overflowed anywhere in it. On overflow the whole
-// expression degrades to canonical unknown.
-func (p *typeParser) parseExpression() (Type, int, bool) {
-	t, end := p.parseUnion()
-	if p.ensureBudget().overflowed {
-		return Type{}, end, true
-	}
-	return normalizeType(t), end, false
-}
-
-// parseUnion parses "intersection ('|' intersection)*" and returns the end
-// offset of the consumed type expression.
-func (p *typeParser) parseUnion() (Type, int) {
-	var out Type
-	start := p.pos
-	first, end := p.parseIntersection()
-	if first.IsUnknown() && end == start {
-		return Type{}, start
-	}
-	out.Union = append(out.Union, first.Union...)
-	lastEnd := end
-	for {
-		p.pos = lastEnd
-		p.skipSpace()
-		if p.peek() != '|' {
-			break
+		return normalizeType(Type{Union: []Conjunct{{Members: []NamedType{r.resolveName(n.Name)}}}})
+	case phpDocNodeQuoted, phpDocNodeShape:
+		return Type{}
+	case phpDocNodeNullable:
+		if len(n.Children) != 1 {
+			return Type{}
 		}
-		p.pos++
-		p.skipSpace()
-		next, nextEnd := p.parseIntersection()
-		if nextEnd == p.pos && next.IsUnknown() {
-			break
+		return r.resolve(n.Children[0])
+	case phpDocNodePostfixArray:
+		if len(n.Children) != 1 {
+			return Type{}
 		}
-		out.Union = append(out.Union, next.Union...)
-		lastEnd = nextEnd
-	}
-	return normalizeType(out), lastEnd
-}
-
-func (p *typeParser) parseIntersection() (Type, int) {
-	first, end := p.parsePostfix()
-	if end == p.pos && first.IsUnknown() {
-		return Type{}, end
-	}
-	// Resolve the shared budget lazily so parsers constructed without one
-	// (package-internal callers that build typeParser directly) stay bounded
-	// instead of dereferencing a nil budget.
-	budget := p.ensureBudget()
-	out := first
-	lastEnd := end
-	for {
-		p.pos = lastEnd
-		p.skipSpace()
-		if p.peek() != '&' {
-			break
+		inner := r.resolve(n.Children[0])
+		if r.budget.overflowed || inner.IsUnknown() {
+			return Type{}
 		}
-		p.pos++
-		p.skipSpace()
-		next, nextEnd := p.parsePostfix()
-		if next.IsUnknown() && nextEnd == p.pos {
-			break
+		return Type{Union: []Conjunct{{Members: []NamedType{{
+			Name:    "array",
+			Builtin: true,
+			Args:    []Type{inner},
+		}}}}}
+	case phpDocNodeGroup:
+		if len(n.Children) != 1 {
+			return Type{}
 		}
-		out = intersectTypesWithBudget(out, next, budget)
-		lastEnd = nextEnd
-	}
-	return out, lastEnd
-}
-
-// ensureBudget returns the parser's shared analysis budget, lazily creating one
-// when the parser was constructed without it.
-func (p *typeParser) ensureBudget() *typeBudget {
-	if p.budget == nil {
-		p.budget = &typeBudget{}
-	}
-	return p.budget
-}
-
-func (p *typeParser) parsePostfix() (Type, int) {
-	t, end := p.parsePrimary()
-	for {
-		p.pos = end
-		p.skipSpace()
-		if !strings.HasPrefix(p.src[p.pos:], "[]") {
-			break
+		return r.resolve(n.Children[0])
+	case phpDocNodeUnion:
+		var out Type
+		for _, ch := range n.Children {
+			t := r.resolve(ch)
+			if r.budget.overflowed {
+				return Type{}
+			}
+			out.Union = append(out.Union, t.Union...)
 		}
-		p.pos += 2
-		if !t.IsUnknown() {
-			t = Type{Union: []Conjunct{{Members: []NamedType{{
-				Name:    "array",
-				Builtin: true,
-				Args:    []Type{t},
-			}}}}}
+		return normalizeType(out)
+	case phpDocNodeIntersection:
+		if len(n.Children) == 0 {
+			return Type{}
 		}
-		end = p.pos
-	}
-	return t, end
-}
-
-func (p *typeParser) parsePrimary() (Type, int) {
-	p.skipSpace()
-	if p.eof() {
-		return Type{}, p.pos
-	}
-	switch p.peek() {
-	case '?':
-		p.pos++
-		inner, end := p.parsePrimary()
-		if inner.IsUnknown() {
-			return Type{}, end
+		out := r.resolve(n.Children[0])
+		if r.budget.overflowed {
+			return Type{}
 		}
-		// Null carries no class information, so normalization drops it.
-		return inner, end
-	case '(':
-		p.pos++
-		inner, _ := p.parseUnion()
-		p.skipSpace()
-		if p.peek() == ')' {
-			p.pos++
+		if out.IsUnknown() {
+			return Type{}
 		}
-		return inner, p.pos
-	}
-	return p.parseNamed()
-}
-
-func (p *typeParser) parseNamed() (Type, int) {
-	p.skipSpace()
-	start := p.pos
-	for !p.eof() {
-		ch := p.src[p.pos]
-		if isNameChar(ch) {
-			p.pos++
-			continue
+		for _, ch := range n.Children[1:] {
+			next := r.resolve(ch)
+			if r.budget.overflowed {
+				return Type{}
+			}
+			if next.IsUnknown() {
+				break
+			}
+			out = intersectTypesWithBudget(out, next, r.budget)
+			if r.budget.overflowed {
+				return Type{}
+			}
 		}
-		break
-	}
-	raw := p.src[start:p.pos]
-	if raw == "" {
-		return Type{}, start
-	}
-	named := p.resolveName(raw)
-
-	p.skipSpace()
-	if p.peek() == '<' {
-		p.pos++
-		for {
-			p.skipSpace()
-			argStart := p.pos
-			arg, _ := p.parseUnion()
-			consumed := p.pos > argStart
-			p.skipSpace()
-			if arg.IsUnknown() {
-				if consumed || p.peek() == ',' {
-					arg = mixedType()
-				} else {
-					if p.peek() == '>' {
-						p.pos++
+		return out
+	case phpDocNodeGeneric:
+		named := r.resolveName(n.Name)
+		if n.QuoteCut >= 0 {
+			for _, arg := range n.Args {
+				if arg.Start >= n.QuoteCut {
+					break
+				}
+				if arg.Start < n.QuoteCut && n.QuoteCut < arg.End {
+					t := r.resolveBefore(arg, n.QuoteCut)
+					if r.budget.overflowed {
+						return Type{}
+					}
+					if !t.IsUnknown() {
+						named.Args = append(named.Args, t)
 					}
 					break
 				}
+				t := r.resolve(arg)
+				if r.budget.overflowed {
+					return Type{}
+				}
+				if t.IsUnknown() {
+					named.Args = append(named.Args, mixedType())
+				} else {
+					named.Args = append(named.Args, t)
+				}
 			}
-			named.Args = append(named.Args, arg)
-			p.skipSpace()
-			if p.peek() == ',' {
-				p.pos++
-				continue
+		} else {
+			for _, arg := range n.Args {
+				t := r.resolve(arg)
+				if r.budget.overflowed {
+					return Type{}
+				}
+				if t.IsUnknown() {
+					named.Args = append(named.Args, mixedType())
+				} else {
+					named.Args = append(named.Args, t)
+				}
 			}
-			if p.peek() == '>' {
-				p.pos++
-			}
-			break
 		}
+		return Type{Union: []Conjunct{{Members: []NamedType{named}}}}
 	}
-
-	if p.peek() == '{' {
-		// Array shapes and object shapes are not supported yet: consume the
-		// balanced braces and degrade to unknown instead of guessing "array".
-		p.skipBalancedBraces()
-		return Type{}, p.pos
-	}
-
-	return Type{Union: []Conjunct{{Members: []NamedType{named}}}}, p.pos
+	return Type{}
 }
 
-func (p *typeParser) skipBalancedBraces() {
-	depth := 0
-	for !p.eof() {
-		switch p.src[p.pos] {
-		case '{':
-			depth++
-		case '}':
-			depth--
+func (r *phpDocTypeResolver) resolveBefore(n *phpDocTypeNode, cut int) Type {
+	if n == nil || r.budget.overflowed || n.Start >= cut {
+		return Type{}
+	}
+	switch n.Kind {
+	case phpDocNodeUnion:
+		var out Type
+		for _, ch := range n.Children {
+			if ch.Start >= cut {
+				break
+			}
+			t := r.resolveBefore(ch, cut)
+			if r.budget.overflowed {
+				return Type{}
+			}
+			out.Union = append(out.Union, t.Union...)
 		}
-		p.pos++
-		if depth == 0 {
-			return
+		return normalizeType(out)
+	case phpDocNodeIntersection:
+		var parts []Type
+		for _, ch := range n.Children {
+			if ch.Start >= cut {
+				break
+			}
+			t := r.resolveBefore(ch, cut)
+			if r.budget.overflowed {
+				return Type{}
+			}
+			parts = append(parts, t)
 		}
+		if len(parts) == 0 {
+			return Type{}
+		}
+		out := parts[0]
+		if out.IsUnknown() {
+			return Type{}
+		}
+		for _, next := range parts[1:] {
+			if next.IsUnknown() {
+				break
+			}
+			out = intersectTypesWithBudget(out, next, r.budget)
+			if r.budget.overflowed {
+				return Type{}
+			}
+		}
+		return out
+	case phpDocNodeGroup, phpDocNodeNullable, phpDocNodePostfixArray:
+		if len(n.Children) != 1 {
+			return Type{}
+		}
+		inner := r.resolveBefore(n.Children[0], cut)
+		if n.Kind == phpDocNodePostfixArray {
+			if inner.IsUnknown() {
+				return Type{}
+			}
+			return Type{Union: []Conjunct{{Members: []NamedType{{
+				Name:    "array",
+				Builtin: true,
+				Args:    []Type{inner},
+			}}}}}
+		}
+		return inner
+	default:
+		return r.resolve(n)
 	}
 }
 
-func (p *typeParser) resolveName(raw string) NamedType {
+func (r *phpDocTypeResolver) resolveName(raw string) NamedType {
 	lower := strings.ToLower(raw)
 	if strings.HasPrefix(raw, "\\") {
 		return NamedType{Name: strings.TrimPrefix(raw, "\\")}
 	}
 	switch {
 	case raw == "$this" || raw == "self" || raw == "static":
-		if p.selfClass != "" {
-			return NamedType{Name: p.selfClass}
+		if r.selfClass != "" {
+			return NamedType{Name: r.selfClass}
 		}
 		return NamedType{Name: lower}
 	case raw == "parent":
 		return NamedType{Name: "parent"}
 	case strings.HasPrefix(raw, "namespace\\"):
 		rest := strings.TrimPrefix(raw, "namespace\\")
-		if p.ns != nil && p.ns.Namespace != "" {
-			return NamedType{Name: p.ns.Namespace + "\\" + rest}
+		if r.ns != nil && r.ns.Namespace != "" {
+			return NamedType{Name: r.ns.Namespace + "\\" + rest}
 		}
 		return NamedType{Name: rest}
 	}
@@ -976,21 +961,11 @@ func (p *typeParser) resolveName(raw string) NamedType {
 		return NamedType{Name: lower, Builtin: true}
 	}
 
-	if p.templates[raw] {
+	if r.templates[raw] {
 		return NamedType{Name: raw}
 	}
 
-	return NamedType{Name: resolveQualifiedName(raw, p.ns)}
-}
-
-func isNameChar(ch byte) bool {
-	switch {
-	case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9':
-		return true
-	case ch == '_' || ch == '\\' || ch == '-' || ch == '$':
-		return true
-	}
-	return false
+	return NamedType{Name: resolveQualifiedName(raw, r.ns)}
 }
 
 func intersectTypes(left, right Type) Type {

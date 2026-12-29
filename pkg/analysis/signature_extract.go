@@ -162,38 +162,6 @@ func templateNamesFor(decl *treesitter.Node, doc *Document) map[string]bool {
 	return names
 }
 
-// parseDocTypeWithTemplates parses a PHPDoc tag value while preserving
-// declared template names.
-func parseDocTypeWithTemplates(value string, ns *NamespaceInfo, selfClass string, templates map[string]bool) Type {
-	return parseDocTypeWithTemplatesFlag(value, false, ns, selfClass, templates)
-}
-
-// parseDocTypeWithTemplatesFlag is parseDocTypeWithTemplates with optional
-// support for "@var $name Type" variable-first values. Return values never
-// treat a leading "$this" type as a variable declaration.
-func parseDocTypeWithTemplatesFlag(value string, allowLeadingVariable bool, ns *NamespaceInfo, selfClass string, templates map[string]bool) Type {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return Type{}
-	}
-	if allowLeadingVariable && strings.HasPrefix(value, "$") {
-		idx := strings.IndexAny(value, " \t")
-		if idx < 0 {
-			return Type{}
-		}
-		value = strings.TrimSpace(value[idx:])
-		if value == "" {
-			return Type{}
-		}
-	}
-	p := &typeParser{src: value, ns: ns, selfClass: selfClass, templates: templates, budget: &typeBudget{}}
-	t, _, overflowed := p.parseExpression()
-	if overflowed {
-		return Type{}
-	}
-	return t
-}
-
 // signatureParamTypes encodes a declaration's formal parameters as
 // "$name=Type;...". Native hints win; PHPDoc @param types fill the rest.
 func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo, selfClass string) string {
@@ -276,147 +244,35 @@ func phpDocParamTypes(comment string, ns *NamespaceInfo, selfClass string, templ
 }
 
 // parsePhpDocParamTagValue parses the value of a @param tag into its formal
-// parameter name (including "$") and type. It supports type-first and
-// variable-first shapes, variadic/by-ref markers, callable signatures, and
-// ignores trailing prose.
+// parameter name (including "$") and type. Shape and type acceptance come from
+// the canonical phpDocParseTagValue owner shared with ranges, edits, and
+// usages; metadata resolves the accepted syntax tree.
 func parsePhpDocParamTagValue(value string, ns *NamespaceInfo, selfClass string, templates map[string]bool) (string, Type, bool) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
+	result, ok := phpDocParseTagValue("@param", value, false)
+	if !ok || !result.HasType || result.Formal == "" {
 		return "", Type{}, false
 	}
-	start := phpDocSkipSpaces(value, 0)
-	if start >= len(value) {
+	typ, _ := phpDocResolveTypeNode(result.Type, ns, selfClass, templates)
+	if typ.IsUnknown() {
 		return "", Type{}, false
 	}
-	if phpDocIsVarFirstStart(value, start) {
-		if name, endTok, ok := phpDocMatchVariableToken(value, start); ok {
-			rest := strings.TrimSpace(value[endTok:])
-			if rest == "" {
-				return "", Type{}, false
-			}
-			typ, consumed := ParseTypePrefixWithTemplates(rest, ns, selfClass, templates)
-			if typ.IsUnknown() || consumed == 0 {
-				return "", Type{}, false
-			}
-			if phpDocTrailingNonEmpty(rest, consumed) && !phpDocTypeSuffixContinuation(rest, consumed) {
-				return "", Type{}, false
-			}
-			return name, typ, true
-		}
-	}
-
-	name, varStart, ok := findPhpDocVariableAfterType(trimmed)
-	if !ok {
-		return "", Type{}, false
-	}
-	typePart := strings.TrimSpace(trimmed[:varStart])
-	if typePart == "" {
-		return "", Type{}, false
-	}
-	typ, consumed := ParseTypePrefixWithTemplates(typePart, ns, selfClass, templates)
-	if typ.IsUnknown() || consumed == 0 {
-		return "", Type{}, false
-	}
-	return name, typ, true
-}
-
-// findPhpDocVariableAfterType locates a formal parameter variable token
-// following a PHPDoc type, skipping callable signatures and generic/array
-// shapes so inner variables are not mistaken for the parameter name.
-func findPhpDocVariableAfterType(value string) (string, int, bool) {
-	pos := 0
-	for pos < len(value) {
-		switch value[pos] {
-		case '(':
-			if end, ok := skipBalancedInString(value, pos, '(', ')'); ok {
-				pos = end
-				continue
-			}
-		case '[':
-			if end, ok := skipBalancedInString(value, pos, '[', ']'); ok {
-				pos = end
-				continue
-			}
-		case '{':
-			if end, ok := skipBalancedInString(value, pos, '{', '}'); ok {
-				pos = end
-				continue
-			}
-		case '<':
-			if end, ok := skipBalancedInString(value, pos, '<', '>'); ok {
-				pos = end
-				continue
-			}
-		}
-		canStart := pos == 0 || isPhpDocSpace(value[pos-1])
-		if canStart {
-			if name, _, ok := phpDocMatchVariableToken(value, pos); ok {
-				return name, pos, true
-			}
-		}
-		pos++
-	}
-	return "", 0, false
-}
-
-func skipBalancedInString(s string, start int, open, close byte) (int, bool) {
-	if start < 0 || start >= len(s) || s[start] != open {
-		return start, false
-	}
-	depth := 0
-	for i := start; i < len(s); i++ {
-		if s[i] == open {
-			depth++
-		} else if s[i] == close {
-			depth--
-			if depth == 0 {
-				return i + 1, true
-			}
-		}
-	}
-	return start, false
+	return result.Formal, typ, true
 }
 
 // parsePhpDocVarTagValue parses a @var/@property tag value into its type and
-// optional variable name (including "$").
+// optional variable name (including "$"). Shape and type acceptance come from
+// the canonical phpDocParseTagValue owner shared with ranges, edits, and
+// usages; metadata resolves the accepted syntax tree.
 func parsePhpDocVarTagValue(value string, ns *NamespaceInfo, selfClass string, templates map[string]bool) (Type, string, bool) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
+	result, ok := phpDocParseTagValue("@var", value, false)
+	if !ok || !result.HasType {
 		return Type{}, "", false
 	}
-	start := phpDocSkipSpaces(value, 0)
-	if start >= len(value) {
+	typ, _ := phpDocResolveTypeNode(result.Type, ns, selfClass, templates)
+	if typ.IsUnknown() {
 		return Type{}, "", false
 	}
-	if phpDocIsVarFirstStart(value, start) {
-		if name, endTok, ok := phpDocMatchVariableToken(value, start); ok {
-			rest := strings.TrimSpace(value[endTok:])
-			if rest == "" {
-				return Type{}, "", false
-			}
-			typ, consumed := ParseTypePrefixWithTemplates(rest, ns, selfClass, templates)
-			if typ.IsUnknown() || consumed == 0 {
-				return Type{}, "", false
-			}
-			return typ, name, true
-		}
-	}
-	typePart := trimmed
-	name := ""
-	if parsedName, varStart, ok := findPhpDocVariableAfterType(trimmed); ok {
-		name = parsedName
-		if varStart > 0 {
-			typePart = strings.TrimSpace(trimmed[:varStart])
-		}
-	}
-	if typePart == "" {
-		return Type{}, "", false
-	}
-	typ, consumed := ParseTypePrefixWithTemplates(typePart, ns, selfClass, templates)
-	if typ.IsUnknown() || consumed == 0 {
-		return Type{}, "", false
-	}
-	return typ, name, true
+	return typ, result.Formal, true
 }
 
 // phpDocDeclaredType extracts the @var type relevant to one property. A
@@ -541,7 +397,12 @@ func phpDocUnionType(comment string, templates map[string]bool, ns *NamespaceInf
 		if v == "" {
 			continue
 		}
-		out = unionTypes(out, parseDocTypeWithTemplatesFlag(v, isVarTagName(span.Name), ns, selfClass, templates))
+		result, ok := phpDocParseTagValue(span.Name, v, false)
+		if !ok || !result.HasType {
+			continue
+		}
+		typ, _ := phpDocResolveTypeNode(result.Type, ns, selfClass, templates)
+		out = unionTypes(out, typ)
 	}
 	return out
 }
