@@ -1324,11 +1324,12 @@ type phpDocTypeParseResult struct {
 }
 
 type phpDocTypeParser struct {
-	src     string
-	pos     int
-	invalid bool
-	names   []phpDocNameToken
-	metaEnd int
+	src        string
+	pos        int
+	invalid    bool
+	names      []phpDocNameToken
+	metaEnd    int
+	parenDepth int
 }
 
 func isPhpDocTypeNameChar(c byte) bool {
@@ -1621,13 +1622,16 @@ func (p *phpDocTypeParser) parsePrimary(opts phpDocTypeParseOptions) *phpDocType
 		}
 	case '(':
 		p.pos++
+		p.parenDepth++
 		p.skipSpaces()
 		if p.pos < len(p.src) && p.src[p.pos] == ')' {
+			p.parenDepth--
 			p.invalid = true
 			p.pos++
 			return &phpDocTypeNode{Kind: phpDocNodeGroup, Start: start, End: p.pos, QuoteCut: -1}
 		}
 		inner := p.parseUnion(phpDocTypeParseOptions{})
+		p.parenDepth--
 		if inner == nil {
 			p.invalid = true
 			if end, ok := phpDocSkipBalanced(p.src, start, '(', ')'); ok {
@@ -1860,6 +1864,114 @@ func (p *phpDocTypeParser) parseGenericSuffix(base *phpDocTypeNode, opts phpDocT
 		}
 	}
 	return node
+}
+
+// isLegacyArrayShapeSuffix reports whether the identifier is the legacy
+// array-shape base name followed by its parenthesized shape body.
+func isLegacyArrayShapeSuffix(base *phpDocTypeNode, pos int, src string) bool {
+	if base == nil || base.Kind != phpDocNodeName || !strings.EqualFold(base.Name, "array") {
+		return false
+	}
+	return pos < len(src) && src[pos] == '('
+}
+
+// parseLegacyShapeSuffix parses the legacy `array('key' => Type, ...)`
+// type-expression form through the canonical parser. Quoted keys and quoted
+// values are opaque; only value type names are collected, and the accepted
+// span covers the whole shape through its closing parenthes.
+func (p *phpDocTypeParser) parseLegacyShapeSuffix(base *phpDocTypeNode) *phpDocTypeNode {
+	shape := &phpDocTypeNode{Kind: phpDocNodeShape, Start: base.Start, End: p.pos, QuoteCut: -1}
+	p.pos++ // consume '('
+	p.parenDepth++
+	closed := false
+	for {
+		p.skipSpaces()
+		if p.pos >= len(p.src) {
+			p.invalid = true
+			break
+		}
+		if p.src[p.pos] == ')' {
+			p.pos++
+			closed = true
+			break
+		}
+		if !p.parseLegacyShapeKey() {
+			p.invalid = true
+			break
+		}
+		p.skipSpaces()
+		if !strings.HasPrefix(p.src[p.pos:], "=>") {
+			p.invalid = true
+			break
+		}
+		p.pos += 2
+		p.skipSpaces()
+		if p.pos >= len(p.src) || p.src[p.pos] == ')' || p.src[p.pos] == ',' {
+			p.invalid = true
+			break
+		}
+		valueStart := p.pos
+		v := p.parseUnion(phpDocTypeParseOptions{})
+		if v == nil || p.pos <= valueStart {
+			p.invalid = true
+			break
+		}
+		p.skipSpaces()
+		if p.pos >= len(p.src) {
+			p.invalid = true
+			break
+		}
+		switch p.src[p.pos] {
+		case ')':
+			p.pos++
+			closed = true
+		case ',':
+			p.pos++
+			p.skipSpaces()
+			if p.pos < len(p.src) && p.src[p.pos] == ')' {
+				p.pos++
+				closed = true
+			} else if p.pos < len(p.src) && p.src[p.pos] == ',' {
+				p.invalid = true
+			}
+		default:
+			p.invalid = true
+		}
+		if closed || p.invalid {
+			break
+		}
+	}
+	p.parenDepth--
+	if closed && p.parenDepth == 0 && p.pos < len(p.src) && p.src[p.pos] == ')' {
+		p.invalid = true
+	}
+	shape.End = p.pos
+	return shape
+}
+
+func (p *phpDocTypeParser) parseLegacyShapeKey() bool {
+	if p.pos >= len(p.src) {
+		return false
+	}
+	if p.src[p.pos] == '\'' || p.src[p.pos] == '"' {
+		end := phpDocQuotedStringEnd(p.src, p.pos)
+		if end < 0 {
+			p.pos = len(p.src)
+			return false
+		}
+		p.pos = end
+		return true
+	}
+	start := p.pos
+	first := p.src[p.pos]
+	if !isPhpDocIdentStart(first) && (first < '0' || first > '9') {
+		return false
+	}
+	p.pos++
+	for p.pos < len(p.src) && (isPhpDocIdentContinue(p.src[p.pos]) || p.src[p.pos] == '-') {
+		p.pos++
+	}
+	return p.pos > start
 }
 
 func (p *phpDocTypeParser) parseShapeSuffix(base *phpDocTypeNode) *phpDocTypeNode {
@@ -2117,9 +2229,11 @@ func (p *phpDocTypeParser) colonFollowedByFormal(pos int) bool {
 
 func (p *phpDocTypeParser) parseCallableSignature(opts phpDocTypeParseOptions) (int, bool) {
 	p.pos++ // consume '('
+	p.parenDepth++
 	for {
 		p.skipSpaces()
 		if p.pos >= len(p.src) {
+			p.parenDepth--
 			p.invalid = true
 			return p.pos, false
 		}
@@ -2128,6 +2242,7 @@ func (p *phpDocTypeParser) parseCallableSignature(opts phpDocTypeParseOptions) (
 			break
 		}
 		if !p.parseCallableParam() {
+			p.parenDepth--
 			p.invalid = true
 			return p.pos, false
 		}
@@ -2140,9 +2255,11 @@ func (p *phpDocTypeParser) parseCallableSignature(opts phpDocTypeParseOptions) (
 			p.pos++
 			break
 		}
+		p.parenDepth--
 		p.invalid = true
 		return p.pos, false
 	}
+	p.parenDepth--
 	afterParen := p.pos
 	save := p.pos
 	p.skipSpaces()
@@ -2228,6 +2345,9 @@ func (p *phpDocTypeParser) parseNamed(opts phpDocTypeParseOptions) *phpDocTypeNo
 	}
 	if p.pos < len(p.src) && p.src[p.pos] == '{' {
 		node = p.parseShapeSuffix(node)
+	}
+	if isLegacyArrayShapeSuffix(node, p.pos, p.src) {
+		node = p.parseLegacyShapeSuffix(node)
 	}
 	if node.Kind == phpDocNodeName {
 		lower := strings.ToLower(node.Name)
