@@ -144,7 +144,9 @@ func enclosingConstructorDeclaration(decl *treesitter.Node, doc *Document) *tree
 
 // templateNamesFor collects template names declared on the declaration and on
 // its enclosing class-like, so PHPDoc types keep T instead of resolving it as
-// a class.
+// a class. Promoted constructor parameters also see the template parameters of
+// their enclosing constructor's docblock, since their declared type inherits
+// the constructor @param contract.
 func templateNamesFor(decl *treesitter.Node, doc *Document) map[string]bool {
 	names := make(map[string]bool)
 	add := func(comment string) {
@@ -153,6 +155,11 @@ func templateNamesFor(decl *treesitter.Node, doc *Document) map[string]bool {
 		}
 	}
 	add(precedingDocComment(decl, doc))
+	if decl != nil && decl.Kind() == "property_promotion_parameter" {
+		if ctor := enclosingConstructorDeclaration(decl, doc); ctor != nil {
+			add(precedingDocComment(ctor, doc))
+		}
+	}
 	if classDecl := enclosingDeclaration(decl, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); classDecl != nil {
 		add(precedingDocComment(classDecl, doc))
 	}

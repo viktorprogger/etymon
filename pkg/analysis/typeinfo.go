@@ -220,9 +220,22 @@ func ParseTemplateParams(text string) TemplateParams {
 	return out
 }
 
-// isTemplateRef reports whether m is a bare, single-member template name.
+// isTemplateRef reports whether m can be a bare, single-member template name.
+// Template parameters are resolved as plain NamedTypes, but dependency
+// sanitization marks template-parameter members Builtin so storage cannot
+// persist them as class names. Such a member is still a template reference
+// unless its name is a real PHP builtin or pseudo type: a genuine builtin
+// (int, array, class-string, ...) must never be substituted as a template even
+// when a binding map happens to contain its spelling.
 func isTemplateRef(m NamedType) bool {
-	return !m.Builtin && m.Name != "" && len(m.Args) == 0
+	if m.Name == "" || len(m.Args) != 0 {
+		return false
+	}
+	if !m.Builtin {
+		return true
+	}
+	_, isBuiltinName := builtinTypes[strings.ToLower(m.Name)]
+	return !isBuiltinName
 }
 
 // maxTypeExpansion bounds the number of union branches a single intersection
