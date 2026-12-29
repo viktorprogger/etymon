@@ -15,7 +15,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 33
+const IndexFormatVersion = 34
 
 //go:embed schema.sql
 var schemaSQL string
@@ -858,7 +858,9 @@ func indexSymbolsTx(tx *sql.Tx, symbols []analysis.Symbol) error {
 				symbol.ParamTypes,
 			)
 
-			if symbol.Kind == analysis.SymbolKindClass || symbol.Kind == analysis.SymbolKindInterface {
+			// Traits are not implementors: only classes, interfaces and enums
+			// contribute extends/implements relation edges.
+			if symbol.Kind == analysis.SymbolKindClass || symbol.Kind == analysis.SymbolKindInterface || symbol.Kind == analysis.SymbolKindEnum {
 				if parentName != "" {
 					inheritanceArgs = append(inheritanceArgs, name, parentName)
 					addFileDep(symbol.FilePath, parentName)
@@ -1184,16 +1186,17 @@ func (s *Storage) FindUsagesByFile(filePath string) ([]UsageInfo, error) {
 	return usages, nil
 }
 
-// FindImplementations resolves the classes implementing an interface. Like
-// FindDefinition it is a resolution path: stub declarations are valid answers,
-// so no user-facing filter is applied here.
+// FindImplementations resolves the classes and enums implementing an
+// interface. Interfaces themselves are excluded because they extend rather
+// than implement. Like FindDefinition it is a resolution path: stub
+// declarations are valid answers, so no user-facing filter is applied here.
 func (s *Storage) FindImplementations(interfaceName string) ([]SymbolInfo, error) {
 	interfaceName = normalizeSymbolReference(interfaceName)
 	query := `
 		SELECT ` + symbolColumns("s.") + `
 		FROM symbols s
 		JOIN implementations i ON lower(s.name) = lower(i.class_name)
-		WHERE lower(i.interface_name) = lower(?) AND s.kind = 'class'
+		WHERE lower(i.interface_name) = lower(?) AND s.kind IN ('class', 'enum')
 		ORDER BY s.name
 	`
 

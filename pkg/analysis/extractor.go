@@ -3246,11 +3246,29 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		}
 
 	case "enum_name":
+		interfaces := []string{}
+
+		if parentNode := c.Node.Parent(); parentNode != nil {
+			for i := uint(0); i < parentNode.ChildCount(); i++ {
+				child := parentNode.Child(i)
+				if child.KindId() != kindClassInterfaceClause {
+					continue
+				}
+				for j := uint(0); j < child.ChildCount(); j++ {
+					nameNode := child.Child(j)
+					if !nameNode.IsNamed() {
+						continue
+					}
+					interfaces = append(interfaces, resolveQualifiedName(nodeText(nameNode, doc.Content), nsInfo))
+				}
+			}
+		}
+
 		return &Symbol{
 			Name:       resolveDeclarationNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindEnum,
 			ParentName: "",
-			Interfaces: []string{},
+			Interfaces: interfaces,
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
 		}
