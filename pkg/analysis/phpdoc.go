@@ -113,12 +113,8 @@ func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
 	// Function references in @see/@uses/@link are indexed as usages too so
 	// block-only PHPDoc files participate in reference lookup and rename.
 	contexts := phpDocNamespaceContextsFromDoc(doc)
-	idx := 0
-	for {
-		start, end, ok := nextDocBlock(content, idx)
-		if !ok {
-			break
-		}
+	for _, blockSpan := range phpDocBlocks(content) {
+		start, end := blockSpan.Start, blockSpan.End
 		block := content[start:end]
 		blockInfo := phpDocNamespaceContextAt(contexts, start)
 		blockEdits := findPhpDocFunctionRefEditsInBlock(block, func(tok string, _ bool) (string, bool) {
@@ -134,7 +130,6 @@ func ExtractPhpDocUsageSymbols(doc *Document) []Symbol {
 			}
 			addSymbol(absStart, absEnd, candidates[0], candidates)
 		}
-		idx = end
 	}
 	if len(symbols) == 0 {
 		return nil
@@ -227,14 +222,9 @@ func FindPhpDocTypeRanges(content []byte) []PhpDocTypeRange {
 		return nil
 	}
 	var ranges []PhpDocTypeRange
-	idx := 0
-	for {
-		start, end, ok := nextDocBlock(content, idx)
-		if !ok {
-			break
-		}
-		innerStart := start + 3
-		innerEnd := end - 2
+	for _, blockSpan := range phpDocBlocks(content) {
+		innerStart := blockSpan.Start + 3
+		innerEnd := blockSpan.End - 2
 		if innerEnd > innerStart {
 			spans := scanPhpDocTagSpans(content[innerStart:innerEnd], innerStart)
 			for _, span := range spans {
@@ -252,7 +242,6 @@ func FindPhpDocTypeRanges(content []byte) []PhpDocTypeRange {
 				})
 			}
 		}
-		idx = end
 	}
 	if len(ranges) == 0 {
 		return nil
@@ -405,19 +394,14 @@ func FindPhpDocEditsForFunctionWithLookup(content []byte, oldFullName, newFullNa
 
 	contexts := phpDocNamespaceContextsFromContent(content)
 	out := make([]PhpDocEdit, 0, 8)
-	idx := 0
-	for {
-		start, end, ok := nextDocBlock(content, idx)
-		if !ok {
-			break
-		}
+	for _, blockSpan := range phpDocBlocks(content) {
+		start, end := blockSpan.Start, blockSpan.End
 		block := content[start:end]
 		info := phpDocNamespaceContextAt(contexts, start)
 		replaceToken := newPhpDocFunctionTokenReplacer(info, oldFullName, newFullName, exists)
 		for _, e := range findPhpDocFunctionRefEditsInBlock(block, replaceToken) {
 			out = append(out, PhpDocEdit{Start: start + e.Start, End: start + e.End, Text: e.Text})
 		}
-		idx = end
 	}
 	return out
 }
@@ -659,36 +643,30 @@ func PhpDocHasTypeReference(content []byte, fullName string) bool {
 	return PhpDocHasResolvableShortTypeReference(content, fullName)
 }
 
-// IsOffsetInsidePhpDoc reports whether the given byte offset is inside a PHPDoc block (/** ... */).
+// IsOffsetInsidePhpDoc reports whether the given byte offset is inside a real
+// PHPDoc comment block in PHP source, using the same lexical classification as
+// all other byte-content PHPDoc consumers.
 func IsOffsetInsidePhpDoc(content []byte, offset int) bool {
 	if offset < 0 || offset >= len(content) {
 		return false
 	}
-	start := bytes.LastIndex(content[:offset], []byte("/**"))
-	if start < 0 {
-		return false
+	for _, block := range phpDocBlocks(content) {
+		if offset >= block.Start && offset < block.End {
+			return true
+		}
 	}
-	between := content[start:offset]
-	if bytes.Contains(between, []byte("*/")) {
-		return false
-	}
-	return bytes.Contains(content[offset:], []byte("*/"))
+	return false
 }
 
 func findPhpDocEdits(content []byte, replaceToken func(string) (string, bool)) []PhpDocEdit {
 	out := make([]PhpDocEdit, 0, 8)
-	idx := 0
-	for {
-		start, end, ok := nextDocBlock(content, idx)
-		if !ok {
-			break
-		}
+	for _, blockSpan := range phpDocBlocks(content) {
+		start, end := blockSpan.Start, blockSpan.End
 		block := content[start:end]
 		blockEdits := findPhpDocTypeEditsInBlock(block, replaceToken)
 		for _, e := range blockEdits {
 			out = append(out, PhpDocEdit{Start: start + e.Start, End: start + e.End, Text: e.Text})
 		}
-		idx = end
 	}
 	return out
 }
@@ -1051,20 +1029,112 @@ func findDocBlockEnd(content []byte, start int) int {
 	return start + 2 + rel + 2
 }
 
+// phpDocBlockSpan is a half-open byte range [Start, End) covering one real
+// PHPDoc comment, including its `/**` opener and `*/` closer.
+type phpDocBlockSpan struct {
+	Start int
+	End   int
+}
+
+// phpDocBlocks returns the real PHPDoc comment spans in content using one
+// lexical pass over PHP source. A PHPDoc block is a `/** ... */` comment that
+// appears in PHP mode; identical byte sequences inside strings, heredocs,
+// nowdocs, line comments, ordinary block comments, or inline HTML are not
+// PHPDoc blocks. Bare docblock snippets without an opening PHP tag remain
+// supported when the snippet starts with a docblock.
+func phpDocBlocks(content []byte) []phpDocBlockSpan {
+	if len(content) == 0 {
+		return nil
+	}
+	spans, sawOpen := scanPhpDocBlocks(content, false)
+	if sawOpen || len(spans) > 0 {
+		return spans
+	}
+	if !looksLikeBarePhpDocSnippet(content) {
+		return nil
+	}
+	spans, _ = scanPhpDocBlocks(content, true)
+	return spans
+}
+
+// scanPhpDocBlocks lexically walks content, starting either in inline-HTML
+// mode (normal PHP files) or in PHP mode (bare PHPDoc snippets), and collects
+// real PHPDoc comment spans. It tracks PHP/HTML transitions through `<?php`,
+// `<?=`, `<?`, and `?>`, and skips quoted strings, heredocs/nowdocs, line
+// comments, attributes, and ordinary block comments so they can never expose
+// fake PHPDoc-looking text. Unterminated literals/comments consume the rest of
+// the input (skipping rather than emitting uncertain facts).
+func scanPhpDocBlocks(content []byte, startInPHP bool) ([]phpDocBlockSpan, bool) {
+	var spans []phpDocBlockSpan
+	inPHP := startInPHP
+	sawOpen := startInPHP
+	for i := 0; i < len(content); {
+		if !inPHP {
+			if content[i] == '<' {
+				if tagEnd, ok := phpOpenTagEnd(content, i, len(content)); ok {
+					inPHP = true
+					sawOpen = true
+					i = tagEnd
+					continue
+				}
+			}
+			i++
+			continue
+		}
+		c := content[i]
+		switch {
+		case c == '?' && i+1 < len(content) && content[i+1] == '>':
+			inPHP = false
+			i += 2
+		case c == '\'' || c == '"' || c == '`':
+			i = skipPHPQuotedString(content, i, len(content))
+		case c == '/' && i+1 < len(content) && content[i+1] == '/':
+			i = skipPHPLineComment(content, i, len(content))
+		case c == '#' && i+1 < len(content) && content[i+1] == '[':
+			i = skipPHP8Attribute(content, i, len(content))
+		case c == '#':
+			i = skipPHPLineComment(content, i, len(content))
+		case c == '/' && i+1 < len(content) && content[i+1] == '*':
+			if i+2 < len(content) && content[i+2] == '*' {
+				end := findDocBlockEnd(content, i)
+				if end < 0 {
+					return spans, sawOpen
+				}
+				spans = append(spans, phpDocBlockSpan{Start: i, End: end})
+				i = end
+				continue
+			}
+			i = skipPHPBlockComment(content, i, len(content))
+		case c == '<' && i+2 < len(content) && content[i+1] == '<' && content[i+2] == '<':
+			i = skipPHPHeredoc(content, i)
+		default:
+			i++
+		}
+	}
+	return spans, sawOpen
+}
+
+func looksLikeBarePhpDocSnippet(content []byte) bool {
+	i := 0
+	if len(content) >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF {
+		i = 3
+	}
+	for i < len(content) && isPHPSpaceByte(content[i]) {
+		i++
+	}
+	return i+2 < len(content) && content[i] == '/' && content[i+1] == '*' && content[i+2] == '*'
+}
+
 func nextDocBlock(content []byte, from int) (int, int, bool) {
-	if from < 0 || from >= len(content) {
-		return 0, 0, false
+	if from < 0 {
+		from = 0
 	}
-	rel := bytes.Index(content[from:], []byte("/**"))
-	if rel < 0 {
-		return 0, 0, false
+	for _, span := range phpDocBlocks(content) {
+		if span.Start >= from {
+			return span.Start, span.End, true
+		}
 	}
-	start := from + rel
-	end := findDocBlockEnd(content, start)
-	if end < 0 {
-		return 0, 0, false
-	}
-	return start, end, true
+	return 0, 0, false
 }
 
 func sortPhpDocTypeRanges(ranges []PhpDocTypeRange) {
@@ -2963,14 +3033,8 @@ func findPhpDocMemberEdits(content []byte, oldClass, oldName, newName string, mo
 		}
 	}
 
-	idx := 0
-	for {
-		start, end, ok := nextDocBlock(content, idx)
-		if !ok {
-			break
-		}
-		scanBlock(content[start:end], start)
-		idx = end
+	for _, blockSpan := range phpDocBlocks(content) {
+		scanBlock(content[blockSpan.Start:blockSpan.End], blockSpan.Start)
 	}
 	sort.SliceStable(edits, func(i, j int) bool {
 		if edits[i].Start != edits[j].Start {
