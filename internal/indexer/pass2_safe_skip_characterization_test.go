@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/viktorprogger/php-etymon/internal/store"
@@ -19,8 +20,21 @@ import (
 //
 // Pass 2 engagement is observed through a test-local SQLite audit table and an
 // AFTER DELETE trigger on usages: fresh Pass 1 ReindexFiles inserts rows
-// without deletes, while Pass 2 ReplaceFilesUsages/ReplaceFileUsages deletes
-// and reinserts. Any audit row for a fresh file therefore means Pass 2 wrote.
+// without deletes, while Pass 2 ReplaceFileUsages deletes and reinserts, and
+// delta ReplaceFilesUsages deletes only existing rows absent from the final
+// Pass 2 state. Any audit row for a fresh file therefore means Pass 2 wrote.
+// Because delta ReplaceFilesUsages leaves unchanged rows in place, every unsafe
+// fixture includes an unqualified call to an unknown function whose Pass 1
+// usage row Pass 2 drops, guaranteeing a real Pass 2 delete even when the
+// fixture's sensitive construct resolves identically in both passes.
+//
+// The same delta also makes the delete audit blind to Pass 2 computation for
+// an unchanged safe fixture: computing and then diffing away nothing produces
+// zero deletes just like skipping does. The initial bulk tests therefore also
+// evict every Pass 1 payload and count per-path FileContentReader reads: with
+// no cached payload, Pass 2 can only resolve a file by re-reading it, so one
+// read means Pass 1 only (skipped) and two reads mean Pass 1 plus a real
+// Pass 2 computation.
 
 const p2ssDeclarationsPHP = `<?php
 namespace App;
@@ -202,6 +216,12 @@ function docTyped($target) {}
 	},
 }
 
+// p2ssUnsafeFixtures covers constructs that must not be safely skipped. Each
+// fixture also contains a valid unqualified call to an unknown function
+// (p2ssUndefinedFn) inside its namespace: Pass 1 records that call and Pass 2
+// drops it after cross-file resolution, so Pass 2 always deletes at least one
+// usage row even when the sensitive construct itself is unchanged between
+// passes. Expected rows are the final Pass 2 state (the unknown call is gone).
 var p2ssUnsafeFixtures = []p2ssFixture{
 	{
 		name:     "member_call",
@@ -266,6 +286,7 @@ function accessNullsafe(Row $r) {
 namespace App;
 function callStatic(): void {
     Target::make();
+    p2ssUndefinedFn();
 }
 `,
 		want: []p2ssWantUsage{
@@ -279,6 +300,7 @@ function callStatic(): void {
 		source: `<?php
 namespace App;
 function readStaticProp() {
+    p2ssUndefinedFn();
     return Target::$value;
 }
 `,
@@ -293,6 +315,7 @@ function readStaticProp() {
 namespace App;
 function callFoo(): void {
     foo();
+    p2ssUndefinedFn();
 }
 `,
 		want: []p2ssWantUsage{
@@ -306,6 +329,7 @@ function callFoo(): void {
 namespace App;
 function callQualified(): void {
     Sub\subFn();
+    p2ssUndefinedFn();
 }
 `,
 		want: []p2ssWantUsage{
@@ -319,6 +343,7 @@ function callQualified(): void {
 namespace App;
 function callAbsolute(): void {
     \App\foo();
+    p2ssUndefinedFn();
 }
 `,
 		want: []p2ssWantUsage{
@@ -332,6 +357,7 @@ function callAbsolute(): void {
 namespace App;
 function callRelative(): void {
     namespace\foo();
+    p2ssUndefinedFn();
 }
 `,
 		want: []p2ssWantUsage{
@@ -344,6 +370,7 @@ function callRelative(): void {
 		source: `<?php
 namespace App;
 function defaultCall($v = foo()) {}
+p2ssUndefinedFn();
 `,
 		want: []p2ssWantUsage{
 			{name: "App\\foo", token: "foo"},
@@ -356,6 +383,7 @@ function defaultCall($v = foo()) {}
 namespace App;
 #[Target(foo())]
 class AttributeCall {}
+p2ssUndefinedFn();
 `,
 		want: []p2ssWantUsage{
 			{name: "App\\Target", token: "Target"},
@@ -370,6 +398,7 @@ namespace App;
 function closureCall(): void {
     $fn = function () {
         foo();
+        p2ssUndefinedFn();
     };
 }
 `,
@@ -384,6 +413,7 @@ function closureCall(): void {
 namespace App;
 function arrowCall(): void {
     $fn = fn() => foo();
+    p2ssUndefinedFn();
 }
 `,
 		want: []p2ssWantUsage{
@@ -460,6 +490,7 @@ function linkDocResolved() {}
 namespace App;
 function brokenMember(Target $t): void {
     $t->hit();
+    p2ssUndefinedFn();
 `,
 		want: []p2ssWantUsage{
 			{name: "App\\Target", token: "Target"},
@@ -473,6 +504,7 @@ function brokenMember(Target $t): void {
 namespace App;
 function brokenFunction(): void {
     foo();
+    p2ssUndefinedFn();
 `,
 		want: []p2ssWantUsage{
 			{name: "App\\foo", token: "foo"},
@@ -532,6 +564,42 @@ func p2ssNewAuditedIndexer(t *testing.T, dir string) *Indexer {
 		t.Fatalf("create Pass 2 delete audit trigger: %v", err)
 	}
 	return idx
+}
+
+// p2ssReadCounter counts FileContentReader calls per exact path. Pass 1 reads
+// each indexed file once through the reader, so any extra read for a path
+// means Pass 2 loaded and parsed that file.
+type p2ssReadCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (c *p2ssReadCounter) read(filePath string) ([]byte, error) {
+	c.mu.Lock()
+	c.counts[filePath]++
+	c.mu.Unlock()
+	return os.ReadFile(filePath)
+}
+
+func (c *p2ssReadCounter) count(filePath string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[filePath]
+}
+
+// p2ssNewEvictedPayloadIndexer prepares the audited indexer used by the
+// initial bulk tests. Setting maxPayloads to 0 before Start evicts every Pass 1
+// payload while keeping the metadata entry (usageKnown/hasUsages), which is
+// exactly the production evicted-payload condition; installing a counting
+// FileContentReader then makes a Pass 2 computation observable as a second
+// read of the same file even when delta ReplaceFilesUsages writes nothing.
+func p2ssNewEvictedPayloadIndexer(t *testing.T, dir string) (*Indexer, *p2ssReadCounter) {
+	t.Helper()
+	idx := p2ssNewAuditedIndexer(t, dir)
+	idx.pass1Cache.maxPayloads = 0
+	reads := &p2ssReadCounter{counts: make(map[string]int)}
+	idx.fileContentReader = reads.read
+	return idx, reads
 }
 
 func p2ssDeleteAuditCounts(t *testing.T, idx *Indexer) map[string]int {
@@ -615,7 +683,7 @@ func TestPass2SafeSkipInitialBulkSafeConstructsSkipPass2(t *testing.T) {
 	writePHPFile(t, dir, "Declarations.php", p2ssDeclarationsPHP)
 	paths := p2ssWriteFixtures(t, dir, p2ssSafeFixtures)
 
-	idx := p2ssNewAuditedIndexer(t, dir)
+	idx, reads := p2ssNewEvictedPayloadIndexer(t, dir)
 	if err := idx.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -637,6 +705,9 @@ func TestPass2SafeSkipInitialBulkSafeConstructsSkipPass2(t *testing.T) {
 			if got := audit[filePath]; got != 0 {
 				t.Errorf("Pass 2 delete audit for safe file = %d, want 0 (safe file must skip Pass 2 computation/writes during initial bulk pass)", got)
 			}
+			if got := reads.count(filePath); got != 1 {
+				t.Errorf("file reads for safe file = %d, want 1 (Pass 1 only; a second read means Pass 2 computed the file even though delta ReplaceFilesUsages deleted nothing)", got)
+			}
 		})
 	}
 }
@@ -649,7 +720,7 @@ func TestPass2SafeSkipInitialBulkUnsafeConstructsRunPass2(t *testing.T) {
 	writePHPFile(t, dir, "GlobalFunctions.php", p2ssGlobalFunctionsPHP)
 	paths := p2ssWriteFixtures(t, dir, p2ssUnsafeFixtures)
 
-	idx := p2ssNewAuditedIndexer(t, dir)
+	idx, reads := p2ssNewEvictedPayloadIndexer(t, dir)
 	if err := idx.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -667,6 +738,9 @@ func TestPass2SafeSkipInitialBulkUnsafeConstructsRunPass2(t *testing.T) {
 			}
 			if got := audit[filePath]; got == 0 {
 				t.Errorf("Pass 2 delete audit for unsafe file = 0, want >0 (sensitive syntax must not be safely skipped)")
+			}
+			if got := reads.count(filePath); got != 2 {
+				t.Errorf("file reads for unsafe file = %d, want 2 (Pass 1 plus Pass 2 re-read of the evicted payload; sensitive syntax must run Pass 2 computation)", got)
 			}
 		})
 	}

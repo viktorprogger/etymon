@@ -1757,10 +1757,67 @@ func (s *Storage) ReplaceFileUsages(filePath string, symbols []analysis.Symbol) 
 	return tx.Commit()
 }
 
+// usageRowKey identifies a stored usage row by its full column content. SQL
+// nullable integers keep the key comparable even for rows written outside the
+// usage insert path.
+type usageRowKey struct {
+	symbolName string
+	line       sql.NullInt64
+	col        sql.NullInt64
+	endLine    sql.NullInt64
+	endCol     sql.NullInt64
+}
+
+// usageFinalRow is one deduplicated usage row required by the final state of a
+// file, together with the key used to match it against existing rows.
+type usageFinalRow struct {
+	key  usageRowKey
+	args []any
+}
+
+// usageStoredRow is one existing usage row read back from the database.
+type usageStoredRow struct {
+	rowID int64
+	key   usageRowKey
+}
+
+// buildFinalUsageRows converts the usage symbols of one file into the exact row
+// set that ReplaceFileUsages would store, reusing appendUsageArgs so duplicate
+// handling stays identical. Keys are extracted from the produced insert args so
+// the matched and inserted rows can never diverge from the inserted values.
+func buildFinalUsageRows(file FileUsages) []usageFinalRow {
+	if len(file.Symbols) == 0 {
+		return nil
+	}
+	args := appendUsageArgs(nil, file.FilePath, file.Symbols, make(map[string]bool))
+	rows := make([]usageFinalRow, 0, len(args)/usageInsertCols)
+	for start := 0; start+usageInsertCols <= len(args); start += usageInsertCols {
+		chunk := args[start : start+usageInsertCols]
+		symbolName, _ := chunk[0].(string)
+		line, _ := chunk[2].(int)
+		col, _ := chunk[3].(int)
+		endLine, _ := chunk[4].(int)
+		endCol, _ := chunk[5].(int)
+		rows = append(rows, usageFinalRow{
+			key: usageRowKey{
+				symbolName: symbolName,
+				line:       sql.NullInt64{Int64: int64(line), Valid: true},
+				col:        sql.NullInt64{Int64: int64(col), Valid: true},
+				endLine:    sql.NullInt64{Int64: int64(endLine), Valid: true},
+				endCol:     sql.NullInt64{Int64: int64(endCol), Valid: true},
+			},
+			args: chunk,
+		})
+	}
+	return rows
+}
+
 // ReplaceFilesUsages atomically replaces the usage rows of multiple files in a
 // single transaction. Duplicate file paths are collapsed so that the last
-// occurrence wins, matching sequential ReplaceFileUsages calls. On any error
-// all changes are rolled back.
+// occurrence wins, matching sequential ReplaceFileUsages calls. Rows that are
+// already identical to the final state are kept as-is: only unmatched existing
+// rows are deleted and only unmatched final rows are inserted. On any error all
+// changes are rolled back.
 func (s *Storage) ReplaceFilesUsages(files []FileUsages) error {
 	if len(files) == 0 {
 		return nil
@@ -1778,34 +1835,105 @@ func (s *Storage) ReplaceFilesUsages(files []FileUsages) error {
 		}
 	}
 
+	finalRows := make([][]usageFinalRow, len(winners))
+	for i, file := range winners {
+		finalRows[i] = buildFinalUsageRows(file)
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin usage transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
 
+	// Existing rows of the winning paths, ordered by rowid so duplicate
+	// existing rows (possible while idx_usages_position is absent) are matched
+	// deterministically and the earliest rowid is the one retained.
+	existingByFile := make(map[string][]usageStoredRow, len(winners))
 	const sqliteMaxVariables = 999
 	for start := 0; start < len(winners); start += sqliteMaxVariables {
 		end := start + sqliteMaxVariables
 		if end > len(winners) {
 			end = len(winners)
 		}
-		placeholders := valuesPlaceholders(end-start, 1)
-		query := "DELETE FROM usages WHERE file_path IN (" + placeholders + ")"
+		query := "SELECT rowid, file_path, symbol_name, line, col, end_line, end_col FROM usages WHERE file_path IN (" +
+			valuesPlaceholders(end-start, 1) + ") ORDER BY rowid"
 		args := make([]any, 0, end-start)
 		for _, file := range winners[start:end] {
 			args = append(args, file.FilePath)
+		}
+		rows, err := tx.Query(query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to query usages: %w", err)
+		}
+		for rows.Next() {
+			var (
+				rowID                   int64
+				filePath, symbolName    string
+				line, col, endL, endCol sql.NullInt64
+			)
+			if err := rows.Scan(&rowID, &filePath, &symbolName, &line, &col, &endL, &endCol); err != nil {
+				rows.Close()
+				return fmt.Errorf("failed to scan usages: %w", err)
+			}
+			existingByFile[filePath] = append(existingByFile[filePath], usageStoredRow{
+				rowID: rowID,
+				key: usageRowKey{
+					symbolName: symbolName,
+					line:       line,
+					col:        col,
+					endLine:    endL,
+					endCol:     endCol,
+				},
+			})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("failed to iterate usages: %w", err)
+		}
+	}
+
+	// Row-level diff: keep the first existing row matching each final key,
+	// delete every remaining existing row, and insert only the missing rows.
+	var deleteIDs []int64
+	var insertArgs []any
+	for i, file := range winners {
+		final := finalRows[i]
+		desired := make(map[usageRowKey]int, len(final))
+		for idx, row := range final {
+			desired[row.key] = idx
+		}
+		matched := make([]bool, len(final))
+		for _, existing := range existingByFile[file.FilePath] {
+			if idx, ok := desired[existing.key]; ok && !matched[idx] {
+				matched[idx] = true
+				continue
+			}
+			deleteIDs = append(deleteIDs, existing.rowID)
+		}
+		for idx, row := range final {
+			if !matched[idx] {
+				insertArgs = append(insertArgs, row.args...)
+			}
+		}
+	}
+
+	for start := 0; start < len(deleteIDs); start += sqliteMaxVariables {
+		end := start + sqliteMaxVariables
+		if end > len(deleteIDs) {
+			end = len(deleteIDs)
+		}
+		query := "DELETE FROM usages WHERE rowid IN (" + valuesPlaceholders(end-start, 1) + ")"
+		args := make([]any, 0, end-start)
+		for _, rowID := range deleteIDs[start:end] {
+			args = append(args, rowID)
 		}
 		if _, err := tx.Exec(query, args...); err != nil {
 			return fmt.Errorf("failed to delete usages: %w", err)
 		}
 	}
 
-	var usageArgs []any
-	for _, file := range winners {
-		usageArgs = appendUsageArgs(usageArgs, file.FilePath, file.Symbols, make(map[string]bool))
-	}
-	if err := execBatchedInsert(tx, usageInsertPrefix, usageInsertCols, usageArgs); err != nil {
+	if err := execBatchedInsert(tx, usageInsertPrefix, usageInsertCols, insertArgs); err != nil {
 		return fmt.Errorf("failed to insert usages: %w", err)
 	}
 
