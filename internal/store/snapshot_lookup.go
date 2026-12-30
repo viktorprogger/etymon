@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/viktorprogger/php-etymon/internal/logger"
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
@@ -33,17 +34,25 @@ var MaxSnapshotRows int64 = DefaultMaxSnapshotRows
 // afterwards, so concurrent readers need no locking. It deliberately holds no
 // *Storage reference: a snapshot must keep its view even when the underlying
 // index changes.
+//
+// methodMembersByClass and propertyMembersByClass are the per-class member
+// indexes member lookup probes. They hold the first declaration per
+// (lowercased class, member) pair in snapshot load order, which is exactly the
+// declaration resolveMember's combined per-lookup map would select for that
+// class. Methods are keyed by their lowercased short name because method names
+// are case-insensitive; properties are keyed by the exact short name without
+// the leading "$" because property names are case-sensitive.
 type SnapshotLookup struct {
-	symbolsByName     map[string]SymbolInfo
-	methodsByClass    map[string][]SymbolInfo
-	propertiesByClass map[string][]SymbolInfo
-	functionReturns   map[string]SymbolInfo
-	functions         map[string]bool
-	inheritance       map[string][]string
-	implementations   map[string][]string
-	traitUses         map[string][]string
-	traitConsumers    map[string][]string
-	traitAliases      map[string][]TraitAdaptation
+	symbolsByName          map[string]SymbolInfo
+	methodMembersByClass   map[string]map[string]SymbolInfo
+	propertyMembersByClass map[string]map[string]SymbolInfo
+	functionReturns        map[string]SymbolInfo
+	functions              map[string]bool
+	inheritance            map[string][]string
+	implementations        map[string][]string
+	traitUses              map[string][]string
+	traitConsumers         map[string][]string
+	traitAliases           map[string][]TraitAdaptation
 	// rows is the raw symbol+relation row count checked against the cap. It
 	// is an upper bound on materialized entries because loading deduplicates
 	// some rows.
@@ -75,17 +84,17 @@ func NewSnapshotLookup(s *Storage) (*SnapshotLookup, error) {
 	}
 
 	lookup := &SnapshotLookup{
-		symbolsByName:     make(map[string]SymbolInfo),
-		methodsByClass:    make(map[string][]SymbolInfo),
-		propertiesByClass: make(map[string][]SymbolInfo),
-		functionReturns:   make(map[string]SymbolInfo),
-		functions:         make(map[string]bool),
-		inheritance:       make(map[string][]string),
-		implementations:   make(map[string][]string),
-		traitUses:         make(map[string][]string),
-		traitConsumers:    make(map[string][]string),
-		traitAliases:      make(map[string][]TraitAdaptation),
-		rows:              rows,
+		symbolsByName:          make(map[string]SymbolInfo),
+		methodMembersByClass:   make(map[string]map[string]SymbolInfo),
+		propertyMembersByClass: make(map[string]map[string]SymbolInfo),
+		functionReturns:        make(map[string]SymbolInfo),
+		functions:              make(map[string]bool),
+		inheritance:            make(map[string][]string),
+		implementations:        make(map[string][]string),
+		traitUses:              make(map[string][]string),
+		traitConsumers:         make(map[string][]string),
+		traitAliases:           make(map[string][]TraitAdaptation),
+		rows:                   rows,
 	}
 
 	if err := lookup.loadSymbols(tx); err != nil {
@@ -149,8 +158,6 @@ func (l *SnapshotLookup) loadSymbols(tx *sql.Tx) error {
 	}
 	defer rows.Close()
 
-	seenMethods := make(map[string]bool)
-	seenProperties := make(map[string]bool)
 	for rows.Next() {
 		info, err := scanSymbol(rows)
 		if err != nil {
@@ -166,17 +173,9 @@ func (l *SnapshotLookup) loadSymbols(tx *sql.Tx) error {
 		class := strings.ToLower(normalizeSymbolReference(info.ParentName))
 		switch info.Kind {
 		case string(analysis.SymbolKindMethod):
-			key := class + "\x00" + strings.ToLower(short)
-			if !seenMethods[key] {
-				seenMethods[key] = true
-				l.methodsByClass[class] = append(l.methodsByClass[class], info)
-			}
+			addMemberDeclaration(l.methodMembersByClass, class, strings.ToLower(short), info)
 		case string(analysis.SymbolKindProperty):
-			key := class + "\x00" + strings.TrimPrefix(short, "$")
-			if !seenProperties[key] {
-				seenProperties[key] = true
-				l.propertiesByClass[class] = append(l.propertiesByClass[class], info)
-			}
+			addMemberDeclaration(l.propertyMembersByClass, class, strings.TrimPrefix(short, "$"), info)
 		case string(analysis.SymbolKindFunction):
 			key := strings.ToLower(normalizeSymbolReference(info.Name))
 			l.functions[key] = true
@@ -194,6 +193,21 @@ func (l *SnapshotLookup) loadSymbols(tx *sql.Tx) error {
 		return fmt.Errorf("snapshot lookup: iterate symbols: %w", err)
 	}
 	return nil
+}
+
+// addMemberDeclaration records the first declaration per (class, member) pair.
+// loadSymbols visits rows in the same precedence order the SQL lookup uses
+// (workspace before stub, then line, column, id), so the first declaration
+// recorded is the one member lookup must select.
+func addMemberDeclaration(index map[string]map[string]SymbolInfo, class, member string, info SymbolInfo) {
+	members := index[class]
+	if members == nil {
+		members = make(map[string]SymbolInfo)
+		index[class] = members
+	}
+	if _, exists := members[member]; !exists {
+		members[member] = info
+	}
 }
 
 // loadRelations mirrors the un-ordered directEdges/TraitAdaptations results by
@@ -494,53 +508,215 @@ func (l *SnapshotLookup) ParamTypesOf(symbolName string) []analysis.CallParam {
 
 // lookupMember returns the first declaration reached by the shared member
 // lookup policy. Method names are case-insensitive; property names are not.
+//
+// It is a hand-inlined, allocation-light equivalent of resolveMember: it walks
+// the same probe order as memberLookupSteps, but probes the per-class member
+// indexes at each step and stops at the first hit instead of materializing
+// every probe step, every involved class, and a combined declaration map. The
+// invariants that must stay in lockstep with member_policy.go:
+//
+//   - methods probe the class itself, then alias targets (following alias
+//     chains, skipping insteadof exclusions and, without private-alias
+//     visibility, private aliases), then used traits, then parents (where
+//     private-alias visibility is dropped), then interfaces, deduplicated by
+//     (class, member, private flag) and capped at maxGraphDepth;
+//   - properties probe the class itself, then its used traits, then parents,
+//     then interfaces, depth-first, deduplicated by class and capped at
+//     maxGraphDepth;
+//   - the first step whose (class, member) pair has a declaration wins, and the
+//     declaration for that pair is the first one in snapshot load order
+//     (workspace before stub, then line, column, id);
+//   - normalizeSymbolReference is applied at every layer the policy applied
+//     it: lookupMember, resolveMember, the root probe entry, then each
+//     declaration/relation lookup (and, for recursively reached classes, the
+//     probe entry plus the lookup). Names with repeated leading separators
+//     therefore resolve only as deep as those exact layers allow.
 func (l *SnapshotLookup) lookupMember(class, member string, kind analysis.SymbolKind) (SymbolInfo, bool) {
-	class = normalizeSymbolReference(class)
-	info, ok, err := resolveMember(snapshotMemberGraph{lookup: l}, class, member, kind, kind == analysis.SymbolKindMethod)
-	if err != nil {
-		return SymbolInfo{}, false
-	}
-	return info, ok
-}
-
-// snapshotMemberGraph adapts the snapshot's in-memory maps to the member
-// lookup policy.
-type snapshotMemberGraph struct {
-	lookup *SnapshotLookup
-}
-
-func (g snapshotMemberGraph) relationTargets(relation memberRelation, from string) ([]string, error) {
-	key := strings.ToLower(normalizeSymbolReference(from))
-	switch relation {
-	case relationInheritance:
-		return g.lookup.inheritance[key], nil
-	case relationImplementations:
-		return g.lookup.implementations[key], nil
-	case relationTraitUses:
-		return g.lookup.traitUses[key], nil
-	default:
-		return nil, nil
-	}
-}
-
-func (g snapshotMemberGraph) traitAdaptations(className string) ([]TraitAdaptation, error) {
-	return g.lookup.traitAliases[strings.ToLower(normalizeSymbolReference(className))], nil
-}
-
-func (g snapshotMemberGraph) memberDeclarations(classes []string, kind analysis.SymbolKind) ([]SymbolInfo, error) {
-	var byClass map[string][]SymbolInfo
 	switch kind {
 	case analysis.SymbolKindMethod:
-		byClass = g.lookup.methodsByClass
+		return l.lookupMethodMember(class, member)
 	case analysis.SymbolKindProperty:
-		byClass = g.lookup.propertiesByClass
+		return l.lookupPropertyMember(class, member)
 	default:
-		return nil, nil
+		return SymbolInfo{}, false
+	}
+}
+
+// lookupMethodMember resolves a method declaration in snapshot probe order.
+func (l *SnapshotLookup) lookupMethodMember(class, member string) (SymbolInfo, bool) {
+	// The shared member policy normalized the queried class at every layer:
+	// SnapshotLookup.lookupMember, then resolveMember, then the root probe
+	// entry (collectMemberSteps), and finally each declaration/relation lookup
+	// inside the walk. Reproduce exactly those layers so malformed names with
+	// repeated leading separators resolve the same way without the generic
+	// resolveMember work; do not normalize further than the policy did.
+	class = normalizeSymbolReference(normalizeSymbolReference(class))
+	root := normalizeSymbolReference(class)
+	if root == "" {
+		return SymbolInfo{}, false
+	}
+	classKey := strings.ToLower(normalizeSymbolReference(root))
+	// The queried class is always the first probe step, so a direct hit skips
+	// the walk and its visited set entirely.
+	if info, ok := l.methodMembersByClass[classKey][strings.ToLower(member)]; ok {
+		return info, true
+	}
+	if !l.hasMemberRelations(classKey) {
+		return SymbolInfo{}, false
+	}
+	return l.probeMethodMember(class, member, true, 0, make(map[string]bool))
+}
+
+// probeMethodMember mirrors collectMemberSteps: it walks the same probe order
+// and returns the first step with a matching declaration.
+func (l *SnapshotLookup) probeMethodMember(name, want string, allowPrivate bool, depth int, visited map[string]bool) (SymbolInfo, bool) {
+	name = normalizeSymbolReference(name)
+	if name == "" || depth > maxGraphDepth {
+		if depth > maxGraphDepth {
+			logger.Warn("member lookup exceeded depth cap", "class", name)
+		}
+		return SymbolInfo{}, false
+	}
+	privateFlag := "0"
+	if allowPrivate {
+		privateFlag = "1"
+	}
+	// The visit key spells out all three dimensions of the probe so a class is
+	// re-entered only for a different member or a different private flag.
+	visitKey := strings.ToLower(name) + "|" + strings.ToLower(want) + "|" + privateFlag
+	if visited[visitKey] {
+		return SymbolInfo{}, false
+	}
+	visited[visitKey] = true
+
+	// The policy appends this probe step with the entry-normalized name and
+	// normalizes once more in relationTargets, traitAdaptations,
+	// memberDeclarations, and the final step match.
+	classKey := strings.ToLower(normalizeSymbolReference(name))
+	wantKey := strings.ToLower(want)
+	if info, ok := l.methodMembersByClass[classKey][wantKey]; ok {
+		return info, true
 	}
 
-	var out []SymbolInfo
-	for _, class := range classes {
-		out = append(out, byClass[strings.ToLower(normalizeSymbolReference(class))]...)
+	adaptations := l.traitAliases[classKey]
+	traits := l.traitUses[classKey]
+	for _, adaptation := range adaptations {
+		if adaptation.Excluded || adaptation.AliasName == "" || !strings.EqualFold(adaptation.AliasName, want) {
+			continue
+		}
+		if !allowPrivate && strings.EqualFold(adaptation.Visibility, "private") {
+			continue
+		}
+		trait, method := resolveAliasTarget(adaptation.TraitName, adaptation.MethodName, adaptations)
+		if trait == "" {
+			// Unqualified adaptation (`foo as bar`) has no explicit trait
+			// name; resolve the alias target against the traits used by this
+			// class/trait.
+			for _, candidate := range traits {
+				if traitMethodExcluded(adaptations, candidate, method) {
+					continue
+				}
+				if info, ok := l.probeMethodMember(candidate, method, allowPrivate, depth+1, visited); ok {
+					return info, true
+				}
+			}
+			continue
+		}
+		if info, ok := l.probeMethodMember(trait, method, allowPrivate, depth+1, visited); ok {
+			return info, true
+		}
 	}
-	return out, nil
+	for _, trait := range traits {
+		if traitMethodExcluded(adaptations, trait, want) {
+			continue
+		}
+		if info, ok := l.probeMethodMember(trait, want, allowPrivate, depth+1, visited); ok {
+			return info, true
+		}
+	}
+	for _, parent := range l.inheritance[classKey] {
+		if info, ok := l.probeMethodMember(parent, want, false, depth+1, visited); ok {
+			return info, true
+		}
+	}
+	for _, iface := range l.implementations[classKey] {
+		if info, ok := l.probeMethodMember(iface, want, false, depth+1, visited); ok {
+			return info, true
+		}
+	}
+	return SymbolInfo{}, false
+}
+
+// lookupPropertyMember resolves a property declaration in snapshot probe order.
+func (l *SnapshotLookup) lookupPropertyMember(class, member string) (SymbolInfo, bool) {
+	// Same layered normalization as lookupMethodMember: lookupMember,
+	// resolveMember, the root orderedAncestorNames visit, and the final
+	// declaration/relation lookup each applied normalizeSymbolReference.
+	class = normalizeSymbolReference(normalizeSymbolReference(class))
+	root := normalizeSymbolReference(class)
+	if root == "" {
+		return SymbolInfo{}, false
+	}
+	classKey := strings.ToLower(normalizeSymbolReference(root))
+	// The queried class is always the first probe step, so a direct hit skips
+	// the walk and its visited set entirely.
+	if info, ok := l.propertyMembersByClass[classKey][member]; ok {
+		return info, true
+	}
+	if !l.hasMemberRelations(classKey) {
+		return SymbolInfo{}, false
+	}
+	return l.probePropertyMember(class, class, member, 0, make(map[string]bool))
+}
+
+// probePropertyMember mirrors orderedAncestorNames: it walks the class, then
+// its traits, parents, and interfaces depth-first and probes each ancestor's
+// property declaration as it is first visited.
+func (l *SnapshotLookup) probePropertyMember(root, name, member string, depth int, visited map[string]bool) (SymbolInfo, bool) {
+	name = normalizeSymbolReference(name)
+	if name == "" {
+		return SymbolInfo{}, false
+	}
+	classKey := strings.ToLower(name)
+	if visited[classKey] {
+		return SymbolInfo{}, false
+	}
+	if depth > maxGraphDepth {
+		logger.Warn("ancestor walk exceeded depth cap", "class", root, "depth", depth)
+		return SymbolInfo{}, false
+	}
+	visited[classKey] = true
+	// relationTargets and memberDeclarations normalize the visited name once
+	// more, so declaration and relation probes use the doubly normalized key
+	// while the visited set keeps the entry-normalized name.
+	lookupKey := strings.ToLower(normalizeSymbolReference(name))
+	if info, ok := l.propertyMembersByClass[lookupKey][member]; ok {
+		return info, true
+	}
+	for _, trait := range l.traitUses[lookupKey] {
+		if info, ok := l.probePropertyMember(root, trait, member, depth+1, visited); ok {
+			return info, true
+		}
+	}
+	for _, parent := range l.inheritance[lookupKey] {
+		if info, ok := l.probePropertyMember(root, parent, member, depth+1, visited); ok {
+			return info, true
+		}
+	}
+	for _, iface := range l.implementations[lookupKey] {
+		if info, ok := l.probePropertyMember(root, iface, member, depth+1, visited); ok {
+			return info, true
+		}
+	}
+	return SymbolInfo{}, false
+}
+
+// hasMemberRelations reports whether classKey has any trait adaptation, trait
+// use, parent, or interface edge. A class without edges can only match through
+// its own declarations, so a direct miss needs no traversal at all.
+func (l *SnapshotLookup) hasMemberRelations(classKey string) bool {
+	return len(l.traitAliases[classKey]) > 0 ||
+		len(l.traitUses[classKey]) > 0 ||
+		len(l.inheritance[classKey]) > 0 ||
+		len(l.implementations[classKey]) > 0
 }
