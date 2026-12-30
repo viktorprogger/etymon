@@ -2036,6 +2036,39 @@ func nodeText(node *treesitter.Node, content []byte) string {
 	return bytesToString(content[start:end])
 }
 
+// nodeTextAndRange reads a node's text and range with one position snapshot.
+// Text clamping matches nodeText; the range preserves the node's raw range.
+func nodeTextAndRange(node *treesitter.Node, content []byte) (string, Range) {
+	if node == nil {
+		return "", Range{}
+	}
+	r := node.Range()
+	start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
+	end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
+	if start < 0 {
+		start = 0
+	}
+	if end > len(content) {
+		end = len(content)
+	}
+	text := ""
+	if start < end {
+		text = bytesToString(content[start:end])
+	}
+	return text, Range{
+		StartByte: uint32(r.StartByte), //nolint:gosec // tree-sitter node positions are non-negative
+		EndByte:   uint32(r.EndByte),   //nolint:gosec // tree-sitter node positions are non-negative
+		StartPoint: Point{
+			Row:    int(r.StartPoint.Row),    //nolint:gosec // tree-sitter node positions are non-negative
+			Column: int(r.StartPoint.Column), //nolint:gosec // tree-sitter node positions are non-negative
+		},
+		EndPoint: Point{
+			Row:    int(r.EndPoint.Row),    //nolint:gosec // tree-sitter node positions are non-negative
+			Column: int(r.EndPoint.Column), //nolint:gosec // tree-sitter node positions are non-negative
+		},
+	}
+}
+
 // canonicalNamespaceText normalizes the source text of a namespace or
 // qualified-name node into its canonical backslash-joined form without a
 // leading backslash. Valid PHP allows comments and whitespace between
@@ -2104,6 +2137,17 @@ func rawCanonicalPrefixSpan(text string, canonicalChars int) (start, end int, ok
 func stripNamespaceTrivia(text string) string {
 	if text == "" {
 		return ""
+	}
+	needsStrip := false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if isPHPSpaceByte(c) || c == '#' || (c == '/' && i+1 < len(text) && (text[i+1] == '/' || text[i+1] == '*')) {
+			needsStrip = true
+			break
+		}
+	}
+	if !needsStrip {
+		return text
 	}
 	buf := []byte(text)
 	out := make([]byte, 0, len(buf))
@@ -2243,6 +2287,7 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		doc.nsInfo = nsInfo
 	})
 	useIndex := buildNamespaceUseRangeIndex(namespaceUses)
+	meta := newExtractionMetaCache(doc)
 
 	symbols := make([]Symbol, 0, len(pending))
 	usageSpans := make([]usageSpan, 0)
@@ -2250,7 +2295,7 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 		pc := &pending[i]
 		scopeInfo := scopes.atNode(&pc.node)
 		localNS := scopeInfo.Namespace
-		if s := createSymbolFromCapture(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, scopeInfo, localNS, useIndex, useErrorFallback); s != nil {
+		if s := createSymbolFromCaptureWithCache(pc.name, treesitter.QueryCapture{Node: pc.node}, doc, scopeInfo, localNS, useIndex, useErrorFallback, meta); s != nil {
 			symbols = append(symbols, *s)
 			if s.Kind == SymbolKindUsage {
 				usageSpans = append(usageSpans, usageSpan{
@@ -2273,7 +2318,7 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 			if n.KindId() == kindIDFunctionCallExpression {
 				if fn := childByFieldID(n, fieldIDFunction); fn != nil && fn.KindId() == kindIDRelativeName && !usageSpanCovered(usageSpans, int(fn.StartByte()), int(fn.EndByte())) {
 					scopeInfo := scopes.atNode(fn)
-					if s := createSymbolFromCapture("usage", treesitter.QueryCapture{Node: *fn}, doc, scopeInfo, scopeInfo.Namespace, useIndex, useErrorFallback); s != nil {
+					if s := createSymbolFromCaptureWithCache("usage", treesitter.QueryCapture{Node: *fn}, doc, scopeInfo, scopeInfo.Namespace, useIndex, useErrorFallback, meta); s != nil {
 						symbols = append(symbols, *s)
 						usageSpans = append(usageSpans, usageSpan{start: int(s.Range.StartByte), end: int(s.Range.EndByte)})
 					}
@@ -3175,31 +3220,37 @@ func pointAtByteOffset(content []byte, offset int) (int, int) {
 }
 
 func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string, useIndex namespaceUseRangeIndex, useErrorFallback bool) *Symbol {
-	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo, localNS, useIndex, useErrorFallback)
+	return createSymbolFromCaptureWithCache(captureName, c, doc, nsInfo, localNS, useIndex, useErrorFallback, newExtractionMetaCache(doc))
+}
+
+func createSymbolFromCaptureWithCache(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string, useIndex namespaceUseRangeIndex, useErrorFallback bool, meta *extractionMetaCache) *Symbol {
+	symbol := createSymbolFromCaptureInner(captureName, c, doc, nsInfo, localNS, useIndex, useErrorFallback, meta)
 	if symbol == nil {
 		return nil
 	}
 	switch symbol.Kind {
 	case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
-		if decl := enclosingClassLikeDeclaration(&c.Node); decl != nil {
-			comment := precedingDocComment(decl, doc)
-			symbol.TemplateParams = ExtractTemplateParams(comment)
+		if decl := meta.classLikeFor(&c.Node); decl != nil {
+			comment := meta.commentFor(decl)
+			symbol.TemplateParams = meta.templateParamsFor(decl, comment)
 			symbol.TemplateArgs = ExtractTemplateArgs(comment, nsInfo, symbol.Name)
 		}
 	case SymbolKindFunction:
 		if decl := enclosingAncestorByKindID(&c.Node, kindIDFunctionDefinition); decl != nil {
-			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+			comment := meta.commentFor(decl)
+			symbol.TemplateParams = meta.templateParamsFor(decl, comment)
 		}
 	case SymbolKindMethod:
 		if decl := enclosingAncestorByKindID(&c.Node, kindIDMethodDeclaration); decl != nil {
-			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
+			comment := meta.commentFor(decl)
+			symbol.TemplateParams = meta.templateParamsFor(decl, comment)
 		}
 	}
 	return symbol
 }
 
-func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string, useIndex namespaceUseRangeIndex, useErrorFallback bool) *Symbol {
-	content := nodeText(&c.Node, doc.Content)
+func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture, doc *Document, nsInfo *NamespaceInfo, localNS string, useIndex namespaceUseRangeIndex, useErrorFallback bool, meta *extractionMetaCache) *Symbol {
+	content, nodeRange := nodeTextAndRange(&c.Node, doc.Content)
 
 	switch captureName {
 	case "function_name":
@@ -3209,10 +3260,10 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindFunction,
 			ParentName: "",
 			Interfaces: []string{},
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
-			ReturnType: signatureReturnType(decl, doc, nsInfo, ""),
-			ParamTypes: signatureParamTypes(decl, doc, nsInfo, ""),
+			ReturnType: signatureReturnTypeCached(decl, doc, nsInfo, "", meta),
+			ParamTypes: signatureParamTypesCached(decl, doc, nsInfo, "", meta),
 		}
 
 	case "class_name":
@@ -3253,7 +3304,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindClass,
 			ParentName: parentName,
 			Interfaces: interfaces,
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 		}
 
@@ -3281,7 +3332,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindInterface,
 			ParentName: "",
 			Interfaces: interfaces,
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 		}
 
@@ -3291,7 +3342,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindTrait,
 			ParentName: "",
 			Interfaces: []string{},
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 		}
 
@@ -3321,7 +3372,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindEnum,
 			ParentName: "",
 			Interfaces: interfaces,
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 		}
 
@@ -3334,7 +3385,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		fullName := className + "::" + content
 
 		decl := enclosingAncestorByKindID(&c.Node, kindIDMethodDeclaration)
-		returnType := signatureReturnType(decl, doc, nsInfo, className)
+		returnType := signatureReturnTypeCached(decl, doc, nsInfo, className, meta)
 		if returnType.IsUnknown() && content == "__construct" && className != "" {
 			returnType = Type{Union: []Conjunct{{Members: []NamedType{{Name: className}}}}}
 		}
@@ -3344,10 +3395,10 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindMethod,
 			ParentName: className,
 			Interfaces: []string{},
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 			ReturnType: returnType,
-			ParamTypes: signatureParamTypes(decl, doc, nsInfo, className),
+			ParamTypes: signatureParamTypesCached(decl, doc, nsInfo, className, meta),
 		}
 
 	case "property_name":
@@ -3362,11 +3413,11 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindProperty,
 			ParentName: className,
 			Interfaces: []string{},
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
-			DeclaredType: signatureDeclaredType(
+			DeclaredType: signatureDeclaredTypeCached(
 				enclosingPropertyDeclaration(&c.Node),
-				doc, nsInfo, className),
+				doc, nsInfo, className, meta),
 		}
 
 	case "function_use_clause_name":
@@ -3387,7 +3438,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindUsage,
 			ParentName: "",
 			Interfaces: []string{},
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 		}
 
@@ -3431,12 +3482,18 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		// Import targets are emitted by the dedicated import_clause capture at
 		// their canonical name token; generic captures inside use declarations
 		// must not duplicate or invent malformed rows.
-		insideUse := useIndex.containsStart(c.Node.StartByte()) || (useErrorFallback && isInsideUseDeclaration(&c.Node))
+		insideUse := useIndex.containsStart(uint(nodeRange.StartByte)) || (useErrorFallback && isInsideUseDeclaration(&c.Node))
 		if insideUse {
 			return nil
 		}
-		if p := c.Node.Parent(); p != nil {
-			switch p.KindId() {
+		nodeID := c.Node.Id()
+		parent := c.Node.Parent()
+		parentKind := uint16(0)
+		if parent != nil {
+			parentKind = parent.KindId()
+		}
+		if p := parent; p != nil {
+			switch parentKind {
 			case kindIDBinaryExpression:
 				// Direct name/qualified_name operands of binary expressions are
 				// constant expressions, except the right-hand class operand of
@@ -3459,7 +3516,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 				cKindID := c.Node.KindId()
 				if cKindID == kindIDName || cKindID == kindIDQualifiedName || cKindID == kindIDRelativeName {
 					fnNode := childByFieldID(p, fieldIDFunction)
-					if fnNode != nil && fnNode.Id() == c.Node.Id() {
+					if fnNode != nil && fnNode.Id() == nodeID {
 						resolved := resolveFunctionCallUsageName(content, nsInfo, localNS)
 						if resolved == "" {
 							return nil
@@ -3488,7 +3545,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 				// The query captures both the class (scope field) and the method (name field).
 				// Only the method name node needs special treatment.
 				methodNode := childByFieldID(p, fieldIDName)
-				if methodNode != nil && methodNode.Id() == c.Node.Id() {
+				if methodNode != nil && methodNode.Id() == nodeID {
 					// This is the method name — resolve the class from the scope.
 					className := ""
 					scopeNode := childByFieldID(p, fieldIDScope)
@@ -3516,7 +3573,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 				// else: the scope (class) node — keep the default resolved class name.
 			}
 		}
-		if doc != nil && usageParentNeedsPass2(c.Node.Parent()) {
+		if doc != nil && usageParentNeedsPass2Kind(parentKind) {
 			doc.pass2SensitiveUsage = true
 		}
 		return &Symbol{
@@ -3524,7 +3581,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindUsage,
 			ParentName: "",
 			Interfaces: []string{},
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 		}
 
@@ -3555,7 +3612,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Kind:       SymbolKindUsage,
 			ParentName: "",
 			Interfaces: []string{},
-			Range:      makeRangeFromNode(c.Node),
+			Range:      nodeRange,
 			FilePath:   doc.Path,
 		}
 
@@ -3579,7 +3636,11 @@ func usageParentNeedsPass2(parent *treesitter.Node) bool {
 	if parent == nil {
 		return false
 	}
-	switch parent.KindId() {
+	return usageParentNeedsPass2Kind(parent.KindId())
+}
+
+func usageParentNeedsPass2Kind(kindID uint16) bool {
+	switch kindID {
 	case kindIDMemberCallExpression,
 		kindIDNullsafeMemberCallExpression,
 		kindIDMemberAccessExpression,

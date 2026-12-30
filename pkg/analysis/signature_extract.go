@@ -6,9 +6,165 @@ import (
 	treesitter "github.com/tree-sitter/go-tree-sitter"
 )
 
+// extractionMetaCache memoizes declaration metadata lookups during one
+// document extraction. Node ids are unique within a tree and the cache is
+// discarded with the extraction, so entries cannot outlive the document tree.
+type extractionMetaCache struct {
+	doc            *Document
+	comments       map[uintptr]string
+	templateParams map[uintptr][]TemplateParam
+	templates      map[uintptr]map[string]bool
+	classLikes     map[uintptr]*treesitter.Node
+	constructors   map[uintptr]*treesitter.Node
+	tags           map[string]phpDocTagScan
+}
+
+type phpDocTagScan struct {
+	data  []byte
+	spans []phpDocTagSpan
+}
+
+func newExtractionMetaCache(doc *Document) *extractionMetaCache {
+	return &extractionMetaCache{doc: doc}
+}
+
+func (c *extractionMetaCache) commentFor(decl *treesitter.Node) string {
+	if decl == nil {
+		return ""
+	}
+	if c == nil || c.doc == nil {
+		return ""
+	}
+	if c.comments == nil {
+		c.comments = make(map[uintptr]string)
+	}
+	id := decl.Id()
+	if comment, ok := c.comments[id]; ok {
+		return comment
+	}
+	comment := precedingDocComment(decl, c.doc)
+	c.comments[id] = comment
+	return comment
+}
+
+func (c *extractionMetaCache) templateParamsFor(decl *treesitter.Node, comment string) []TemplateParam {
+	if decl == nil || c == nil {
+		return ExtractTemplateParams(comment)
+	}
+	if c.templateParams == nil {
+		c.templateParams = make(map[uintptr][]TemplateParam)
+	}
+	id := decl.Id()
+	if params, ok := c.templateParams[id]; ok {
+		return params
+	}
+	params := ExtractTemplateParams(comment)
+	c.templateParams[id] = params
+	return params
+}
+
+func (c *extractionMetaCache) classLikeFor(decl *treesitter.Node) *treesitter.Node {
+	if decl == nil {
+		return nil
+	}
+	if c == nil {
+		return enclosingClassLikeDeclaration(decl)
+	}
+	if c.classLikes == nil {
+		c.classLikes = make(map[uintptr]*treesitter.Node)
+	}
+	id := decl.Id()
+	if classDecl, ok := c.classLikes[id]; ok {
+		return classDecl
+	}
+	classDecl := enclosingClassLikeDeclaration(decl)
+	c.classLikes[id] = classDecl
+	return classDecl
+}
+
+func (c *extractionMetaCache) constructorFor(decl *treesitter.Node) *treesitter.Node {
+	if decl == nil || c == nil || c.doc == nil {
+		return nil
+	}
+	if c.constructors == nil {
+		c.constructors = make(map[uintptr]*treesitter.Node)
+	}
+	id := decl.Id()
+	if ctor, ok := c.constructors[id]; ok {
+		return ctor
+	}
+	ctor := enclosingConstructorDeclaration(decl, c.doc)
+	c.constructors[id] = ctor
+	return ctor
+}
+
+func (c *extractionMetaCache) tagsFor(comment string) ([]byte, []phpDocTagSpan) {
+	if c == nil {
+		return scanCommentPhpDocTags(comment)
+	}
+	if c.tags == nil {
+		c.tags = make(map[string]phpDocTagScan)
+	}
+	if scan, ok := c.tags[comment]; ok {
+		return scan.data, scan.spans
+	}
+	data, spans := scanCommentPhpDocTags(comment)
+	c.tags[comment] = phpDocTagScan{data: data, spans: spans}
+	return data, spans
+}
+
+func (c *extractionMetaCache) templatesFor(decl *treesitter.Node, doc *Document, ownComment string) map[string]bool {
+	if decl != nil && c != nil {
+		if c.templates == nil {
+			c.templates = make(map[uintptr]map[string]bool)
+		}
+		id := decl.Id()
+		if names, ok := c.templates[id]; ok {
+			return names
+		}
+		names := buildTemplateNamesFor(decl, c, doc, ownComment)
+		c.templates[id] = names
+		return names
+	}
+	return buildTemplateNamesFor(decl, c, doc, ownComment)
+}
+
+// buildTemplateNamesFor mirrors templateNamesForWithComment using the cache's
+// memoized lookups. A nil cache has no memoized document, constructor, or
+// class-like lookups, so it delegates to the uncached helper to stay exactly
+// equivalent.
+func buildTemplateNamesFor(decl *treesitter.Node, cache *extractionMetaCache, doc *Document, ownComment string) map[string]bool {
+	if cache == nil {
+		return templateNamesForWithComment(decl, doc, ownComment)
+	}
+	names := make(map[string]bool)
+	addNode := func(node *treesitter.Node, comment string) {
+		for _, param := range cache.templateParamsFor(node, comment) {
+			names[param.Name] = true
+		}
+	}
+	addNode(decl, ownComment)
+	if decl != nil && decl.KindId() == kindIDPropertyPromotionParameter {
+		if ctor := cache.constructorFor(decl); ctor != nil {
+			addNode(ctor, cache.commentFor(ctor))
+		}
+	}
+	if classDecl := cache.classLikeFor(decl); classDecl != nil {
+		addNode(classDecl, cache.commentFor(classDecl))
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return names
+}
+
 // signatureReturnType extracts a return type from a function/method
 // declaration: the native hint first, then a PHPDoc @return fallback.
 func signatureReturnType(decl *treesitter.Node, doc *Document, ns *NamespaceInfo, selfClass string) Type {
+	return signatureReturnTypeCached(decl, doc, ns, selfClass, newExtractionMetaCache(doc))
+}
+
+func signatureReturnTypeCached(decl *treesitter.Node, doc *Document, ns *NamespaceInfo, selfClass string, cache *extractionMetaCache) Type {
 	if decl == nil {
 		return Type{}
 	}
@@ -19,11 +175,11 @@ func signatureReturnType(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 	if n := childByFieldID(decl, fieldIDReturnType); n != nil {
 		native = ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
 	}
-	if comment := precedingDocComment(decl, doc); comment != "" {
-		templates := templateNamesForWithComment(decl, doc, comment)
+	if comment := cache.commentFor(decl); comment != "" {
+		templates := cache.templatesFor(decl, doc, comment)
 		// A docblock can carry several claims (@return object plus
 		// @psalm-return T); union them instead of letting the first win.
-		docType := phpDocUnionType(comment, templates, ns, selfClass, "@return", "@psalm-return", "@phpstan-return")
+		docType := phpDocUnionTypeCached(comment, templates, ns, selfClass, cache, "@return", "@psalm-return", "@phpstan-return")
 		// A PHPDoc type that mentions a template parameter carries the generic
 		// signature; the native hint cannot express it (e.g. object vs T).
 		if native.IsUnknown() || typeReferencesTemplate(docType, templates) {
@@ -46,6 +202,10 @@ func isConstructorDeclaration(decl *treesitter.Node, doc *Document) bool {
 // parameter: the native hint first, then property PHPDoc @var, a promoted
 // constructor @param fallback, and finally a class-level @property fallback.
 func signatureDeclaredType(decl *treesitter.Node, doc *Document, ns *NamespaceInfo, selfClass string) Type {
+	return signatureDeclaredTypeCached(decl, doc, ns, selfClass, newExtractionMetaCache(doc))
+}
+
+func signatureDeclaredTypeCached(decl *treesitter.Node, doc *Document, ns *NamespaceInfo, selfClass string, cache *extractionMetaCache) Type {
 	if decl == nil {
 		return Type{}
 	}
@@ -58,10 +218,10 @@ func signatureDeclaredType(decl *treesitter.Node, doc *Document, ns *NamespaceIn
 	if n := childByFieldID(ownerDecl, fieldIDType); n != nil {
 		native = ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
 	}
-	ownerComment := precedingDocComment(ownerDecl, doc)
-	templates := templateNamesForWithComment(ownerDecl, doc, ownerComment)
+	ownerComment := cache.commentFor(ownerDecl)
+	templates := cache.templatesFor(ownerDecl, doc, ownerComment)
 	if ownerComment != "" {
-		docType := phpDocDeclaredType(ownerComment, propName, templates, ns, selfClass)
+		docType := phpDocDeclaredTypeCached(ownerComment, propName, templates, ns, selfClass, cache)
 		if native.IsUnknown() || typeReferencesTemplate(docType, templates) {
 			if !docType.IsUnknown() {
 				return docType
@@ -73,20 +233,20 @@ func signatureDeclaredType(decl *treesitter.Node, doc *Document, ns *NamespaceIn
 	}
 
 	if ownerDecl.KindId() == kindIDPropertyPromotionParameter && propName != "" {
-		if ctor := enclosingConstructorDeclaration(ownerDecl, doc); ctor != nil {
-			ctorComment := precedingDocComment(ctor, doc)
-			ctorTemplates := templateNamesForWithComment(ctor, doc, ctorComment)
-			docParams := phpDocParamTypes(ctorComment, ns, selfClass, ctorTemplates)
+		if ctor := cache.constructorFor(ownerDecl); ctor != nil {
+			ctorComment := cache.commentFor(ctor)
+			ctorTemplates := cache.templatesFor(ctor, doc, ctorComment)
+			docParams := phpDocParamTypesCached(ctorComment, ns, selfClass, ctorTemplates, cache)
 			if t, ok := docParams[propName]; ok && !t.IsUnknown() {
 				return t
 			}
 		}
 	}
 
-	if classDecl := enclosingClassLikeDeclaration(ownerDecl); classDecl != nil {
-		classComment := precedingDocComment(classDecl, doc)
-		classTemplates := templateNamesForWithComment(classDecl, doc, classComment)
-		if t := phpDocClassPropertyType(classComment, propName, classTemplates, ns, selfClass); !t.IsUnknown() {
+	if classDecl := cache.classLikeFor(ownerDecl); classDecl != nil {
+		classComment := cache.commentFor(classDecl)
+		classTemplates := cache.templatesFor(classDecl, doc, classComment)
+		if t := phpDocClassPropertyTypeCached(classComment, propName, classTemplates, ns, selfClass, cache); !t.IsUnknown() {
 			return t
 		}
 	}
@@ -184,6 +344,10 @@ func templateNamesForWithComment(decl *treesitter.Node, doc *Document, ownCommen
 // signatureParamTypes encodes a declaration's formal parameters as
 // "$name=Type;...". Native hints win; PHPDoc @param types fill the rest.
 func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo, selfClass string) string {
+	return signatureParamTypesCached(decl, doc, ns, selfClass, newExtractionMetaCache(doc))
+}
+
+func signatureParamTypesCached(decl *treesitter.Node, doc *Document, ns *NamespaceInfo, selfClass string, cache *extractionMetaCache) string {
 	if decl == nil {
 		return ""
 	}
@@ -202,9 +366,9 @@ func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 		return ""
 	}
 
-	comment := precedingDocComment(decl, doc)
-	templates := templateNamesForWithComment(decl, doc, comment)
-	docParams := phpDocParamTypes(comment, ns, selfClass, templates)
+	comment := cache.commentFor(decl)
+	templates := cache.templatesFor(decl, doc, comment)
+	docParams := phpDocParamTypesCached(comment, ns, selfClass, templates, cache)
 
 	var parts []string
 	count := params.NamedChildCount()
@@ -239,11 +403,15 @@ func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 
 // phpDocParamTypes parses "@param Type $name" and "@param $name Type".
 func phpDocParamTypes(comment string, ns *NamespaceInfo, selfClass string, templates map[string]bool) map[string]Type {
+	return phpDocParamTypesCached(comment, ns, selfClass, templates, nil)
+}
+
+func phpDocParamTypesCached(comment string, ns *NamespaceInfo, selfClass string, templates map[string]bool, cache *extractionMetaCache) map[string]Type {
 	if strings.TrimSpace(comment) == "" {
 		return nil
 	}
 	out := make(map[string]Type)
-	data, spans := scanCommentPhpDocTags(comment)
+	data, spans := cache.tagsFor(comment)
 	for _, span := range spans {
 		if !isParamTagName(span.Name) {
 			continue
@@ -301,12 +469,16 @@ func parsePhpDocVarTagValue(value string, ns *NamespaceInfo, selfClass string, t
 // variable-named @var applies only to that property; an unnamed @var applies
 // to the whole property declaration.
 func phpDocDeclaredType(comment, propName string, templates map[string]bool, ns *NamespaceInfo, selfClass string) Type {
+	return phpDocDeclaredTypeCached(comment, propName, templates, ns, selfClass, nil)
+}
+
+func phpDocDeclaredTypeCached(comment, propName string, templates map[string]bool, ns *NamespaceInfo, selfClass string, cache *extractionMetaCache) Type {
 	if strings.TrimSpace(comment) == "" {
 		return Type{}
 	}
 	named := make(map[string]Type)
 	var unnamed Type
-	data, spans := scanCommentPhpDocTags(comment)
+	data, spans := cache.tagsFor(comment)
 	for _, span := range spans {
 		if !isVarTagName(span.Name) {
 			continue
@@ -332,11 +504,15 @@ func phpDocDeclaredType(comment, propName string, templates map[string]bool, ns 
 
 // phpDocClassPropertyType extracts a class-level @property type for propName.
 func phpDocClassPropertyType(comment, propName string, templates map[string]bool, ns *NamespaceInfo, selfClass string) Type {
+	return phpDocClassPropertyTypeCached(comment, propName, templates, ns, selfClass, nil)
+}
+
+func phpDocClassPropertyTypeCached(comment, propName string, templates map[string]bool, ns *NamespaceInfo, selfClass string, cache *extractionMetaCache) Type {
 	if strings.TrimSpace(comment) == "" || propName == "" {
 		return Type{}
 	}
 	named := make(map[string]Type)
-	data, spans := scanCommentPhpDocTags(comment)
+	data, spans := cache.tagsFor(comment)
 	for _, span := range spans {
 		if !isPropertyTagName(span.Name) {
 			continue
@@ -451,6 +627,10 @@ func precedingDocComment(decl *treesitter.Node, doc *Document) string {
 // different specificity (@return object and @psalm-return T) are combined
 // rather than one silently winning.
 func phpDocUnionType(comment string, templates map[string]bool, ns *NamespaceInfo, selfClass string, tags ...string) Type {
+	return phpDocUnionTypeCached(comment, templates, ns, selfClass, nil, tags...)
+}
+
+func phpDocUnionTypeCached(comment string, templates map[string]bool, ns *NamespaceInfo, selfClass string, cache *extractionMetaCache, tags ...string) Type {
 	if strings.TrimSpace(comment) == "" {
 		return Type{}
 	}
@@ -459,7 +639,7 @@ func phpDocUnionType(comment string, templates map[string]bool, ns *NamespaceInf
 		allowed[tag] = true
 	}
 	var out Type
-	data, spans := scanCommentPhpDocTags(comment)
+	data, spans := cache.tagsFor(comment)
 	for _, span := range spans {
 		if !allowed[span.Name] {
 			continue

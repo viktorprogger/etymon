@@ -84,11 +84,44 @@ type functionSignature struct {
 	ParamTypes string
 }
 
+// exprEnvDep records one variable-environment value an expression type was
+// computed from. A memoized entry is only reusable while every recorded value
+// still matches the live environment, so memo results stay exact even when the
+// environment is mutated outside the epoch-bumping walk helpers.
+type exprEnvDep struct {
+	name string
+	typ  Type
+}
+
+type exprCacheEntry struct {
+	envEpoch   uint64
+	scopeEpoch uint64
+	typ        Type
+	envDeps    []exprEnvDep
+}
+
 type localResolver struct {
 	doc        *Document
 	ns         *NamespaceInfo
 	env        ScopeTypes
-	class      string
+	envEpoch   uint64
+	scopeEpoch uint64
+	exprCache  map[uintptr]exprCacheEntry
+	// envDepScan accumulates the environment values read during the current
+	// outermost exprType evaluation; envScanDepth tracks nesting so the
+	// buffer is released once the outermost evaluation returns.
+	envDepScan   []exprEnvDep
+	envScanDepth int
+	class        string
+	// enclosingClass tracks the effective enclosing named class context used
+	// for function-scope classification. It mirrors enclosingNamedClass for
+	// the node currently being visited and is maintained during the DFS walk;
+	// it can differ from class on malformed trees (nameless class-like
+	// ancestors, anonymous-class trailing siblings, genuine nested functions).
+	enclosingClass string
+	// walking reports that a resolver walk is active, so nested recursive walk
+	// calls keep the enclosingClass seeded by the outermost walk.
+	walking    bool
 	methods    map[string]methodSignature   // lowercase "class::method"
 	properties map[string]Type              // exact "class::$prop"
 	functions  map[string]functionSignature // lowercase name

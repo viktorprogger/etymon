@@ -10,10 +10,91 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 	if n == nil {
 		return Type{}
 	}
+	nodeID := n.Id()
+	enclosing := r.envScanDepth
+	r.envScanDepth = enclosing + 1
+	if entry, ok := r.exprCache[nodeID]; ok && entry.envEpoch == r.envEpoch && entry.scopeEpoch == r.scopeEpoch && r.envDepsUnchanged(entry.envDeps) {
+		// A cache hit still reports the environment values it depends on so an
+		// enclosing evaluation records the same dependencies it would have
+		// collected by re-evaluating this subtree.
+		if enclosing > 0 && len(entry.envDeps) > 0 {
+			r.envDepScan = append(r.envDepScan, entry.envDeps...)
+		}
+		r.envScanDepth = enclosing
+		return entry.typ
+	}
+	scanStart := len(r.envDepScan)
+	typ := r.exprTypeUncached(n)
+	var ownDeps []exprEnvDep
+	if deps := r.envDepScan[scanStart:]; len(deps) > 0 {
+		ownDeps = make([]exprEnvDep, len(deps))
+		copy(ownDeps, deps)
+		if enclosing == 0 {
+			r.envDepScan = r.envDepScan[:0]
+		}
+	}
+	if r.exprCache == nil {
+		r.exprCache = make(map[uintptr]exprCacheEntry)
+	}
+	r.exprCache[nodeID] = exprCacheEntry{envEpoch: r.envEpoch, scopeEpoch: r.scopeEpoch, typ: typ, envDeps: ownDeps}
+	r.envScanDepth = enclosing
+	return typ
+}
 
+// envType reads one variable from the resolver environment and records it as a
+// dependency of the expression currently being evaluated.
+func (r *localResolver) envType(name string) Type {
+	typ := r.env[name]
+	r.envDepScan = append(r.envDepScan, exprEnvDep{name: name, typ: typ})
+	return typ
+}
+
+// envDepsUnchanged reports whether every environment value a memoized
+// expression type was derived from still holds its recorded type.
+func (r *localResolver) envDepsUnchanged(deps []exprEnvDep) bool {
+	for i := range deps {
+		if !exprTypesEqual(r.env[deps[i].name], deps[i].typ) {
+			return false
+		}
+	}
+	return true
+}
+
+// exprTypesEqual reports whether two types are structurally identical, so a
+// memoized environment dependency is validated without rendering strings.
+func exprTypesEqual(a, b Type) bool {
+	if len(a.Union) != len(b.Union) {
+		return false
+	}
+	for i := range a.Union {
+		if len(a.Union[i].Members) != len(b.Union[i].Members) {
+			return false
+		}
+		for j := range a.Union[i].Members {
+			if !exprNamedTypesEqual(a.Union[i].Members[j], b.Union[i].Members[j]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func exprNamedTypesEqual(a, b NamedType) bool {
+	if a.Name != b.Name || a.Builtin != b.Builtin || len(a.Args) != len(b.Args) {
+		return false
+	}
+	for i := range a.Args {
+		if !exprTypesEqual(a.Args[i], b.Args[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *localResolver) exprTypeUncached(n *treesitter.Node) Type {
 	switch n.KindId() {
 	case kindIDVariableName:
-		return r.env[nodeText(n, r.doc.Content)]
+		return r.envType(nodeText(n, r.doc.Content))
 	case kindIDParenthesizedExpression:
 		if n.NamedChildCount() == 1 {
 			return r.exprType(n.NamedChild(0))
@@ -543,7 +624,11 @@ func (r *localResolver) functionLiteralType(n *treesitter.Node) Type {
 		}
 	}
 	r.env = env
-	defer func() { r.env = oldEnv }()
+	r.envEpoch++
+	defer func() {
+		r.env = oldEnv
+		r.envEpoch++
+	}()
 
 	var ret Type
 	switch n.KindId() {

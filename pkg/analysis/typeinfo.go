@@ -1010,26 +1010,77 @@ func intersectTypesWithBudget(left, right Type, budget *typeBudget) Type {
 // normalizeType drops unknown branches, redundant nulls, and duplicates while
 // preserving first-seen order for deterministic output.
 func normalizeType(t Type) Type {
-	var out Type
-	seen := make(map[string]struct{}, len(t.Union))
-	for _, c := range t.Union {
-		members := make([]NamedType, 0, len(c.Members))
+	if len(t.Union) == 0 {
+		return Type{}
+	}
+	if len(t.Union) == 1 {
+		c := t.Union[0]
+		if len(c.Members) == 0 {
+			return Type{}
+		}
+		needsFilter := false
 		for _, m := range c.Members {
 			if m.Name == "" || m.Name == "null" {
-				continue
+				needsFilter = true
+				break
 			}
-			members = append(members, m)
+		}
+		if !needsFilter {
+			return t
+		}
+		members := make([]NamedType, 0, len(c.Members))
+		for _, m := range c.Members {
+			if m.Name != "" && m.Name != "null" {
+				members = append(members, m)
+			}
 		}
 		if len(members) == 0 {
+			return Type{}
+		}
+		return Type{Union: []Conjunct{{Members: members}}}
+	}
+	out := make([]Conjunct, 0, len(t.Union))
+	var seen map[string]struct{}
+	changed := false
+	for _, c := range t.Union {
+		needsFilter := false
+		for _, m := range c.Members {
+			if m.Name == "" || m.Name == "null" {
+				needsFilter = true
+				break
+			}
+		}
+		members := c.Members
+		if needsFilter {
+			changed = true
+			members = make([]NamedType, 0, len(c.Members))
+			for _, m := range c.Members {
+				if m.Name != "" && m.Name != "null" {
+					members = append(members, m)
+				}
+			}
+		}
+		if len(members) == 0 {
+			changed = true
 			continue
 		}
 		part := Conjunct{Members: members}
 		key := Type{Union: []Conjunct{part}}.String()
+		if seen == nil {
+			seen = make(map[string]struct{}, len(t.Union))
+		}
 		if _, ok := seen[key]; ok {
+			changed = true
 			continue
 		}
 		seen[key] = struct{}{}
-		out.Union = append(out.Union, part)
+		out = append(out, part)
 	}
-	return out
+	if !changed {
+		return t
+	}
+	if len(out) == 0 {
+		return Type{}
+	}
+	return Type{Union: out}
 }

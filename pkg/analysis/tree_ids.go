@@ -32,8 +32,10 @@ var (
 	kindIDAugmentedAssignmentExpression  uint16
 	kindIDBaseClause                     uint16
 	kindIDBinaryExpression               uint16
+	kindIDBoolean                        uint16
 	kindIDByRef                          uint16
 	kindIDCaseStatement                  uint16
+	kindIDCastType                       uint16
 	kindIDCatchClause                    uint16
 	kindIDClassConstantAccessExpression  uint16
 	kindIDClassDeclaration               uint16
@@ -48,16 +50,22 @@ var (
 	kindIDDoStatement                    uint16
 	kindIDElseClause                     uint16
 	kindIDElseIfClause                   uint16
+	kindIDEmptyStatement                 uint16
+	kindIDEscapeSequence                 uint16
 	kindIDEnumDeclaration                uint16
 	kindIDError                          uint16
 	kindIDFinalModifier                  uint16
+	kindIDFloat                          uint16
 	kindIDFinallyClause                  uint16
 	kindIDForStatement                   uint16
 	kindIDForeachStatement               uint16
 	kindIDFormalParameters               uint16
 	kindIDFunctionCallExpression         uint16
 	kindIDFunctionDefinition             uint16
+	kindIDHeredocEnd                     uint16
+	kindIDHeredocStart                   uint16
 	kindIDIfStatement                    uint16
+	kindIDInteger                        uint16
 	kindIDInterfaceDeclaration           uint16
 	kindIDListLiteral                    uint16
 	kindIDMatchBlock                     uint16
@@ -74,15 +82,23 @@ var (
 	kindIDNamespaceUseClause             uint16
 	kindIDNamespaceUseDeclaration        uint16
 	kindIDNamespaceUseGroup              uint16
+	kindIDNowdocString                   uint16
+	kindIDNull                           uint16
+	kindIDOperation                      uint16
 	kindIDNullsafeMemberAccessExpression uint16
 	kindIDNullsafeMemberCallExpression   uint16
 	kindIDObjectCreationExpression       uint16
 	kindIDPair                           uint16
 	kindIDParenthesizedExpression        uint16
+	kindIDPhpEndTag                      uint16
+	kindIDPhpTag                         uint16
+	kindIDPrimitiveType                  uint16
 	kindIDPropertyDeclaration            uint16
 	kindIDPropertyElement                uint16
 	kindIDPropertyPromotionParameter     uint16
 	kindIDQualifiedName                  uint16
+	kindIDReadonlyModifier               uint16
+	kindIDReferenceModifier              uint16
 	kindIDRelativeName                   uint16
 	kindIDRelativeScope                  uint16
 	kindIDReturnStatement                uint16
@@ -90,16 +106,20 @@ var (
 	kindIDScopedPropertyAccessExpression uint16
 	kindIDSimpleParameter                uint16
 	kindIDStaticModifier                 uint16
+	kindIDStringContent                  uint16
 	kindIDSubscriptExpression            uint16
 	kindIDSwitchBlock                    uint16
 	kindIDSwitchStatement                uint16
+	kindIDText                           uint16
 	kindIDTraitDeclaration               uint16
 	kindIDTryStatement                   uint16
 	kindIDUseDeclaration                 uint16
 	kindIDUseInsteadOfClause             uint16
 	kindIDVariableName                   uint16
 	kindIDVariadicParameter              uint16
+	kindIDVariadicPlaceholder            uint16
 	kindIDVariadicUnpacking              uint16
+	kindIDVarModifier                    uint16
 	kindIDVisibilityModifier             uint16
 	kindIDWhileStatement                 uint16
 )
@@ -146,8 +166,10 @@ func initTreeIDs() {
 	kindIDAugmentedAssignmentExpression = lang.IdForNodeKind("augmented_assignment_expression", true)
 	kindIDBaseClause = lang.IdForNodeKind("base_clause", true)
 	kindIDBinaryExpression = lang.IdForNodeKind("binary_expression", true)
+	kindIDBoolean = lang.IdForNodeKind("boolean", true)
 	kindIDByRef = lang.IdForNodeKind("by_ref", true)
 	kindIDCaseStatement = lang.IdForNodeKind("case_statement", true)
+	kindIDCastType = lang.IdForNodeKind("cast_type", true)
 	kindIDCatchClause = lang.IdForNodeKind("catch_clause", true)
 	kindIDClassConstantAccessExpression = lang.IdForNodeKind("class_constant_access_expression", true)
 	kindIDClassDeclaration = lang.IdForNodeKind("class_declaration", true)
@@ -162,16 +184,22 @@ func initTreeIDs() {
 	kindIDDoStatement = lang.IdForNodeKind("do_statement", true)
 	kindIDElseClause = lang.IdForNodeKind("else_clause", true)
 	kindIDElseIfClause = lang.IdForNodeKind("else_if_clause", true)
+	kindIDEmptyStatement = lang.IdForNodeKind("empty_statement", true)
+	kindIDEscapeSequence = lang.IdForNodeKind("escape_sequence", true)
 	kindIDEnumDeclaration = lang.IdForNodeKind("enum_declaration", true)
 	kindIDError = lang.IdForNodeKind("ERROR", true)
 	kindIDFinalModifier = lang.IdForNodeKind("final_modifier", true)
+	kindIDFloat = lang.IdForNodeKind("float", true)
 	kindIDFinallyClause = lang.IdForNodeKind("finally_clause", true)
 	kindIDForStatement = lang.IdForNodeKind("for_statement", true)
 	kindIDForeachStatement = lang.IdForNodeKind("foreach_statement", true)
 	kindIDFormalParameters = lang.IdForNodeKind("formal_parameters", true)
 	kindIDFunctionCallExpression = lang.IdForNodeKind("function_call_expression", true)
 	kindIDFunctionDefinition = lang.IdForNodeKind("function_definition", true)
+	kindIDHeredocEnd = lang.IdForNodeKind("heredoc_end", true)
+	kindIDHeredocStart = lang.IdForNodeKind("heredoc_start", true)
 	kindIDIfStatement = lang.IdForNodeKind("if_statement", true)
+	kindIDInteger = lang.IdForNodeKind("integer", true)
 	kindIDInterfaceDeclaration = lang.IdForNodeKind("interface_declaration", true)
 	kindIDListLiteral = lang.IdForNodeKind("list_literal", true)
 	kindIDMatchBlock = lang.IdForNodeKind("match_block", true)
@@ -188,15 +216,23 @@ func initTreeIDs() {
 	kindIDNamespaceUseClause = lang.IdForNodeKind("namespace_use_clause", true)
 	kindIDNamespaceUseDeclaration = lang.IdForNodeKind("namespace_use_declaration", true)
 	kindIDNamespaceUseGroup = lang.IdForNodeKind("namespace_use_group", true)
+	kindIDNowdocString = lang.IdForNodeKind("nowdoc_string", true)
+	kindIDNull = lang.IdForNodeKind("null", true)
+	kindIDOperation = lang.IdForNodeKind("operation", true)
 	kindIDNullsafeMemberAccessExpression = lang.IdForNodeKind("nullsafe_member_access_expression", true)
 	kindIDNullsafeMemberCallExpression = lang.IdForNodeKind("nullsafe_member_call_expression", true)
 	kindIDObjectCreationExpression = lang.IdForNodeKind("object_creation_expression", true)
 	kindIDPair = lang.IdForNodeKind("pair", true)
 	kindIDParenthesizedExpression = lang.IdForNodeKind("parenthesized_expression", true)
+	kindIDPhpEndTag = lang.IdForNodeKind("php_end_tag", true)
+	kindIDPhpTag = lang.IdForNodeKind("php_tag", true)
+	kindIDPrimitiveType = lang.IdForNodeKind("primitive_type", true)
 	kindIDPropertyDeclaration = lang.IdForNodeKind("property_declaration", true)
 	kindIDPropertyElement = lang.IdForNodeKind("property_element", true)
 	kindIDPropertyPromotionParameter = lang.IdForNodeKind("property_promotion_parameter", true)
 	kindIDQualifiedName = lang.IdForNodeKind("qualified_name", true)
+	kindIDReadonlyModifier = lang.IdForNodeKind("readonly_modifier", true)
+	kindIDReferenceModifier = lang.IdForNodeKind("reference_modifier", true)
 	kindIDRelativeName = lang.IdForNodeKind("relative_name", true)
 	kindIDRelativeScope = lang.IdForNodeKind("relative_scope", true)
 	kindIDReturnStatement = lang.IdForNodeKind("return_statement", true)
@@ -204,16 +240,20 @@ func initTreeIDs() {
 	kindIDScopedPropertyAccessExpression = lang.IdForNodeKind("scoped_property_access_expression", true)
 	kindIDSimpleParameter = lang.IdForNodeKind("simple_parameter", true)
 	kindIDStaticModifier = lang.IdForNodeKind("static_modifier", true)
+	kindIDStringContent = lang.IdForNodeKind("string_content", true)
 	kindIDSubscriptExpression = lang.IdForNodeKind("subscript_expression", true)
 	kindIDSwitchBlock = lang.IdForNodeKind("switch_block", true)
 	kindIDSwitchStatement = lang.IdForNodeKind("switch_statement", true)
+	kindIDText = lang.IdForNodeKind("text", true)
 	kindIDTraitDeclaration = lang.IdForNodeKind("trait_declaration", true)
 	kindIDTryStatement = lang.IdForNodeKind("try_statement", true)
 	kindIDUseDeclaration = lang.IdForNodeKind("use_declaration", true)
 	kindIDUseInsteadOfClause = lang.IdForNodeKind("use_instead_of_clause", true)
 	kindIDVariableName = lang.IdForNodeKind("variable_name", true)
 	kindIDVariadicParameter = lang.IdForNodeKind("variadic_parameter", true)
+	kindIDVariadicPlaceholder = lang.IdForNodeKind("variadic_placeholder", true)
 	kindIDVariadicUnpacking = lang.IdForNodeKind("variadic_unpacking", true)
+	kindIDVarModifier = lang.IdForNodeKind("var_modifier", true)
 	kindIDVisibilityModifier = lang.IdForNodeKind("visibility_modifier", true)
 	kindIDWhileStatement = lang.IdForNodeKind("while_statement", true)
 

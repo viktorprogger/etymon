@@ -628,7 +628,7 @@ func (c *astDependencyCollector) walkStandalone(n *treesitter.Node) {
 	if n == nil {
 		return
 	}
-	c.scanNode(n, true)
+	c.scanNodeWithKind(n, n.KindId(), true)
 }
 
 // scanIntegratedNode handles the local dependency effects of one node the
@@ -637,7 +637,16 @@ func (c *astDependencyCollector) scanIntegratedNode(n *treesitter.Node) {
 	if n == nil || !c.integrated || c.mute > 0 {
 		return
 	}
-	c.scanNode(n, false)
+	c.scanNodeWithKind(n, n.KindId(), false)
+}
+
+// scanIntegratedNodeWithKind is scanIntegratedNode with the caller's already
+// computed node kind ID, avoiding a repeated Cgo kind lookup.
+func (c *astDependencyCollector) scanIntegratedNodeWithKind(n *treesitter.Node, kindID uint16) {
+	if n == nil || !c.integrated || c.mute > 0 {
+		return
+	}
+	c.scanNodeWithKind(n, kindID, false)
 }
 
 func (c *astDependencyCollector) processChild(child *treesitter.Node, recursive bool) {
@@ -687,12 +696,12 @@ func (c *astDependencyCollector) addClassName(n *treesitter.Node) {
 // otherwise (integrated resolver mode) it records the exact local effects and
 // marks pruned child subtrees so later resolver traversal does not collect
 // dependencies the standalone walk would have skipped.
-func (c *astDependencyCollector) scanNode(n *treesitter.Node, recursive bool) {
+func (c *astDependencyCollector) scanNodeWithKind(n *treesitter.Node, kindID uint16, recursive bool) {
 	if n == nil {
 		return
 	}
 	content := c.content
-	switch n.KindId() {
+	switch kindID {
 	case kindIDNamespaceUseDeclaration:
 		// Import declarations are not references; used aliases resolve to
 		// their targets at the reference site, and `use const` never has a
