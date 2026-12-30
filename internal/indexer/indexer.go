@@ -1669,12 +1669,16 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 }
 
 const (
-	// pass1CacheLimit bounds the mtime/size cache used to detect a file that
-	// changed between Pass 1 and Pass 2.
-	pass1CacheLimit = 10000
+	// pass1CacheLimit bounds the lightweight Pass 1 metadata FIFO (mtime/size
+	// plus the usage flags used for change detection and the Pass 2 zero-usage
+	// and safe-skip fast paths) at 100,000 entries, so a typical full corpus
+	// keeps its metadata entries across Pass 1 and Pass 2. This is independent
+	// of pass1PayloadCacheLimit, which separately bounds retained full payloads.
+	pass1CacheLimit = 100000
 	// pass1PayloadCacheLimit bounds how many full Pass 1 payloads (content and
 	// extracted symbols) stay in memory between Pass 1 and Pass 2. Metadata for
-	// change detection remains in the larger FIFO. Evicting a payload spills
+	// change detection remains in the larger FIFO bounded by pass1CacheLimit
+	// (100,000 entries) and is lightweight. Evicting a payload spills
 	// the raw extraction symbols, raw PHPDoc symbols and extraction namespace
 	// state to a temporary file so initial Pass 2 can mimic the old fallback
 	// without re-reading/re-extracting, but only for entries that still need
@@ -1753,16 +1757,18 @@ func containsUsageSymbol(symbols []analysis.Symbol) bool {
 	return false
 }
 
-// pass1ResultCache is a bounded FIFO of Pass 1 file states. Metadata entries
-// are bounded by max so change detection still works for recent files, while
-// full payloads (content and extracted symbols) are separately bounded by
-// maxPayloads so a large project cannot pin every file's payload in memory
-// until Pass 2 drains. Evicting a payload spills its raw extraction symbols,
-// raw PHPDoc symbols and extraction namespace state to a temporary file when
-// the entry is eligible for reuse (needsPass2 && hasUsages), so initial Pass 2
-// reproduces the old source-read/re-extract fallback semantics without
-// re-reading or re-extracting; safe-skip, zero-usage and cache-miss entries
-// keep the source-read/re-extract fallback.
+// pass1ResultCache is a bounded FIFO of Pass 1 file states. Lightweight
+// metadata entries are bounded by max (pass1CacheLimit = 100,000) so change
+// detection and the Pass 2 zero-usage/safe-skip fast paths cover a typical
+// corpus, while full payloads (content and extracted symbols) are separately
+// bounded by maxPayloads (pass1PayloadCacheLimit = 128) so a large project
+// cannot pin every file's payload in memory until Pass 2 drains. Evicting a
+// payload spills its raw extraction symbols, raw PHPDoc symbols and extraction
+// namespace state to a temporary file when the entry is eligible for reuse
+// (needsPass2 && hasUsages), so initial Pass 2 reproduces the old
+// source-read/re-extract fallback semantics without re-reading or
+// re-extracting; safe-skip, zero-usage and cache-miss entries keep the
+// source-read/re-extract fallback.
 type pass1ResultCache struct {
 	mu           sync.Mutex
 	entries      map[string]pass1CacheEntry
