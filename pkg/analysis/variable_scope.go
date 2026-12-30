@@ -38,13 +38,15 @@ func normalizedVariableName(n *treesitter.Node, content []byte) string {
 	if n == nil {
 		return ""
 	}
-	if n.Kind() == "by_ref" {
+	kindID := n.KindId()
+	if kindID == kindIDByRef {
 		if n.NamedChildCount() == 0 {
 			return ""
 		}
 		n = n.NamedChild(0)
+		kindID = n.KindId()
 	}
-	if n.Kind() != "variable_name" {
+	if kindID != kindIDVariableName {
 		return ""
 	}
 	return nodeText(n, content)
@@ -56,9 +58,10 @@ func closureUseClause(scope *treesitter.Node) *treesitter.Node {
 	if scope == nil {
 		return nil
 	}
-	for i := uint(0); i < scope.NamedChildCount(); i++ {
+	count := scope.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := scope.NamedChild(i)
-		if ch != nil && ch.Kind() == "anonymous_function_use_clause" {
+		if ch != nil && ch.KindId() == kindIDAnonymousFunctionUseClause {
 			return ch
 		}
 	}
@@ -73,7 +76,8 @@ func closureUseVariableNames(useClause *treesitter.Node, content []byte) []strin
 		return nil
 	}
 	var names []string
-	for i := uint(0); i < useClause.NamedChildCount(); i++ {
+	count := useClause.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		if name := normalizedVariableName(useClause.NamedChild(i), content); name != "" {
 			names = append(names, name)
 		}
@@ -97,9 +101,12 @@ func scopeIsStatic(scope *treesitter.Node) bool {
 	if scope == nil {
 		return false
 	}
-	for i := uint(0); i < scope.NamedChildCount(); i++ {
+	// `static` is an anonymous-only token in the PHP grammar, so a named child
+	// can only ever be declared static through a static_modifier node.
+	count := scope.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := scope.NamedChild(i)
-		if ch != nil && (ch.Kind() == "static_modifier" || ch.Kind() == "static") {
+		if ch != nil && ch.KindId() == kindIDStaticModifier {
 			return true
 		}
 	}
@@ -127,12 +134,13 @@ func thisBindingFor(scope *treesitter.Node, inClass bool) thisBinding {
 	if scope == nil {
 		return thisUnbound
 	}
+	kindID := scope.KindId()
 	switch {
 	case scopeIsStatic(scope):
 		return thisUnbound
-	case isClosureKind(scope.Kind()):
+	case isClosureKindID(kindID):
 		return thisInherited
-	case scope.Kind() == "method_declaration" && inClass:
+	case kindID == kindIDMethodDeclaration && inClass:
 		return thisFromClass
 	default:
 		return thisUnbound

@@ -7,46 +7,44 @@ func (r *localResolver) walk(n *treesitter.Node) {
 		return
 	}
 
-	if isScopeKind(n.Kind()) {
+	switch n.KindId() {
+	case kindIDFunctionDefinition, kindIDMethodDeclaration, kindIDAnonymousFunction, kindIDArrowFunction:
 		r.walkFunction(n)
 		return
-	}
-
-	switch n.Kind() {
-	case "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration":
+	case kindIDClassDeclaration, kindIDInterfaceDeclaration, kindIDTraitDeclaration, kindIDEnumDeclaration:
 		old := r.class
 		r.class = declaredClassName(n, r.doc, r.ns)
 		r.walkChildren(n)
 		r.class = old
 		return
-	case "anonymous_class":
+	case kindIDAnonymousClass:
 		r.walkAnonymousClass(n)
 		return
-	case "assignment_expression":
+	case kindIDAssignmentExpression:
 		r.walkAssignment(n, false)
 		return
-	case "augmented_assignment_expression":
+	case kindIDAugmentedAssignmentExpression:
 		r.walkAssignment(n, true)
 		return
-	case "if_statement":
+	case kindIDIfStatement:
 		r.walkIf(n)
 		return
-	case "while_statement", "for_statement", "do_statement", "foreach_statement":
+	case kindIDWhileStatement, kindIDForStatement, kindIDDoStatement, kindIDForeachStatement:
 		r.walkLoop(n)
 		return
-	case "switch_statement", "match_expression":
+	case kindIDSwitchStatement, kindIDMatchExpression:
 		r.walkSwitch(n)
 		return
-	case "try_statement":
+	case kindIDTryStatement:
 		r.walkTry(n)
 		return
-	case "member_call_expression", "nullsafe_member_call_expression":
+	case kindIDMemberCallExpression, kindIDNullsafeMemberCallExpression:
 		r.recordMethodCall(n)
-	case "member_access_expression", "nullsafe_member_access_expression":
+	case kindIDMemberAccessExpression, kindIDNullsafeMemberAccessExpression:
 		r.recordPropertyAccess(n)
-	case "scoped_call_expression":
+	case kindIDScopedCallExpression:
 		r.recordScopedCall(n)
-	case "scoped_property_access_expression":
+	case kindIDScopedPropertyAccessExpression:
 		r.recordScopedPropertyAccess(n)
 	}
 
@@ -54,13 +52,14 @@ func (r *localResolver) walk(n *treesitter.Node) {
 }
 
 func (r *localResolver) walkChildren(n *treesitter.Node) {
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		r.walk(n.NamedChild(i))
 	}
 }
 
 func declaredClassName(n *treesitter.Node, doc *Document, ns *NamespaceInfo) string {
-	nameNode := n.ChildByFieldName("name")
+	nameNode := childByFieldID(n, fieldIDName)
 	if nameNode == nil {
 		return ""
 	}
@@ -98,7 +97,7 @@ func classifyFunctionScope(n *treesitter.Node, doc *Document, ns *NamespaceInfo)
 		class:  enclosingNamedClass(n, doc, ns),
 		static: scopeIsStatic(n),
 	}
-	if n.Kind() == "function_definition" {
+	if n.KindId() == kindIDFunctionDefinition {
 		recovered, recoveredStatic := recoveredClassMethodModifiers(n)
 		if recovered && ctx.class != "" {
 			ctx.recovered = true
@@ -115,21 +114,25 @@ func classifyFunctionScope(n *treesitter.Node, doc *Document, ns *NamespaceInfo)
 // preceding ERROR node; mixed, non-modifier and empty ERROR shapes are
 // conservatively rejected so genuine nested functions are never promoted.
 func recoveredClassMethodModifiers(fn *treesitter.Node) (recovered, static bool) {
-	if fn == nil || fn.Kind() != "function_definition" {
+	if fn == nil || fn.KindId() != kindIDFunctionDefinition {
 		return false, false
 	}
 	prev := previousNamedSiblingNode(fn)
-	if prev == nil || prev.Kind() != "ERROR" || prev.NamedChildCount() == 0 {
+	if prev == nil || prev.KindId() != kindIDError {
 		return false, false
 	}
-	for i := uint(0); i < prev.NamedChildCount(); i++ {
+	count := prev.NamedChildCount()
+	if count == 0 {
+		return false, false
+	}
+	for i := uint(0); i < count; i++ {
 		ch := prev.NamedChild(i)
 		if ch == nil {
 			return false, false
 		}
-		switch ch.Kind() {
-		case "visibility_modifier", "abstract_modifier", "final_modifier":
-		case "static_modifier":
+		switch ch.KindId() {
+		case kindIDVisibilityModifier, kindIDAbstractModifier, kindIDFinalModifier:
+		case kindIDStaticModifier:
 			static = true
 		default:
 			return false, false
@@ -142,21 +145,7 @@ func previousNamedSiblingNode(n *treesitter.Node) *treesitter.Node {
 	if n == nil {
 		return nil
 	}
-	parent := n.Parent()
-	if parent == nil {
-		return nil
-	}
-	for i := uint(0); i < parent.NamedChildCount(); i++ {
-		ch := parent.NamedChild(i)
-		if ch == nil || ch.Id() != n.Id() {
-			continue
-		}
-		if i == 0 {
-			return nil
-		}
-		return parent.NamedChild(i - 1)
-	}
-	return nil
+	return n.PrevNamedSibling()
 }
 
 // enclosingNamedClass returns the nearest named class-like declaration that
@@ -169,13 +158,13 @@ func enclosingNamedClass(n *treesitter.Node, doc *Document, ns *NamespaceInfo) s
 	}
 	child := n
 	for parent := n.Parent(); parent != nil; parent = parent.Parent() {
-		switch parent.Kind() {
-		case "anonymous_class":
-			if child.Kind() == "declaration_list" {
+		switch parent.KindId() {
+		case kindIDAnonymousClass:
+			if child.KindId() == kindIDDeclarationList {
 				return ""
 			}
-		case "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration":
-			if nameNode := parent.ChildByFieldName("name"); nameNode != nil {
+		case kindIDClassDeclaration, kindIDInterfaceDeclaration, kindIDTraitDeclaration, kindIDEnumDeclaration:
+			if nameNode := childByFieldID(parent, fieldIDName); nameNode != nil {
 				if name := resolveDeclarationNameWithNamespace(nodeText(nameNode, doc.Content), ns, ""); name != "" {
 					return name
 				}
@@ -194,7 +183,7 @@ func scopeThisBinding(scope *treesitter.Node, ctx functionScopeContext) thisBind
 	if scope == nil {
 		return thisUnbound
 	}
-	if scope.Kind() == "function_definition" && ctx.recovered {
+	if scope.KindId() == kindIDFunctionDefinition && ctx.recovered {
 		if ctx.static {
 			return thisUnbound
 		}
@@ -210,7 +199,7 @@ func thisClassAtNode(node *treesitter.Node, doc *Document, ns *NamespaceInfo) st
 		return ""
 	}
 	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
-		if !isScopeKind(parent.Kind()) {
+		if !isScopeKindID(parent.KindId()) {
 			continue
 		}
 		ctx := classifyFunctionScope(parent, doc, ns)
@@ -234,17 +223,18 @@ func classScopeAtNode(node *treesitter.Node, doc *Document, ns *NamespaceInfo) s
 		return ""
 	}
 	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
-		if !isScopeKind(parent.Kind()) {
+		kindID := parent.KindId()
+		if !isScopeKindID(kindID) {
 			continue
 		}
-		if isClosureKind(parent.Kind()) {
+		if isClosureKindID(kindID) {
 			continue
 		}
 		ctx := classifyFunctionScope(parent, doc, ns)
-		switch parent.Kind() {
-		case "method_declaration":
+		switch kindID {
+		case kindIDMethodDeclaration:
 			return ctx.class
-		case "function_definition":
+		case kindIDFunctionDefinition:
 			if ctx.recovered {
 				return ctx.class
 			}
@@ -261,12 +251,13 @@ func classScopeAtNode(node *treesitter.Node, doc *Document, ns *NamespaceInfo) s
 // arguments are evaluated in the enclosing scope.
 func (r *localResolver) walkAnonymousClass(n *treesitter.Node) {
 	old := r.class
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := n.NamedChild(i)
 		if ch == nil {
 			continue
 		}
-		if ch.Kind() == "declaration_list" {
+		if ch.KindId() == kindIDDeclarationList {
 			r.class = ""
 		}
 		r.walk(ch)
@@ -277,8 +268,9 @@ func (r *localResolver) walkAnonymousClass(n *treesitter.Node) {
 func (r *localResolver) walkFunction(n *treesitter.Node) {
 	outerEnv := r.env
 	outerClass := r.class
+	kindID := n.KindId()
 	ctx := classifyFunctionScope(n, r.doc, r.ns)
-	if n.Kind() == "function_definition" {
+	if kindID == kindIDFunctionDefinition {
 		if ctx.recovered {
 			// A parser-recovered method stays in its enclosing class scope.
 			r.class = ctx.class
@@ -290,20 +282,21 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 	}
 
 	env := ScopeTypes{}
-	if n.Kind() == "arrow_function" {
+	if kindID == kindIDArrowFunction {
 		for k, v := range outerEnv {
 			env[k] = v
 		}
 	}
 
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	childCount := n.NamedChildCount()
+	for i := uint(0); i < childCount; i++ {
 		ch := n.NamedChild(i)
-		switch ch.Kind() {
-		case "anonymous_function_use_clause":
+		switch ch.KindId() {
+		case kindIDAnonymousFunctionUseClause:
 			for _, name := range closureUseVariableNames(ch, r.doc.Content) {
 				env[name] = outerEnv[name]
 			}
-		case "formal_parameters":
+		case kindIDFormalParameters:
 			r.bindParams(ch, env)
 		}
 	}
@@ -321,14 +314,14 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 	}
 
 	r.env = env
-	if n.Kind() == "arrow_function" {
-		if body := n.ChildByFieldName("body"); body != nil {
+	if kindID == kindIDArrowFunction {
+		if body := childByFieldID(n, fieldIDBody); body != nil {
 			r.walk(body)
 		}
 	} else {
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		for i := uint(0); i < childCount; i++ {
 			ch := n.NamedChild(i)
-			if ch.Kind() == "compound_statement" {
+			if ch.KindId() == kindIDCompoundStatement {
 				r.walk(ch)
 			}
 		}
@@ -338,23 +331,24 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 }
 
 func (r *localResolver) bindParams(params *treesitter.Node, env ScopeTypes) {
-	for i := uint(0); i < params.NamedChildCount(); i++ {
+	count := params.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		p := params.NamedChild(i)
-		switch p.Kind() {
-		case "simple_parameter", "property_promotion_parameter", "variadic_parameter":
+		switch p.KindId() {
+		case kindIDSimpleParameter, kindIDPropertyPromotionParameter, kindIDVariadicParameter:
 		default:
 			continue
 		}
-		name := normalizedVariableName(p.ChildByFieldName("name"), r.doc.Content)
+		name := normalizedVariableName(childByFieldID(p, fieldIDName), r.doc.Content)
 		if name == "" {
 			continue
 		}
 
 		var typ Type
-		if typeNode := p.ChildByFieldName("type"); typeNode != nil {
+		if typeNode := childByFieldID(p, fieldIDType); typeNode != nil {
 			typ = ParseTypeExpr(nodeText(typeNode, r.doc.Content), r.ns, r.class)
 		}
-		if defaultNode := p.ChildByFieldName("default_value"); defaultNode != nil {
+		if defaultNode := childByFieldID(p, fieldIDDefaultValue); defaultNode != nil {
 			if typ.IsUnknown() {
 				typ = r.exprType(defaultNode)
 			} else {
@@ -366,8 +360,8 @@ func (r *localResolver) bindParams(params *treesitter.Node, env ScopeTypes) {
 }
 
 func (r *localResolver) walkAssignment(n *treesitter.Node, augmented bool) {
-	left := n.ChildByFieldName("left")
-	right := n.ChildByFieldName("right")
+	left := childByFieldID(n, fieldIDLeft)
+	right := childByFieldID(n, fieldIDRight)
 
 	if right != nil {
 		r.walk(right)
@@ -378,7 +372,7 @@ func (r *localResolver) walkAssignment(n *treesitter.Node, augmented bool) {
 		value = r.exprType(right)
 	}
 
-	if left != nil && left.Kind() == "variable_name" {
+	if left != nil && left.KindId() == kindIDVariableName {
 		name := nodeText(left, r.doc.Content)
 		if augmented {
 			r.env[name] = unionTypes(r.env[name], value)
@@ -391,33 +385,34 @@ func (r *localResolver) walkAssignment(n *treesitter.Node, augmented bool) {
 }
 
 func (r *localResolver) walkIf(n *treesitter.Node) {
-	if cond := n.ChildByFieldName("condition"); cond != nil {
+	if cond := childByFieldID(n, fieldIDCondition); cond != nil {
 		r.walk(cond)
 	}
 
 	entry := cloneEnv(r.env)
 	merged := cloneEnv(entry)
 
-	if body := n.ChildByFieldName("body"); body != nil {
+	if body := childByFieldID(n, fieldIDBody); body != nil {
 		r.walk(body)
 	}
 	mergeEnvInto(merged, r.env)
 
 	// Every elseif/else branch starts from the pre-if environment: the
 	// preceding branches are alternatives, not predecessors.
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := n.NamedChild(i)
-		switch ch.Kind() {
-		case "else_if_clause":
+		switch ch.KindId() {
+		case kindIDElseIfClause:
 			r.env = cloneEnv(entry)
-			if cond := ch.ChildByFieldName("condition"); cond != nil {
+			if cond := childByFieldID(ch, fieldIDCondition); cond != nil {
 				r.walk(cond)
 			}
-			if body := ch.ChildByFieldName("body"); body != nil {
+			if body := childByFieldID(ch, fieldIDBody); body != nil {
 				r.walk(body)
 			}
 			mergeEnvInto(merged, r.env)
-		case "else_clause":
+		case kindIDElseClause:
 			r.env = cloneEnv(entry)
 			r.walk(ch)
 			mergeEnvInto(merged, r.env)
@@ -437,8 +432,9 @@ func mergeEnvInto(dst, src ScopeTypes) {
 func (r *localResolver) walkLoop(n *treesitter.Node) {
 	entry := cloneEnv(r.env)
 	body := loopBody(n)
+	kindID := n.KindId()
 
-	if n.Kind() == "do_statement" {
+	if kindID == kindIDDoStatement {
 		// A do-while executes its body before evaluating the condition.
 		if body != nil {
 			r.walk(body)
@@ -448,16 +444,18 @@ func (r *localResolver) walkLoop(n *treesitter.Node) {
 		return
 	}
 
-	if n.Kind() == "foreach_statement" {
+	if kindID == kindIDForeachStatement {
 		var collection *treesitter.Node
 		var keyNode, valueNode *treesitter.Node
 		seenAs := false
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			ch := n.NamedChild(i)
-			if (body != nil && ch.Id() == body.Id()) || ch.Kind() == "colon_block" {
+			chKindID := ch.KindId()
+			if (body != nil && ch.Id() == body.Id()) || chKindID == kindIDColonBlock {
 				continue
 			}
-			if ch.Kind() == "pair" {
+			if chKindID == kindIDPair {
 				seenAs = true
 				if ch.NamedChildCount() >= 2 {
 					keyNode = ch.NamedChild(0)
@@ -495,7 +493,7 @@ func (r *localResolver) walkLoop(n *treesitter.Node) {
 		return
 	}
 
-	if n.Kind() == "for_statement" {
+	if kindID == kindIDForStatement {
 		r.walkFor(n, entry)
 		return
 	}
@@ -515,9 +513,9 @@ func (r *localResolver) walkLoop(n *treesitter.Node) {
 // either straight after the condition (entry and header state) or after an
 // update, so post-loop flow merges the entry, update, and body results.
 func (r *localResolver) walkFor(n *treesitter.Node, entry ScopeTypes) {
-	initNode := n.ChildByFieldName("initialize")
-	condNode := n.ChildByFieldName("condition")
-	updateNode := n.ChildByFieldName("update")
+	initNode := childByFieldID(n, fieldIDInitialize)
+	condNode := childByFieldID(n, fieldIDCondition)
+	updateNode := childByFieldID(n, fieldIDUpdate)
 
 	if initNode != nil {
 		r.walk(initNode)
@@ -529,7 +527,8 @@ func (r *localResolver) walkFor(n *treesitter.Node, entry ScopeTypes) {
 	// Body statements are the named children outside the header. The
 	// alternative `for (...): ... endfor;` syntax repeats the body field, so
 	// walk every remaining child instead of only the first body node.
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := n.NamedChild(i)
 		if ch == nil {
 			continue
@@ -558,18 +557,20 @@ func (r *localResolver) walkFor(n *treesitter.Node, entry ScopeTypes) {
 // named child because the PHP grammar does not expose a body field for
 // foreach.
 func loopBody(n *treesitter.Node) *treesitter.Node {
-	if body := n.ChildByFieldName("body"); body != nil {
+	if body := childByFieldID(n, fieldIDBody); body != nil {
 		return body
 	}
-	if n.NamedChildCount() == 0 {
+	count := n.NamedChildCount()
+	if count == 0 {
 		return nil
 	}
-	return n.NamedChild(n.NamedChildCount() - 1)
+	return n.NamedChild(count - 1)
 }
 
 func (r *localResolver) walkChildrenExceptBody(n *treesitter.Node) {
 	body := loopBody(n)
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := n.NamedChild(i)
 		if body != nil && ch.Id() == body.Id() {
 			continue
@@ -581,27 +582,33 @@ func (r *localResolver) walkChildrenExceptBody(n *treesitter.Node) {
 func (r *localResolver) walkSwitch(n *treesitter.Node) {
 	entry := cloneEnv(r.env)
 
-	if cond := n.ChildByFieldName("condition"); cond != nil {
+	if cond := childByFieldID(n, fieldIDCondition); cond != nil {
 		r.walk(cond)
 	}
 
 	results := []ScopeTypes{}
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	// `match_arm` and `match_default` are not node kinds in the PHP grammar
+	// (IdForNodeKind returns 0 for both), so those historical cases could never
+	// match a node and are omitted from the numeric dispatch.
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := n.NamedChild(i)
-		switch ch.Kind() {
-		case "case_statement", "default_statement", "match_arm", "match_default",
-			"match_conditional_expression", "match_default_expression":
+		switch ch.KindId() {
+		case kindIDCaseStatement, kindIDDefaultStatement,
+			kindIDMatchConditionalExpression, kindIDMatchDefaultExpression:
 			r.env = cloneEnv(entry)
 			r.walk(ch)
 			results = append(results, r.env)
-		case "switch_block":
-			for j := uint(0); j < ch.NamedChildCount(); j++ {
+		case kindIDSwitchBlock:
+			armCount := ch.NamedChildCount()
+			for j := uint(0); j < armCount; j++ {
 				r.env = cloneEnv(entry)
 				r.walk(ch.NamedChild(j))
 				results = append(results, r.env)
 			}
-		case "match_block":
-			for j := uint(0); j < ch.NamedChildCount(); j++ {
+		case kindIDMatchBlock:
+			armCount := ch.NamedChildCount()
+			for j := uint(0); j < armCount; j++ {
 				arm := ch.NamedChild(j)
 				r.env = cloneEnv(entry)
 				r.walk(arm)
@@ -620,15 +627,18 @@ func (r *localResolver) walkTry(n *treesitter.Node) {
 	entry := cloneEnv(r.env)
 
 	results := []ScopeTypes{}
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := n.NamedChild(i)
-		switch ch.Kind() {
-		case "compound_statement", "catch_clause", "finally_clause":
+		chKindID := ch.KindId()
+		switch chKindID {
+		case kindIDCompoundStatement, kindIDCatchClause, kindIDFinallyClause:
 			r.env = cloneEnv(entry)
-			if ch.Kind() == "catch_clause" {
-				for j := uint(0); j < ch.NamedChildCount(); j++ {
+			if chKindID == kindIDCatchClause {
+				childCount := ch.NamedChildCount()
+				for j := uint(0); j < childCount; j++ {
 					cc := ch.NamedChild(j)
-					if cc.Kind() == "variable_name" {
+					if cc.KindId() == kindIDVariableName {
 						r.env[nodeText(cc, r.doc.Content)] = Type{}
 					}
 				}
@@ -651,15 +661,16 @@ func (r *localResolver) bindPattern(n *treesitter.Node, typ Type) {
 	if n == nil {
 		return
 	}
-	switch n.Kind() {
-	case "variable_name":
+	switch n.KindId() {
+	case kindIDVariableName:
 		r.env[nodeText(n, r.doc.Content)] = typ
-	case "by_ref":
+	case kindIDByRef:
 		if n.NamedChildCount() > 0 {
 			r.bindPattern(n.NamedChild(0), typ)
 		}
-	case "list_literal":
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+	case kindIDListLiteral:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			r.bindPattern(n.NamedChild(i), Type{})
 		}
 	}

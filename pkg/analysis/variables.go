@@ -74,11 +74,12 @@ func nodeTextBytes(n *treesitter.Node, content []byte) string {
 }
 
 func scopeDeclaresParameter(scope *treesitter.Node, name string, content []byte) bool {
-	params := scope.ChildByFieldName("parameters")
+	params := childByFieldID(scope, fieldIDParameters)
 	if params == nil {
-		for i := uint(0); i < scope.NamedChildCount(); i++ {
+		count := scope.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			ch := scope.NamedChild(i)
-			if ch != nil && ch.Kind() == "formal_parameters" {
+			if ch != nil && ch.KindId() == kindIDFormalParameters {
 				params = ch
 				break
 			}
@@ -91,7 +92,8 @@ func scopeDeclaresParameter(scope *treesitter.Node, name string, content []byte)
 }
 
 func parameterNameMatches(params *treesitter.Node, name string, content []byte) bool {
-	for i := uint(0); i < params.NamedChildCount(); i++ {
+	count := params.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		param := params.NamedChild(i)
 		if param == nil {
 			continue
@@ -101,10 +103,11 @@ func parameterNameMatches(params *treesitter.Node, name string, content []byte) 
 			if n == nil {
 				return false
 			}
-			if n.Kind() == "variable_name" {
+			if n.KindId() == kindIDVariableName {
 				return strings.TrimPrefix(nodeTextBytes(n, content), "$") == name
 			}
-			for j := uint(0); j < n.NamedChildCount(); j++ {
+			childCount := n.NamedChildCount()
+			for j := uint(0); j < childCount; j++ {
 				if walk(n.NamedChild(j)) {
 					return true
 				}
@@ -140,14 +143,14 @@ func isPropertyDeclarationVariable(n *treesitter.Node) bool {
 		return false
 	}
 	parent := n.Parent()
-	for parent != nil && parent.Kind() == "by_ref" {
+	for parent != nil && parent.KindId() == kindIDByRef {
 		parent = parent.Parent()
 	}
 	if parent == nil {
 		return false
 	}
-	switch parent.Kind() {
-	case "property_element", "property_promotion_parameter":
+	switch parent.KindId() {
+	case kindIDPropertyElement, kindIDPropertyPromotionParameter:
 		return true
 	}
 	return false
@@ -171,10 +174,11 @@ func variablePathAt(doc *Document, offset int) ([]*treesitter.Node, *treesitter.
 			return false
 		}
 		path = append(path, n)
-		if n.NamedChildCount() == 0 {
+		count := n.NamedChildCount()
+		if count == 0 {
 			return true
 		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		for i := uint(0); i < count; i++ {
 			ch := n.NamedChild(i)
 			if ch != nil && off >= ch.StartByte() && off <= ch.EndByte() {
 				if findPath(ch) {
@@ -188,7 +192,7 @@ func variablePathAt(doc *Document, offset int) ([]*treesitter.Node, *treesitter.
 	findPath(root)
 
 	for idx := len(path) - 1; idx >= 0; idx-- {
-		if path[idx].Kind() == "variable_name" {
+		if path[idx].KindId() == kindIDVariableName {
 			if isPropertyDeclarationVariable(path[idx]) {
 				return path, nil, ErrNoVariableAtPosition
 			}
@@ -226,7 +230,7 @@ func CollectVariableRenameEdits(doc *Document, offset int, newName string) ([]Ra
 	// Enclosing function-like scopes, outermost to innermost.
 	var scopes []*treesitter.Node
 	for _, node := range path {
-		if isScopeKind(node.Kind()) {
+		if isScopeKindID(node.KindId()) {
 			scopes = append(scopes, node)
 		}
 	}
@@ -257,14 +261,15 @@ func CollectVariableRenameEdits(doc *Document, offset int, newName string) ([]Ra
 			return
 		}
 		if !isRoot {
-			if isNamedScopeKind(n.Kind()) {
+			kindID := n.KindId()
+			if isNamedScopeKindID(kindID) {
 				return
 			}
-			if isClosureKind(n.Kind()) && !closureCaptures(n, oldName, doc.Content) {
+			if isClosureKindID(kindID) && !closureCaptures(n, oldName, doc.Content) {
 				return
 			}
 		}
-		if n.Kind() == "variable_name" {
+		if n.KindId() == kindIDVariableName {
 			if strings.TrimPrefix(nodeTextBytes(n, doc.Content), "$") == oldName {
 				edits = append(edits, RangeEdit{
 					Start: int(n.StartByte()),
@@ -273,7 +278,8 @@ func CollectVariableRenameEdits(doc *Document, offset int, newName string) ([]Ra
 				})
 			}
 		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			walk(n.NamedChild(i), false)
 		}
 	}
@@ -293,10 +299,10 @@ func closureCaptures(scope *treesitter.Node, name string, content []byte) bool {
 	if scope == nil || scopeDeclaresParameter(scope, name, content) {
 		return false
 	}
-	switch scope.Kind() {
-	case "anonymous_function":
+	switch scope.KindId() {
+	case kindIDAnonymousFunction:
 		return closureUseContains(scope, name, content)
-	case "arrow_function":
+	case kindIDArrowFunction:
 		return true
 	default:
 		return false

@@ -11,19 +11,20 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 		return Type{}
 	}
 
-	switch n.Kind() {
-	case "variable_name":
+	switch n.KindId() {
+	case kindIDVariableName:
 		return r.env[nodeText(n, r.doc.Content)]
-	case "parenthesized_expression":
+	case kindIDParenthesizedExpression:
 		if n.NamedChildCount() == 1 {
 			return r.exprType(n.NamedChild(0))
 		}
 		return Type{}
-	case "object_creation_expression":
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+	case kindIDObjectCreationExpression:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			ch := n.NamedChild(i)
-			switch ch.Kind() {
-			case "name", "qualified_name", "relative_name", "relative_scope":
+			switch ch.KindId() {
+			case kindIDName, kindIDQualifiedName, kindIDRelativeName, kindIDRelativeScope:
 				class := r.objectCreationClassName(ch)
 				if class == "" {
 					return Type{}
@@ -41,9 +42,9 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 				bindings := bindCallTemplates(constructorTemplates, r.paramTypesOf(class+"::__construct"), args)
 				bindings = fillTemplateFallbacks(bindings, ctorTemplates, classTemplates)
 				return r.genericClassType(class, bindings)
-			case "anonymous_class":
+			case kindIDAnonymousClass:
 				return Type{}
-			case "variable_name":
+			case kindIDVariableName:
 				if target, ok := classStringTarget(r.exprType(ch)); ok {
 					r.recordDep(normalizeLookupSymbol(target))
 					return namedClassType(normalizeLookupSymbol(target))
@@ -51,27 +52,27 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 			}
 		}
 		return Type{}
-	case "member_call_expression", "nullsafe_member_call_expression":
+	case kindIDMemberCallExpression, kindIDNullsafeMemberCallExpression:
 		return r.memberCallType(n)
-	case "subscript_expression":
+	case kindIDSubscriptExpression:
 		if n.NamedChildCount() == 0 {
 			return Type{}
 		}
 		return r.elementType(r.exprType(n.NamedChild(0)))
-	case "member_access_expression", "nullsafe_member_access_expression":
+	case kindIDMemberAccessExpression, kindIDNullsafeMemberAccessExpression:
 		return r.memberAccessType(n)
-	case "scoped_call_expression":
+	case kindIDScopedCallExpression:
 		return r.scopedCallType(n)
-	case "scoped_property_access_expression":
+	case kindIDScopedPropertyAccessExpression:
 		return r.scopedPropertyType(n)
-	case "arrow_function", "anonymous_function":
+	case kindIDArrowFunction, kindIDAnonymousFunction:
 		return r.functionLiteralType(n)
-	case "function_call_expression":
-		nameNode := n.ChildByFieldName("function")
+	case kindIDFunctionCallExpression:
+		nameNode := childByFieldID(n, fieldIDFunction)
 		if nameNode == nil {
 			return Type{}
 		}
-		if nameNode.Kind() == "variable_name" {
+		if nameNode.KindId() == kindIDVariableName {
 			if ret, ok := callableReturnType(r.exprType(nameNode)); ok {
 				return ret
 			}
@@ -94,58 +95,61 @@ func (r *localResolver) exprType(n *treesitter.Node) Type {
 			}
 		}
 		return Type{}
-	case "clone_expression":
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+	case kindIDCloneExpression:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			if ch := n.NamedChild(i); ch.Kind() != "clone" {
 				return r.exprType(ch)
 			}
 		}
 		return Type{}
-	case "conditional_expression":
-		body := n.ChildByFieldName("body")
+	case kindIDConditionalExpression:
+		body := childByFieldID(n, fieldIDBody)
 		if body == nil {
-			body = n.ChildByFieldName("consequence")
+			body = childByFieldID(n, fieldIDConsequence)
 		}
-		return unionTypes(r.exprType(body), r.exprType(n.ChildByFieldName("alternative")))
-	case "match_expression":
+		return unionTypes(r.exprType(body), r.exprType(childByFieldID(n, fieldIDAlternative)))
+	case kindIDMatchExpression:
 		var out Type
 		var collect func(n *treesitter.Node)
 		collect = func(n *treesitter.Node) {
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				ch := n.NamedChild(i)
-				switch ch.Kind() {
-				case "match_conditional_expression", "match_default_expression":
-					if body := ch.ChildByFieldName("return_expression"); body != nil {
+				switch ch.KindId() {
+				case kindIDMatchConditionalExpression, kindIDMatchDefaultExpression:
+					if body := childByFieldID(ch, fieldIDReturnExpression); body != nil {
 						out = unionTypes(out, r.exprType(body))
 					}
-				case "match_block":
+				case kindIDMatchBlock:
 					collect(ch)
 				}
 			}
 		}
 		collect(n)
 		return out
-	case "assignment_expression":
-		return r.exprType(n.ChildByFieldName("right"))
-	case "class_constant_access_expression":
+	case kindIDAssignmentExpression:
+		return r.exprType(childByFieldID(n, fieldIDRight))
+	case kindIDClassConstantAccessExpression:
 		// Named children are the scope and the constant. The scope can be a
 		// class name, a relative scope (self/static/parent) or an expression
 		// such as $obj.
 		scope := n.NamedChild(0)
 		isClassConstant := false
-		for i := uint(1); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(1); i < count; i++ {
 			if ch := n.NamedChild(i); ch != nil && strings.EqualFold(nodeText(ch, r.doc.Content), "class") {
 				isClassConstant = true
 			}
 		}
 		var classes []string
 		if scope != nil {
-			switch scope.Kind() {
-			case "name", "qualified_name", "relative_name", "relative_scope":
+			switch scope.KindId() {
+			case kindIDName, kindIDQualifiedName, kindIDRelativeName, kindIDRelativeScope:
 				if class := r.scopeClassName(scope); class != "" {
 					classes = append(classes, class)
 				}
-			case "variable_name":
+			case kindIDVariableName:
 				typ := r.exprType(scope)
 				if target, ok := classStringTarget(typ); ok {
 					classes = append(classes, normalizeLookupSymbol(target))
@@ -496,7 +500,7 @@ func (r *localResolver) objectCreationClassName(n *treesitter.Node) string {
 	if class, ok := r.relativeScopeClassName(raw); ok {
 		return normalizeLookupSymbol(class)
 	}
-	if n.Kind() == "relative_scope" {
+	if n.KindId() == kindIDRelativeScope {
 		return ""
 	}
 	return r.resolveClassNameRef(raw)
@@ -507,7 +511,7 @@ func (r *localResolver) scopeClassName(n *treesitter.Node) string {
 	if class, ok := r.relativeScopeClassName(raw); ok {
 		return normalizeLookupSymbol(class)
 	}
-	if n.Kind() == "relative_scope" {
+	if n.KindId() == kindIDRelativeScope {
 		return ""
 	}
 	return r.resolveClassNameRef(raw)
@@ -518,19 +522,21 @@ func (r *localResolver) scopeClassName(n *treesitter.Node) string {
 func (r *localResolver) functionLiteralType(n *treesitter.Node) Type {
 	oldEnv := r.env
 	env := cloneEnv(oldEnv)
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	childCount := n.NamedChildCount()
+	for i := uint(0); i < childCount; i++ {
 		params := n.NamedChild(i)
-		if params == nil || params.Kind() != "formal_parameters" {
+		if params == nil || params.KindId() != kindIDFormalParameters {
 			continue
 		}
-		for j := uint(0); j < params.NamedChildCount(); j++ {
+		paramCount := params.NamedChildCount()
+		for j := uint(0); j < paramCount; j++ {
 			p := params.NamedChild(j)
 			if p == nil {
 				continue
 			}
-			switch p.Kind() {
-			case "simple_parameter", "variadic_parameter":
-				if name := normalizedVariableName(p.ChildByFieldName("name"), r.doc.Content); name != "" {
+			switch p.KindId() {
+			case kindIDSimpleParameter, kindIDVariadicParameter:
+				if name := normalizedVariableName(childByFieldID(p, fieldIDName), r.doc.Content); name != "" {
 					delete(env, name)
 				}
 			}
@@ -540,17 +546,17 @@ func (r *localResolver) functionLiteralType(n *treesitter.Node) Type {
 	defer func() { r.env = oldEnv }()
 
 	var ret Type
-	switch n.Kind() {
-	case "arrow_function":
-		if body := n.ChildByFieldName("body"); body != nil {
+	switch n.KindId() {
+	case kindIDArrowFunction:
+		if body := childByFieldID(n, fieldIDBody); body != nil {
 			ret = r.exprType(body)
 		}
-	case "anonymous_function":
-		var body *treesitter.Node
-		body = n.ChildByFieldName("body")
+	case kindIDAnonymousFunction:
+		body := childByFieldID(n, fieldIDBody)
 		if body == nil {
-			for i := uint(0); i < n.NamedChildCount(); i++ {
-				if ch := n.NamedChild(i); ch != nil && ch.Kind() == "compound_statement" {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
+				if ch := n.NamedChild(i); ch != nil && ch.KindId() == kindIDCompoundStatement {
 					body = ch
 					break
 				}
@@ -562,18 +568,20 @@ func (r *localResolver) functionLiteralType(n *treesitter.Node) Type {
 				if cur == nil {
 					return
 				}
-				switch cur.Kind() {
-				case "arrow_function", "anonymous_function", "function_definition", "method_declaration", "class_declaration":
+				switch cur.KindId() {
+				case kindIDArrowFunction, kindIDAnonymousFunction, kindIDFunctionDefinition, kindIDMethodDeclaration, kindIDClassDeclaration:
 					return
-				case "return_statement":
-					for i := uint(0); i < cur.NamedChildCount(); i++ {
+				case kindIDReturnStatement:
+					count := cur.NamedChildCount()
+					for i := uint(0); i < count; i++ {
 						if ch := cur.NamedChild(i); ch != nil {
 							ret = unionTypes(ret, r.exprType(ch))
 						}
 					}
 					return
 				}
-				for i := uint(0); i < cur.NamedChildCount(); i++ {
+				count := cur.NamedChildCount()
+				for i := uint(0); i < count; i++ {
 					collect(cur.NamedChild(i))
 				}
 			}

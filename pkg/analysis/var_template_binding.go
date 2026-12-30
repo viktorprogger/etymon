@@ -117,23 +117,25 @@ func (r *localResolver) callArguments(argsNode *treesitter.Node) []callArg {
 		return nil
 	}
 	var out []callArg
-	for i := uint(0); i < argsNode.NamedChildCount(); i++ {
+	argCount := argsNode.NamedChildCount()
+	for i := uint(0); i < argCount; i++ {
 		arg := argsNode.NamedChild(i)
-		if arg == nil || arg.Kind() != "argument" {
+		if arg == nil || arg.KindId() != kindIDArgument {
 			continue
 		}
 		item := callArg{}
 		var expr *treesitter.Node
-		for j := uint(0); j < arg.NamedChildCount(); j++ {
+		childCount := arg.NamedChildCount()
+		for j := uint(0); j < childCount; j++ {
 			ch := arg.NamedChild(j)
 			if ch == nil {
 				continue
 			}
-			if ch.Kind() == "variadic_unpacking" {
+			if ch.KindId() == kindIDVariadicUnpacking {
 				item.Unpack = true
 				continue
 			}
-			if ch.Kind() == "name" && item.Name == "" && j == 0 && arg.NamedChildCount() > 1 {
+			if ch.KindId() == kindIDName && item.Name == "" && j == 0 && childCount > 1 {
 				item.Name = strings.TrimPrefix(nodeText(ch, r.doc.Content), "$")
 				continue
 			}
@@ -155,11 +157,12 @@ func argumentsNode(n *treesitter.Node) *treesitter.Node {
 	if n == nil {
 		return nil
 	}
-	if args := n.ChildByFieldName("arguments"); args != nil {
+	if args := childByFieldID(n, fieldIDArguments); args != nil {
 		return args
 	}
-	for i := uint(0); i < n.NamedChildCount(); i++ {
-		if ch := n.NamedChild(i); ch != nil && ch.Kind() == "arguments" {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
+		if ch := n.NamedChild(i); ch != nil && ch.KindId() == kindIDArguments {
 			return ch
 		}
 	}

@@ -881,19 +881,20 @@ func scanNamespaceInfoFromDoc(doc *Document) *NamespaceInfo {
 			return
 		}
 
-		switch n.Kind() {
-		case "namespace_definition":
+		switch n.KindId() {
+		case kindIDNamespaceDefinition:
 			if info.Namespace == "" {
-				nameNode := n.ChildByFieldName("name")
+				nameNode := childByFieldID(n, fieldIDName)
 				if nameNode != nil {
 					info.Namespace = canonicalNamespaceText(nodeText(nameNode, doc.Content))
 				}
 			}
-		case "namespace_use_declaration":
+		case kindIDNamespaceUseDeclaration:
 			extractUseAliasesFromUseDeclaration(n, doc.Content, info.Aliases, info.ClassAliases, info.FunctionAliases, info.ConstAliases, info.explicitFunctionAliases)
 		}
 
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			child := n.NamedChild(i)
 			walk(child)
 		}
@@ -939,7 +940,8 @@ func useClauseHasAsToken(clause *treesitter.Node) bool {
 	if clause == nil {
 		return false
 	}
-	for i := uint(0); i < clause.ChildCount(); i++ {
+	count := clause.ChildCount()
+	for i := uint(0); i < count; i++ {
 		c := clause.Child(i)
 		if c != nil && c.Kind() == "as" {
 			return true
@@ -955,15 +957,16 @@ func useDeclarationGroupBase(useDecl *treesitter.Node, content []byte) (string, 
 	if useDecl == nil {
 		return "", false
 	}
-	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
+	count := useDecl.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		c := useDecl.NamedChild(i)
 		if c == nil {
 			continue
 		}
-		switch c.Kind() {
-		case "namespace_use_group":
+		switch c.KindId() {
+		case kindIDNamespaceUseGroup:
 			return "", false
-		case "qualified_name", "namespace_name":
+		case kindIDQualifiedName, kindIDNamespaceName:
 			if c.HasError() {
 				return "", false
 			}
@@ -981,7 +984,7 @@ func useDeclarationGroupBase(useDecl *treesitter.Node, content []byte) (string, 
 // target, implicit/explicit alias and effective import kind. Malformed clauses
 // report ok=false instead of producing guessed bindings.
 func parseUseClause(clause, useDecl, group *treesitter.Node, content []byte) (parsedUseClause, bool) {
-	if clause == nil || clause.Kind() != "namespace_use_clause" || clause.HasError() {
+	if clause == nil || clause.KindId() != kindIDNamespaceUseClause || clause.HasError() {
 		return parsedUseClause{}, false
 	}
 	nameNode := useClauseImportedNameNode(clause)
@@ -1076,23 +1079,25 @@ func extractUseAliasesFromUseDeclaration(useDecl *treesitter.Node, content []byt
 	if useDecl == nil || useDecl.HasError() {
 		return
 	}
-	for i := uint(0); i < useDecl.NamedChildCount(); i++ {
+	count := useDecl.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		child := useDecl.NamedChild(i)
 		if child == nil {
 			continue
 		}
-		switch child.Kind() {
-		case "namespace_use_clause":
+		switch child.KindId() {
+		case kindIDNamespaceUseClause:
 			if parsed, ok := parseUseClause(child, useDecl, nil, content); ok {
 				applyUseAlias(parsed, out, classOut, functionOut, constOut, explicitFunctionOut)
 			}
-		case "namespace_use_group":
+		case kindIDNamespaceUseGroup:
 			if child.HasError() {
 				continue
 			}
-			for j := uint(0); j < child.NamedChildCount(); j++ {
+			groupCount := child.NamedChildCount()
+			for j := uint(0); j < groupCount; j++ {
 				clause := child.NamedChild(j)
-				if clause == nil || clause.Kind() != "namespace_use_clause" {
+				if clause == nil || clause.KindId() != kindIDNamespaceUseClause {
 					continue
 				}
 				if parsed, ok := parseUseClause(clause, useDecl, child, content); ok {
@@ -1109,7 +1114,7 @@ func useDeclarationImportType(n *treesitter.Node, content []byte) string {
 	if n == nil {
 		return ""
 	}
-	typeNode := n.ChildByFieldName("type")
+	typeNode := childByFieldID(n, fieldIDType)
 	if typeNode == nil {
 		return ""
 	}
@@ -1127,16 +1132,17 @@ func useClauseImportedNameNode(clause *treesitter.Node) *treesitter.Node {
 	if clause == nil {
 		return nil
 	}
-	if nameNode := clause.ChildByFieldName("name"); nameNode != nil {
+	if nameNode := childByFieldID(clause, fieldIDName); nameNode != nil {
 		return nameNode
 	}
-	for i := uint(0); i < clause.NamedChildCount(); i++ {
+	count := clause.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		c := clause.NamedChild(i)
 		if c == nil {
 			continue
 		}
-		switch c.Kind() {
-		case "qualified_name", "namespace_name", "name":
+		switch c.KindId() {
+		case kindIDQualifiedName, kindIDNamespaceName, kindIDName:
 			return c
 		}
 	}
@@ -1148,12 +1154,13 @@ func useClauseAliasNode(clause, imported *treesitter.Node) *treesitter.Node {
 	if clause == nil {
 		return nil
 	}
-	if aliasNode := clause.ChildByFieldName("alias"); aliasNode != nil {
+	if aliasNode := childByFieldID(clause, fieldIDAlias); aliasNode != nil {
 		return aliasNode
 	}
-	for i := uint(0); i < clause.NamedChildCount(); i++ {
+	count := clause.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		c := clause.NamedChild(i)
-		if c == nil || c.Kind() != "name" {
+		if c == nil || c.KindId() != kindIDName {
 			continue
 		}
 		if imported != nil && c.Id() == imported.Id() {
@@ -1180,26 +1187,27 @@ func useClauseEffectiveImportType(clause *treesitter.Node, content []byte) strin
 	if parent == nil {
 		return ""
 	}
-	switch parent.Kind() {
-	case "namespace_use_group":
+	switch parent.KindId() {
+	case kindIDNamespaceUseGroup:
 		for p := parent.Parent(); p != nil; p = p.Parent() {
-			switch p.Kind() {
-			case "namespace_use_group":
+			switch p.KindId() {
+			case kindIDNamespaceUseGroup:
 				continue
-			case "namespace_use_declaration":
+			case kindIDNamespaceUseDeclaration:
 				return useDeclarationImportType(p, content)
 			default:
 				return ""
 			}
 		}
 		return ""
-	case "namespace_use_declaration":
+	case kindIDNamespaceUseDeclaration:
 		if t := useDeclarationImportType(parent, content); t != "" {
 			return t
 		}
-		for i := uint(0); i < parent.NamedChildCount(); i++ {
+		count := parent.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			c := parent.NamedChild(i)
-			if c != nil && c.Kind() == "namespace_use_clause" {
+			if c != nil && c.KindId() == kindIDNamespaceUseClause {
 				return useDeclarationImportType(c, content)
 			}
 		}
@@ -1216,19 +1224,20 @@ func functionImportGroupBase(clause *treesitter.Node, content []byte) string {
 		return ""
 	}
 	for p := clause.Parent(); p != nil; p = p.Parent() {
-		switch p.Kind() {
-		case "namespace_use_group":
-			baseNode := p.ChildByFieldName("prefix")
+		switch p.KindId() {
+		case kindIDNamespaceUseGroup:
+			baseNode := childByFieldID(p, fieldIDPrefix)
 			if baseNode == nil {
-				baseNode = p.ChildByFieldName("name")
+				baseNode = childByFieldID(p, fieldIDName)
 			}
 			if baseNode == nil {
-				for i := uint(0); i < p.NamedChildCount(); i++ {
+				count := p.NamedChildCount()
+				for i := uint(0); i < count; i++ {
 					c := p.NamedChild(i)
 					if c == nil {
 						continue
 					}
-					if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+					if c.KindId() == kindIDQualifiedName || c.KindId() == kindIDNamespaceName {
 						baseNode = c
 						break
 					}
@@ -1239,13 +1248,14 @@ func functionImportGroupBase(clause *treesitter.Node, content []byte) string {
 					return base
 				}
 			}
-		case "namespace_use_declaration":
-			for i := uint(0); i < p.NamedChildCount(); i++ {
+		case kindIDNamespaceUseDeclaration:
+			count := p.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				c := p.NamedChild(i)
 				if c == nil {
 					continue
 				}
-				if c.Kind() == "qualified_name" || c.Kind() == "namespace_name" {
+				if c.KindId() == kindIDQualifiedName || c.KindId() == kindIDNamespaceName {
 					return canonicalNamespaceText(nodeText(c, content))
 				}
 			}
@@ -1320,13 +1330,14 @@ func extractFirstClassLikeNameFromDoc(doc *Document) string {
 		if n == nil || found != "" {
 			return
 		}
-		switch n.Kind() {
-		case "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration":
-			nameNode := n.ChildByFieldName("name")
+		switch n.KindId() {
+		case kindIDClassDeclaration, kindIDInterfaceDeclaration, kindIDTraitDeclaration, kindIDEnumDeclaration:
+			nameNode := childByFieldID(n, fieldIDName)
 			found = strings.TrimSpace(nodeText(nameNode, doc.Content))
 			return
 		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			walk(n.NamedChild(i))
 			if found != "" {
 				return
@@ -1546,13 +1557,14 @@ func scanPhpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext 
 		if n == nil {
 			return
 		}
-		switch n.Kind() {
-		case "namespace_definition":
+		switch n.KindId() {
+		case kindIDNamespaceDefinition:
 			defs = append(defs, *n)
-		case "namespace_use_declaration":
+		case kindIDNamespaceUseDeclaration:
 			uses = append(uses, *n)
 		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			walk(n.NamedChild(i))
 		}
 	}
@@ -1631,7 +1643,7 @@ func (index *namespaceScopeIndex) atNode(n *treesitter.Node) *NamespaceInfo {
 		}
 		return newEmptyNamespaceInfo()
 	}
-	return index.atOffset(int(n.Range().StartByte)) //nolint:gosec // tree-sitter positions are non-negative
+	return index.atOffset(int(n.StartByte())) //nolint:gosec // tree-sitter positions are non-negative
 }
 
 // buildNamespaceScopes builds per-block namespace/alias scopes for braced
@@ -1657,9 +1669,8 @@ func buildNamespaceScopes(defNodes, useNodes []treesitter.Node, content []byte) 
 	recs := make([]defRange, 0, len(defNodes))
 	for i := range defNodes {
 		n := &defNodes[i]
-		r := n.Range()
-		start := int(r.StartByte) //nolint:gosec // tree-sitter positions are non-negative
-		end := int(r.EndByte)     //nolint:gosec // tree-sitter positions are non-negative
+		start := int(n.StartByte()) //nolint:gosec // tree-sitter positions are non-negative
+		end := int(n.EndByte())     //nolint:gosec // tree-sitter positions are non-negative
 		if start < 0 {
 			start = 0
 		}
@@ -1670,14 +1681,14 @@ func buildNamespaceScopes(defNodes, useNodes []treesitter.Node, content []byte) 
 			end = start
 		}
 		name := ""
-		if nameNode := n.ChildByFieldName("name"); nameNode != nil {
+		if nameNode := childByFieldID(n, fieldIDName); nameNode != nil {
 			name = canonicalNamespaceText(nodeText(nameNode, content))
 		}
 		recs = append(recs, defRange{
 			start:  start,
 			end:    end,
 			name:   name,
-			braced: n.ChildByFieldName("body") != nil,
+			braced: childByFieldID(n, fieldIDBody) != nil,
 		})
 	}
 	sort.SliceStable(recs, func(i, j int) bool {
@@ -2011,9 +2022,8 @@ func nodeText(node *treesitter.Node, content []byte) string {
 		return ""
 	}
 
-	r := node.Range()
-	start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
-	end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
+	start := int(node.StartByte()) //nolint:gosec // tree-sitter node positions are non-negative
+	end := int(node.EndByte())     //nolint:gosec // tree-sitter node positions are non-negative
 	if start < 0 {
 		start = 0
 	}
@@ -2260,8 +2270,8 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 			if n == nil {
 				return
 			}
-			if n.Kind() == "function_call_expression" {
-				if fn := n.ChildByFieldName("function"); fn != nil && fn.Kind() == "relative_name" && !usageSpanCovered(usageSpans, int(fn.Range().StartByte), int(fn.Range().EndByte)) {
+			if n.KindId() == kindIDFunctionCallExpression {
+				if fn := childByFieldID(n, fieldIDFunction); fn != nil && fn.KindId() == kindIDRelativeName && !usageSpanCovered(usageSpans, int(fn.StartByte()), int(fn.EndByte())) {
 					scopeInfo := scopes.atNode(fn)
 					if s := createSymbolFromCapture("usage", treesitter.QueryCapture{Node: *fn}, doc, scopeInfo, scopeInfo.Namespace, useIndex, useErrorFallback); s != nil {
 						symbols = append(symbols, *s)
@@ -2269,7 +2279,8 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 					}
 				}
 			}
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				recoverCalls(n.NamedChild(i))
 			}
 		}
@@ -2316,7 +2327,7 @@ func namespaceInfoFromControls(namespaceDefs, namespaceUses []treesitter.Node, c
 		if info.Namespace != "" {
 			break
 		}
-		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		nameNode := childByFieldID(&namespaceDefs[i], fieldIDName)
 		if nameNode != nil {
 			info.Namespace = canonicalNamespaceText(nodeText(nameNode, content))
 		}
@@ -2341,10 +2352,11 @@ func extractTraitUseSymbolsFromDeclaration(n *treesitter.Node, doc *Document, ns
 		return nil, nil
 	}
 	brace := traitAdaptationBraceOffset(*n, doc.Content)
-	for i := uint(0); i < n.NamedChildCount(); i++ {
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		ch := n.NamedChild(i)
-		switch ch.Kind() {
-		case "name", "qualified_name", "namespace_name":
+		switch ch.KindId() {
+		case kindIDName, kindIDQualifiedName, kindIDNamespaceName:
 			// In ERROR-recovered multi-trait `insteadof` clauses tree-sitter
 			// flattens excluded trait names into direct use_declaration
 			// children after the adaptation block opened. They are not trait
@@ -2377,9 +2389,8 @@ func extractTraitUseSymbolsFromDeclaration(n *treesitter.Node, doc *Document, ns
 // traitAdaptationBraceOffset returns the absolute byte offset of the `{`
 // opening a trait adaptation block in useDecl, or -1 when there is none.
 func traitAdaptationBraceOffset(useDecl treesitter.Node, content []byte) int {
-	r := useDecl.Range()
-	start := int(r.StartByte) //nolint:gosec // tree-sitter node positions are non-negative
-	end := int(r.EndByte)     //nolint:gosec // tree-sitter node positions are non-negative
+	start := int(useDecl.StartByte()) //nolint:gosec // tree-sitter node positions are non-negative
+	end := int(useDecl.EndByte())     //nolint:gosec // tree-sitter node positions are non-negative
 	if start < 0 {
 		start = 0
 	}
@@ -2664,8 +2675,7 @@ func extractTraitAdaptations(useDecl *treesitter.Node, className string, doc *Do
 	}
 	end := findTraitAdaptationBlockEnd(doc.Content, brace)
 	if end < 0 {
-		r := useDecl.Range()
-		end = int(r.EndByte) //nolint:gosec // tree-sitter node positions are non-negative
+		end = int(useDecl.EndByte()) //nolint:gosec // tree-sitter node positions are non-negative
 		if end > len(doc.Content) {
 			end = len(doc.Content)
 		}
@@ -3171,17 +3181,17 @@ func createSymbolFromCapture(captureName string, c treesitter.QueryCapture, doc 
 	}
 	switch symbol.Kind {
 	case SymbolKindClass, SymbolKindInterface, SymbolKindTrait, SymbolKindEnum:
-		if decl := enclosingDeclaration(&c.Node, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); decl != nil {
+		if decl := enclosingClassLikeDeclaration(&c.Node); decl != nil {
 			comment := precedingDocComment(decl, doc)
 			symbol.TemplateParams = ExtractTemplateParams(comment)
 			symbol.TemplateArgs = ExtractTemplateArgs(comment, nsInfo, symbol.Name)
 		}
 	case SymbolKindFunction:
-		if decl := enclosingDeclaration(&c.Node, "function_definition"); decl != nil {
+		if decl := enclosingAncestorByKindID(&c.Node, kindIDFunctionDefinition); decl != nil {
 			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
 		}
 	case SymbolKindMethod:
-		if decl := enclosingDeclaration(&c.Node, "method_declaration"); decl != nil {
+		if decl := enclosingAncestorByKindID(&c.Node, kindIDMethodDeclaration); decl != nil {
 			symbol.TemplateParams = ExtractTemplateParams(precedingDocComment(decl, doc))
 		}
 	}
@@ -3193,6 +3203,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 
 	switch captureName {
 	case "function_name":
+		decl := enclosingAncestorByKindID(&c.Node, kindIDFunctionDefinition)
 		return &Symbol{
 			Name:       resolveDeclarationNameWithNamespace(content, nsInfo, localNS),
 			Kind:       SymbolKindFunction,
@@ -3200,10 +3211,8 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Interfaces: []string{},
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
-			ReturnType: signatureReturnType(
-				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
-			ParamTypes: signatureParamTypes(
-				enclosingDeclaration(&c.Node, "function_definition"), doc, nsInfo, ""),
+			ReturnType: signatureReturnType(decl, doc, nsInfo, ""),
+			ParamTypes: signatureParamTypes(decl, doc, nsInfo, ""),
 		}
 
 	case "class_name":
@@ -3212,10 +3221,12 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 
 		parentNode := c.Node.Parent()
 		if parentNode != nil {
-			for i := uint(0); i < parentNode.ChildCount(); i++ {
+			childCount := parentNode.ChildCount()
+			for i := uint(0); i < childCount; i++ {
 				child := parentNode.Child(i)
 				if child.KindId() == kindBaseClause {
-					for j := uint(0); j < child.ChildCount(); j++ {
+					baseChildCount := child.ChildCount()
+					for j := uint(0); j < baseChildCount; j++ {
 						nameNode := child.Child(j)
 						if !nameNode.IsNamed() {
 							continue
@@ -3225,7 +3236,8 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 					}
 				}
 				if child.KindId() == kindClassInterfaceClause {
-					for j := uint(0); j < child.ChildCount(); j++ {
+					interfaceCount := child.ChildCount()
+					for j := uint(0); j < interfaceCount; j++ {
 						nameNode := child.Child(j)
 						if !nameNode.IsNamed() {
 							continue
@@ -3248,12 +3260,14 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 	case "interface_name":
 		interfaces := []string{}
 		if parentNode := c.Node.Parent(); parentNode != nil {
-			for i := uint(0); i < parentNode.ChildCount(); i++ {
+			childCount := parentNode.ChildCount()
+			for i := uint(0); i < childCount; i++ {
 				child := parentNode.Child(i)
 				if child.KindId() != kindBaseClause {
 					continue
 				}
-				for j := uint(0); j < child.ChildCount(); j++ {
+				baseChildCount := child.ChildCount()
+				for j := uint(0); j < baseChildCount; j++ {
 					nameNode := child.Child(j)
 					if !nameNode.IsNamed() {
 						continue
@@ -3285,12 +3299,14 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		interfaces := []string{}
 
 		if parentNode := c.Node.Parent(); parentNode != nil {
-			for i := uint(0); i < parentNode.ChildCount(); i++ {
+			childCount := parentNode.ChildCount()
+			for i := uint(0); i < childCount; i++ {
 				child := parentNode.Child(i)
 				if child.KindId() != kindClassInterfaceClause {
 					continue
 				}
-				for j := uint(0); j < child.ChildCount(); j++ {
+				interfaceCount := child.ChildCount()
+				for j := uint(0); j < interfaceCount; j++ {
 					nameNode := child.Child(j)
 					if !nameNode.IsNamed() {
 						continue
@@ -3317,8 +3333,8 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		}
 		fullName := className + "::" + content
 
-		returnType := signatureReturnType(
-			enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className)
+		decl := enclosingAncestorByKindID(&c.Node, kindIDMethodDeclaration)
+		returnType := signatureReturnType(decl, doc, nsInfo, className)
 		if returnType.IsUnknown() && content == "__construct" && className != "" {
 			returnType = Type{Union: []Conjunct{{Members: []NamedType{{Name: className}}}}}
 		}
@@ -3331,8 +3347,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
 			ReturnType: returnType,
-			ParamTypes: signatureParamTypes(
-				enclosingDeclaration(&c.Node, "method_declaration"), doc, nsInfo, className),
+			ParamTypes: signatureParamTypes(decl, doc, nsInfo, className),
 		}
 
 	case "property_name":
@@ -3350,12 +3365,12 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			Range:      makeRangeFromNode(c.Node),
 			FilePath:   doc.Path,
 			DeclaredType: signatureDeclaredType(
-				enclosingDeclaration(&c.Node, "property_declaration", "property_promotion_parameter"),
+				enclosingPropertyDeclaration(&c.Node),
 				doc, nsInfo, className),
 		}
 
 	case "function_use_clause_name":
-		clause := enclosingDeclaration(&c.Node, "namespace_use_clause")
+		clause := enclosingAncestorByKindID(&c.Node, kindIDNamespaceUseClause)
 		if clause == nil || useClauseEffectiveImportType(clause, doc.Content) != "function" {
 			return nil
 		}
@@ -3380,12 +3395,12 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 		clause := &c.Node
 		var decl, group *treesitter.Node
 		for p := clause.Parent(); p != nil; p = p.Parent() {
-			switch p.Kind() {
-			case "namespace_use_group":
+			switch p.KindId() {
+			case kindIDNamespaceUseGroup:
 				if group == nil {
 					group = p
 				}
-			case "namespace_use_declaration":
+			case kindIDNamespaceUseDeclaration:
 				decl = p
 			}
 			if decl != nil {
@@ -3421,27 +3436,29 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			return nil
 		}
 		if p := c.Node.Parent(); p != nil {
-			switch p.Kind() {
-			case "binary_expression":
+			switch p.KindId() {
+			case kindIDBinaryExpression:
 				// Direct name/qualified_name operands of binary expressions are
 				// constant expressions, except the right-hand class operand of
 				// `instanceof`. Constant contexts never consult class aliases.
-				if !insideUse && (c.Node.Kind() == "name" || c.Node.Kind() == "qualified_name") {
-					op := p.ChildByFieldName("operator")
-					right := p.ChildByFieldName("right")
+				cKindID := c.Node.KindId()
+				if !insideUse && (cKindID == kindIDName || cKindID == kindIDQualifiedName) {
+					op := childByFieldID(p, fieldIDOperator)
+					right := childByFieldID(p, fieldIDRight)
 					if !(op != nil && right != nil && strings.EqualFold(nodeText(op, doc.Content), "instanceof") && nodeContainsNode(right, &c.Node)) {
 						name = resolveConstUsageName(content, nsInfo, localNS)
 					}
 				}
-			case "function_call_expression":
+			case kindIDFunctionCallExpression:
 				// Bare unqualified function calls resolve through `use function`
 				// aliases first, then the enclosing namespace. Explicit alias
 				// call tokens are not usage edits: renaming the imported function
 				// updates its use clause while the alias token itself stays.
 				// Qualified call names keep the generic qualified-name
 				// resolution and qualification style above.
-				if c.Node.Kind() == "name" || c.Node.Kind() == "qualified_name" || c.Node.Kind() == "relative_name" {
-					fnNode := p.ChildByFieldName("function")
+				cKindID := c.Node.KindId()
+				if cKindID == kindIDName || cKindID == kindIDQualifiedName || cKindID == kindIDRelativeName {
+					fnNode := childByFieldID(p, fieldIDFunction)
 					if fnNode != nil && fnNode.Id() == c.Node.Id() {
 						resolved := resolveFunctionCallUsageName(content, nsInfo, localNS)
 						if resolved == "" {
@@ -3450,13 +3467,13 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 						name = resolved
 					}
 				}
-			case "member_call_expression", "nullsafe_member_call_expression":
+			case kindIDMemberCallExpression, kindIDNullsafeMemberCallExpression:
 				// For $this->method() and $this?->method(), the class is known only
 				// when the shared scope model binds $this at this node. Unbound
 				// $this (static/nested/anonymous/top-level) stays bare so no
 				// provisional EnclosingClass::member can survive.
-				objNode := p.ChildByFieldName("object")
-				if objNode != nil && objNode.Kind() == "variable_name" && nodeText(objNode, doc.Content) == "$this" {
+				objNode := childByFieldID(p, fieldIDObject)
+				if objNode != nil && objNode.KindId() == kindIDVariableName && nodeText(objNode, doc.Content) == "$this" {
 					if className := thisClassAtNode(&c.Node, doc, nsInfo); className != "" {
 						name = className + "::" + content
 					} else {
@@ -3465,19 +3482,19 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 				} else {
 					name = content
 				}
-			case "member_access_expression", "nullsafe_member_access_expression":
+			case kindIDMemberAccessExpression, kindIDNullsafeMemberAccessExpression:
 				name = strings.TrimPrefix(content, "$")
-			case "scoped_call_expression":
+			case kindIDScopedCallExpression:
 				// The query captures both the class (scope field) and the method (name field).
 				// Only the method name node needs special treatment.
-				methodNode := p.ChildByFieldName("name")
+				methodNode := childByFieldID(p, fieldIDName)
 				if methodNode != nil && methodNode.Id() == c.Node.Id() {
 					// This is the method name — resolve the class from the scope.
 					className := ""
-					scopeNode := p.ChildByFieldName("scope")
+					scopeNode := childByFieldID(p, fieldIDScope)
 					if scopeNode != nil {
-						switch scopeNode.Kind() {
-						case "relative_scope":
+						switch scopeNode.KindId() {
+						case kindIDRelativeScope:
 							// self:: and static:: resolve to the class scope available
 							// at this node (kept in static/recovered methods, cut by
 							// genuine nested functions and anonymous-class bodies).
@@ -3486,7 +3503,7 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 							if scopeText == "self" || scopeText == "static" {
 								className = classScopeAtNode(&c.Node, doc, nsInfo)
 							}
-						case "name", "qualified_name":
+						case kindIDName, kindIDQualifiedName:
 							className = resolveQualifiedNameWithNamespace(nodeText(scopeNode, doc.Content), nsInfo, localNS)
 						}
 					}
@@ -3516,8 +3533,9 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 			return nil
 		}
 		className := ""
-		if p := c.Node.Parent(); p != nil && p.Kind() == "class_constant_access_expression" {
-			for i := uint(0); i < p.NamedChildCount(); i++ {
+		if p := c.Node.Parent(); p != nil && p.KindId() == kindIDClassConstantAccessExpression {
+			count := p.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				ch := p.NamedChild(i)
 				if ch == nil || ch.Id() == c.Node.Id() {
 					continue
@@ -3586,31 +3604,35 @@ func ResolveFunctionCallUsages(doc *Document, symbols []Symbol, lookup TypeLooku
 		if n == nil {
 			return
 		}
-		if n.Kind() == "function_call_expression" {
-			if fn := n.ChildByFieldName("function"); fn != nil && (fn.Kind() == "name" || fn.Kind() == "qualified_name" || fn.Kind() == "relative_name") {
-				start := uint32(fn.Range().StartByte) //nolint:gosec // tree-sitter positions are non-negative
-				end := uint32(fn.Range().EndByte)     //nolint:gosec // tree-sitter positions are non-negative
-				span := functionCallSpan{start: start, end: end}
-				callInfo := phpDocNamespaceContextAt(contexts, int(start))
-				candidates := FunctionCallCandidates(callInfo, nodeText(fn, doc.Content))
-				for _, candidate := range candidates {
-					proven := false
-					if declarationLookup, ok := lookup.(FunctionDeclarationLookup); ok {
-						proven = declarationLookup.FunctionExists(candidate)
-					} else {
-						// Legacy lookups lack declaration-only capability; retain
-						// the historical return-type fallback.
-						_, proven = lookup.FunctionReturnType(candidate)
+		if n.KindId() == kindIDFunctionCallExpression {
+			if fn := childByFieldID(n, fieldIDFunction); fn != nil {
+				fnKindID := fn.KindId()
+				if fnKindID == kindIDName || fnKindID == kindIDQualifiedName || fnKindID == kindIDRelativeName {
+					start := uint32(fn.StartByte()) //nolint:gosec // tree-sitter positions are non-negative
+					end := uint32(fn.EndByte())     //nolint:gosec // tree-sitter positions are non-negative
+					span := functionCallSpan{start: start, end: end}
+					callInfo := phpDocNamespaceContextAt(contexts, int(start))
+					candidates := FunctionCallCandidates(callInfo, nodeText(fn, doc.Content))
+					for _, candidate := range candidates {
+						proven := false
+						if declarationLookup, ok := lookup.(FunctionDeclarationLookup); ok {
+							proven = declarationLookup.FunctionExists(candidate)
+						} else {
+							// Legacy lookups lack declaration-only capability; retain
+							// the historical return-type fallback.
+							_, proven = lookup.FunctionReturnType(candidate)
+						}
+						if proven {
+							span.name = candidate
+							break
+						}
 					}
-					if proven {
-						span.name = candidate
-						break
-					}
+					spans = append(spans, span)
 				}
-				spans = append(spans, span)
 			}
 		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			walk(n.NamedChild(i))
 		}
 	}
@@ -3837,7 +3859,7 @@ type namespaceRangeIndex []namespaceRangeEntry
 func buildNamespaceRangeIndex(namespaceDefs []treesitter.Node, content []byte) namespaceRangeIndex {
 	index := make(namespaceRangeIndex, 0, len(namespaceDefs))
 	for i := range namespaceDefs {
-		nameNode := namespaceDefs[i].ChildByFieldName("name")
+		nameNode := childByFieldID(&namespaceDefs[i], fieldIDName)
 		if nameNode == nil {
 			continue
 		}
@@ -3845,10 +3867,9 @@ func buildNamespaceRangeIndex(namespaceDefs []treesitter.Node, content []byte) n
 		if name == "" {
 			continue
 		}
-		r := namespaceDefs[i].Range()
 		index = append(index, namespaceRangeEntry{
-			start: r.StartByte,
-			end:   r.EndByte,
+			start: namespaceDefs[i].StartByte(),
+			end:   namespaceDefs[i].EndByte(),
 			name:  name,
 		})
 	}
@@ -3867,10 +3888,10 @@ func (index namespaceRangeIndex) enclosing(node *treesitter.Node) string {
 	if node == nil || len(index) == 0 {
 		return ""
 	}
-	r := node.Range()
+	start, end := node.StartByte(), node.EndByte()
 	var parts []string
 	for i := range index {
-		if index[i].start <= r.StartByte && r.EndByte <= index[i].end {
+		if index[i].start <= start && end <= index[i].end {
 			parts = append(parts, index[i].name)
 		}
 	}
@@ -3897,11 +3918,11 @@ func buildNamespaceUseRangeIndex(namespaceUses []treesitter.Node) namespaceUseRa
 	}
 	index := make(namespaceUseRangeIndex, 0, len(namespaceUses))
 	for i := range namespaceUses {
-		r := namespaceUses[i].Range()
-		if r.EndByte <= r.StartByte {
+		start, end := namespaceUses[i].StartByte(), namespaceUses[i].EndByte()
+		if end <= start {
 			continue
 		}
-		index = append(index, namespaceUseRangeEntry{start: r.StartByte, end: r.EndByte})
+		index = append(index, namespaceUseRangeEntry{start: start, end: end})
 	}
 	if len(index) == 0 {
 		return nil
@@ -3949,10 +3970,10 @@ func enclosingNamespace(node *treesitter.Node, doc *Document) string {
 
 	var parts []string
 	for p := node.Parent(); p != nil; p = p.Parent() {
-		if p.Kind() != "namespace_definition" {
+		if p.KindId() != kindIDNamespaceDefinition {
 			continue
 		}
-		nameNode := p.ChildByFieldName("name")
+		nameNode := childByFieldID(p, fieldIDName)
 		if nameNode == nil {
 			continue
 		}

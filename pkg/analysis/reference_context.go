@@ -76,18 +76,17 @@ func BuildReferenceContextIndex(content []byte) *ReferenceContextIndex {
 		if n == nil {
 			return
 		}
-		switch n.Kind() {
-		case "comment":
-			r := n.Range()
-			idx.addSpan(int(r.StartByte), int(r.EndByte), contentLen, ReferenceContextComment) //nolint:gosec // tree-sitter positions are non-negative
+		switch n.KindId() {
+		case kindIDComment:
+			idx.addSpan(int(n.StartByte()), int(n.EndByte()), contentLen, ReferenceContextComment) //nolint:gosec // tree-sitter positions are non-negative
 			return
-		case "name", "qualified_name":
+		case kindIDName, kindIDQualifiedName:
 			if kind := classifyNameContext(n, content); kind != ReferenceContextUnknown {
-				r := n.Range()
-				idx.addSpan(int(r.StartByte), int(r.EndByte), contentLen, kind) //nolint:gosec // tree-sitter positions are non-negative
+				idx.addSpan(int(n.StartByte()), int(n.EndByte()), contentLen, kind) //nolint:gosec // tree-sitter positions are non-negative
 			}
 		}
-		for i := uint(0); i < n.NamedChildCount(); i++ {
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			walk(n.NamedChild(i))
 		}
 	}
@@ -131,8 +130,8 @@ func classifyNameContext(n *treesitter.Node, content []byte) ReferenceContextKin
 		return ReferenceContextUnknown
 	}
 	for parent := n.Parent(); parent != nil; parent = parent.Parent() {
-		switch parent.Kind() {
-		case "namespace_use_clause":
+		switch parent.KindId() {
+		case kindIDNamespaceUseClause:
 			imported := useClauseImportedNameNode(parent)
 			if imported == nil || !nodeContainsNode(imported, n) {
 				return ReferenceContextUnknown
@@ -147,36 +146,37 @@ func classifyNameContext(n *treesitter.Node, content []byte) ReferenceContextKin
 			default:
 				return ReferenceContextUnknown
 			}
-		case "namespace_use_declaration":
+		case kindIDNamespaceUseDeclaration:
 			// Group base namespace names are not imported symbol tokens.
 			return ReferenceContextUnknown
-		case "function_call_expression":
-			fn := parent.ChildByFieldName("function")
+		case kindIDFunctionCallExpression:
+			fn := childByFieldID(parent, fieldIDFunction)
 			if fn != nil && nodeContainsNode(fn, n) {
 				return ReferenceContextFunctionCall
 			}
-		case "object_creation_expression":
+		case kindIDObjectCreationExpression:
 			if classNode := objectCreationClassNameNode(parent); classNode != nil && nodeContainsNode(classNode, n) {
 				return ReferenceContextClassLike
 			}
-		case "base_clause", "class_interface_clause", "named_type", "attribute", "use_declaration":
+		case kindIDBaseClause, kindIDClassInterfaceClause, kindIDNamedType, kindIDAttribute, kindIDUseDeclaration:
 			return ReferenceContextClassLike
-		case "binary_expression":
-			op := parent.ChildByFieldName("operator")
-			right := parent.ChildByFieldName("right")
+		case kindIDBinaryExpression:
+			op := childByFieldID(parent, fieldIDOperator)
+			right := childByFieldID(parent, fieldIDRight)
 			if op != nil && right != nil &&
 				nodeText(op, content) == "instanceof" && nodeContainsNode(right, n) {
 				return ReferenceContextClassLike
 			}
-		case "scoped_call_expression", "scoped_property_access_expression":
-			scope := parent.ChildByFieldName("scope")
+		case kindIDScopedCallExpression, kindIDScopedPropertyAccessExpression:
+			scope := childByFieldID(parent, fieldIDScope)
 			if scope != nil && nodeContainsNode(scope, n) {
 				return ReferenceContextClassLike
 			}
-		case "class_constant_access_expression":
+		case kindIDClassConstantAccessExpression:
 			// The class/qualifier is the first named child; the second is the
 			// constant name (class-constant access has no field names).
-			for i := uint(0); i < parent.NamedChildCount(); i++ {
+			count := parent.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := parent.NamedChild(i)
 				if child == nil {
 					continue
@@ -195,22 +195,21 @@ func nodeContainsNode(outer, inner *treesitter.Node) bool {
 	if outer == nil || inner == nil {
 		return false
 	}
-	or := outer.Range()
-	ir := inner.Range()
-	return or.StartByte <= ir.StartByte && ir.EndByte <= or.EndByte
+	return outer.StartByte() <= inner.StartByte() && inner.EndByte() <= outer.EndByte()
 }
 
 func objectCreationClassNameNode(node *treesitter.Node) *treesitter.Node {
 	if node == nil {
 		return nil
 	}
-	for i := uint(0); i < node.NamedChildCount(); i++ {
+	count := node.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		child := node.NamedChild(i)
 		if child == nil {
 			continue
 		}
-		switch child.Kind() {
-		case "name", "qualified_name":
+		switch child.KindId() {
+		case kindIDName, kindIDQualifiedName:
 			return child
 		}
 	}

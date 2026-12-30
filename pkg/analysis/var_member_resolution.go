@@ -7,15 +7,15 @@ import (
 )
 
 func (r *localResolver) recordMethodCall(n *treesitter.Node) {
-	obj := n.ChildByFieldName("object")
-	nameNode := n.ChildByFieldName("name")
+	obj := childByFieldID(n, fieldIDObject)
+	nameNode := childByFieldID(n, fieldIDName)
 	if obj == nil || nameNode == nil {
 		return
 	}
 
 	method := nodeText(nameNode, r.doc.Content)
-	position := uint32(nameNode.Range().StartByte) //nolint:gosec // tree-sitter positions are non-negative
-	isThis := obj.Kind() == "variable_name" && nodeText(obj, r.doc.Content) == "$this"
+	position := uint32(nameNode.StartByte()) //nolint:gosec // tree-sitter positions are non-negative
+	isThis := obj.KindId() == kindIDVariableName && nodeText(obj, r.doc.Content) == "$this"
 
 	receiver := r.exprType(obj)
 	classes := receiver.TopLevelClassNames()
@@ -179,8 +179,8 @@ func (r *localResolver) collapseAncestorMethodMatch(matches []string) (string, b
 }
 
 func (r *localResolver) recordScopedCall(n *treesitter.Node) {
-	scope := n.ChildByFieldName("scope")
-	nameNode := n.ChildByFieldName("name")
+	scope := childByFieldID(n, fieldIDScope)
+	nameNode := childByFieldID(n, fieldIDName)
 	if scope == nil || nameNode == nil {
 		return
 	}
@@ -206,13 +206,13 @@ func (r *localResolver) recordScopedCall(n *treesitter.Node) {
 
 	matches = dedupeFold(matches)
 	if len(matches) == 1 {
-		r.fixes[uint32(nameNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+		r.fixes[uint32(nameNode.StartByte())] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
 	}
 }
 
 func (r *localResolver) recordScopedPropertyAccess(n *treesitter.Node) {
-	scope := n.ChildByFieldName("scope")
-	propNode := n.ChildByFieldName("name")
+	scope := childByFieldID(n, fieldIDScope)
+	propNode := childByFieldID(n, fieldIDName)
 	if scope == nil || propNode == nil {
 		return
 	}
@@ -234,13 +234,13 @@ func (r *localResolver) recordScopedPropertyAccess(n *treesitter.Node) {
 	}
 	matches = dedupeExact(matches)
 	if len(matches) == 1 {
-		r.fixes[uint32(propNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+		r.fixes[uint32(propNode.StartByte())] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
 	}
 }
 
 func (r *localResolver) recordPropertyAccess(n *treesitter.Node) {
-	obj := n.ChildByFieldName("object")
-	nameNode := n.ChildByFieldName("name")
+	obj := childByFieldID(n, fieldIDObject)
+	nameNode := childByFieldID(n, fieldIDName)
 	if obj == nil || nameNode == nil {
 		return
 	}
@@ -274,13 +274,13 @@ func (r *localResolver) recordPropertyAccess(n *treesitter.Node) {
 
 	matches = dedupeExact(matches)
 	if len(matches) == 1 {
-		r.fixes[uint32(nameNode.Range().StartByte)] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
+		r.fixes[uint32(nameNode.StartByte())] = matches[0] //nolint:gosec // tree-sitter positions are non-negative
 	}
 }
 
 func (r *localResolver) memberCallType(n *treesitter.Node) Type {
-	obj := n.ChildByFieldName("object")
-	nameNode := n.ChildByFieldName("name")
+	obj := childByFieldID(n, fieldIDObject)
+	nameNode := childByFieldID(n, fieldIDName)
 	if obj == nil || nameNode == nil {
 		return Type{}
 	}
@@ -339,8 +339,8 @@ func (r *localResolver) memberCallType(n *treesitter.Node) Type {
 }
 
 func (r *localResolver) memberAccessType(n *treesitter.Node) Type {
-	obj := n.ChildByFieldName("object")
-	nameNode := n.ChildByFieldName("name")
+	obj := childByFieldID(n, fieldIDObject)
+	nameNode := childByFieldID(n, fieldIDName)
 	if obj == nil || nameNode == nil {
 		return Type{}
 	}
@@ -452,8 +452,8 @@ func (r *localResolver) seedUnknownTemplateParams(bindings TemplateBindings, sym
 }
 
 func (r *localResolver) scopedCallType(n *treesitter.Node) Type {
-	scope := n.ChildByFieldName("scope")
-	nameNode := n.ChildByFieldName("name")
+	scope := childByFieldID(n, fieldIDScope)
+	nameNode := childByFieldID(n, fieldIDName)
 	if scope == nil || nameNode == nil {
 		return Type{}
 	}
@@ -491,8 +491,8 @@ func (r *localResolver) scopedCallType(n *treesitter.Node) Type {
 }
 
 func (r *localResolver) scopedPropertyType(n *treesitter.Node) Type {
-	scope := n.ChildByFieldName("scope")
-	propNode := n.ChildByFieldName("name")
+	scope := childByFieldID(n, fieldIDScope)
+	propNode := childByFieldID(n, fieldIDName)
 	if scope == nil || propNode == nil {
 		return Type{}
 	}
@@ -505,7 +505,7 @@ func (r *localResolver) scopedPropertyType(n *treesitter.Node) Type {
 }
 
 func (r *localResolver) scopeClass(scope *treesitter.Node) string {
-	if scope.Kind() == "variable_name" {
+	if scope.KindId() == kindIDVariableName {
 		if target, ok := classStringTarget(r.exprType(scope)); ok {
 			r.recordDep(target)
 			return target
@@ -516,7 +516,7 @@ func (r *localResolver) scopeClass(scope *treesitter.Node) string {
 	if class, ok := r.relativeScopeClassName(text); ok {
 		return class
 	}
-	if scope.Kind() == "relative_scope" {
+	if scope.KindId() == kindIDRelativeScope {
 		return ""
 	}
 	return r.resolveClassNameRef(text)

@@ -16,11 +16,11 @@ func signatureReturnType(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 		return Type{Union: []Conjunct{{Members: []NamedType{{Name: selfClass}}}}}
 	}
 	var native Type
-	if n := decl.ChildByFieldName("return_type"); n != nil {
+	if n := childByFieldID(decl, fieldIDReturnType); n != nil {
 		native = ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
 	}
 	if comment := precedingDocComment(decl, doc); comment != "" {
-		templates := templateNamesFor(decl, doc)
+		templates := templateNamesForWithComment(decl, doc, comment)
 		// A docblock can carry several claims (@return object plus
 		// @psalm-return T); union them instead of letting the first win.
 		docType := phpDocUnionType(comment, templates, ns, selfClass, "@return", "@psalm-return", "@phpstan-return")
@@ -35,10 +35,10 @@ func signatureReturnType(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 
 // isConstructorDeclaration reports whether decl is a __construct method.
 func isConstructorDeclaration(decl *treesitter.Node, doc *Document) bool {
-	if decl == nil || decl.Kind() != "method_declaration" {
+	if decl == nil || decl.KindId() != kindIDMethodDeclaration {
 		return false
 	}
-	name := decl.ChildByFieldName("name")
+	name := childByFieldID(decl, fieldIDName)
 	return name != nil && strings.EqualFold(nodeText(name, doc.Content), "__construct")
 }
 
@@ -55,12 +55,13 @@ func signatureDeclaredType(decl *treesitter.Node, doc *Document, ns *NamespaceIn
 	}
 
 	var native Type
-	if n := ownerDecl.ChildByFieldName("type"); n != nil {
+	if n := childByFieldID(ownerDecl, fieldIDType); n != nil {
 		native = ParseTypeExpr(nodeText(n, doc.Content), ns, selfClass)
 	}
-	templates := templateNamesFor(ownerDecl, doc)
-	if comment := precedingDocComment(ownerDecl, doc); comment != "" {
-		docType := phpDocDeclaredType(comment, propName, templates, ns, selfClass)
+	ownerComment := precedingDocComment(ownerDecl, doc)
+	templates := templateNamesForWithComment(ownerDecl, doc, ownerComment)
+	if ownerComment != "" {
+		docType := phpDocDeclaredType(ownerComment, propName, templates, ns, selfClass)
 		if native.IsUnknown() || typeReferencesTemplate(docType, templates) {
 			if !docType.IsUnknown() {
 				return docType
@@ -71,19 +72,21 @@ func signatureDeclaredType(decl *treesitter.Node, doc *Document, ns *NamespaceIn
 		return native
 	}
 
-	if ownerDecl.Kind() == "property_promotion_parameter" && propName != "" {
+	if ownerDecl.KindId() == kindIDPropertyPromotionParameter && propName != "" {
 		if ctor := enclosingConstructorDeclaration(ownerDecl, doc); ctor != nil {
-			ctorTemplates := templateNamesFor(ctor, doc)
-			docParams := phpDocParamTypes(precedingDocComment(ctor, doc), ns, selfClass, ctorTemplates)
+			ctorComment := precedingDocComment(ctor, doc)
+			ctorTemplates := templateNamesForWithComment(ctor, doc, ctorComment)
+			docParams := phpDocParamTypes(ctorComment, ns, selfClass, ctorTemplates)
 			if t, ok := docParams[propName]; ok && !t.IsUnknown() {
 				return t
 			}
 		}
 	}
 
-	if classDecl := enclosingDeclaration(ownerDecl, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); classDecl != nil {
-		classTemplates := templateNamesFor(classDecl, doc)
-		if t := phpDocClassPropertyType(precedingDocComment(classDecl, doc), propName, classTemplates, ns, selfClass); !t.IsUnknown() {
+	if classDecl := enclosingClassLikeDeclaration(ownerDecl); classDecl != nil {
+		classComment := precedingDocComment(classDecl, doc)
+		classTemplates := templateNamesForWithComment(classDecl, doc, classComment)
+		if t := phpDocClassPropertyType(classComment, propName, classTemplates, ns, selfClass); !t.IsUnknown() {
 			return t
 		}
 	}
@@ -96,32 +99,34 @@ func propertyDeclarationContext(decl *treesitter.Node, doc *Document) (*treesitt
 	if decl == nil {
 		return nil, ""
 	}
-	if decl.Kind() == "variable_name" {
+	switch decl.KindId() {
+	case kindIDVariableName:
 		name := nodeText(decl, doc.Content)
 		for cur := decl.Parent(); cur != nil; cur = cur.Parent() {
-			if cur.Kind() == "property_declaration" || cur.Kind() == "property_promotion_parameter" {
+			switch cur.KindId() {
+			case kindIDPropertyDeclaration, kindIDPropertyPromotionParameter:
 				return cur, name
 			}
 		}
 		return nil, name
-	}
-	if decl.Kind() == "property_promotion_parameter" {
-		return decl, normalizedVariableName(decl.ChildByFieldName("name"), doc.Content)
-	}
-	if decl.Kind() == "property_declaration" {
+	case kindIDPropertyPromotionParameter:
+		return decl, normalizedVariableName(childByFieldID(decl, fieldIDName), doc.Content)
+	case kindIDPropertyDeclaration:
 		name := ""
-		for i := uint(0); i < decl.NamedChildCount(); i++ {
+		count := decl.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			child := decl.NamedChild(i)
-			if child != nil && child.Kind() == "property_element" {
-				name = normalizedVariableName(child.ChildByFieldName("name"), doc.Content)
+			if child != nil && child.KindId() == kindIDPropertyElement {
+				name = normalizedVariableName(childByFieldID(child, fieldIDName), doc.Content)
 				break
 			}
 		}
 		return decl, name
 	}
 	for cur := decl; cur != nil; cur = cur.Parent() {
-		if cur.Kind() == "property_declaration" || cur.Kind() == "property_promotion_parameter" {
-			return cur, normalizedVariableName(cur.ChildByFieldName("name"), doc.Content)
+		switch cur.KindId() {
+		case kindIDPropertyDeclaration, kindIDPropertyPromotionParameter:
+			return cur, normalizedVariableName(childByFieldID(cur, fieldIDName), doc.Content)
 		}
 	}
 	return decl, ""
@@ -131,7 +136,7 @@ func propertyDeclarationContext(decl *treesitter.Node, doc *Document) (*treesitt
 // a promoted property parameter, if any.
 func enclosingConstructorDeclaration(decl *treesitter.Node, doc *Document) *treesitter.Node {
 	for cur := decl.Parent(); cur != nil; cur = cur.Parent() {
-		if cur.Kind() != "method_declaration" {
+		if cur.KindId() != kindIDMethodDeclaration {
 			continue
 		}
 		if isConstructorDeclaration(cur, doc) {
@@ -148,19 +153,26 @@ func enclosingConstructorDeclaration(decl *treesitter.Node, doc *Document) *tree
 // their enclosing constructor's docblock, since their declared type inherits
 // the constructor @param contract.
 func templateNamesFor(decl *treesitter.Node, doc *Document) map[string]bool {
+	return templateNamesForWithComment(decl, doc, precedingDocComment(decl, doc))
+}
+
+// templateNamesForWithComment is templateNamesFor with the declaration's own
+// preceding doc comment already resolved, so callers that inspect that same
+// comment do not re-walk the previous sibling.
+func templateNamesForWithComment(decl *treesitter.Node, doc *Document, ownComment string) map[string]bool {
 	names := make(map[string]bool)
 	add := func(comment string) {
 		for _, param := range ExtractTemplateParams(comment) {
 			names[param.Name] = true
 		}
 	}
-	add(precedingDocComment(decl, doc))
-	if decl != nil && decl.Kind() == "property_promotion_parameter" {
+	add(ownComment)
+	if decl != nil && decl.KindId() == kindIDPropertyPromotionParameter {
 		if ctor := enclosingConstructorDeclaration(decl, doc); ctor != nil {
 			add(precedingDocComment(ctor, doc))
 		}
 	}
-	if classDecl := enclosingDeclaration(decl, "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration"); classDecl != nil {
+	if classDecl := enclosingClassLikeDeclaration(decl); classDecl != nil {
 		add(precedingDocComment(classDecl, doc))
 	}
 	if len(names) == 0 {
@@ -175,11 +187,12 @@ func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 	if decl == nil {
 		return ""
 	}
-	params := decl.ChildByFieldName("parameters")
+	params := childByFieldID(decl, fieldIDParameters)
 	if params == nil {
-		for i := uint(0); i < decl.NamedChildCount(); i++ {
+		count := decl.NamedChildCount()
+		for i := uint(0); i < count; i++ {
 			ch := decl.NamedChild(i)
-			if ch != nil && ch.Kind() == "formal_parameters" {
+			if ch != nil && ch.KindId() == kindIDFormalParameters {
 				params = ch
 				break
 			}
@@ -189,30 +202,32 @@ func signatureParamTypes(decl *treesitter.Node, doc *Document, ns *NamespaceInfo
 		return ""
 	}
 
-	templates := templateNamesFor(decl, doc)
-	docParams := phpDocParamTypes(precedingDocComment(decl, doc), ns, selfClass, templates)
+	comment := precedingDocComment(decl, doc)
+	templates := templateNamesForWithComment(decl, doc, comment)
+	docParams := phpDocParamTypes(comment, ns, selfClass, templates)
 
 	var parts []string
-	for i := uint(0); i < params.NamedChildCount(); i++ {
+	count := params.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		p := params.NamedChild(i)
-		switch p.Kind() {
-		case "simple_parameter", "property_promotion_parameter", "variadic_parameter":
+		switch p.KindId() {
+		case kindIDSimpleParameter, kindIDPropertyPromotionParameter, kindIDVariadicParameter:
 		default:
 			continue
 		}
-		name := normalizedVariableName(p.ChildByFieldName("name"), doc.Content)
+		name := normalizedVariableName(childByFieldID(p, fieldIDName), doc.Content)
 		if name == "" {
 			continue
 		}
 
 		var typ Type
-		if typeNode := p.ChildByFieldName("type"); typeNode != nil {
+		if typeNode := childByFieldID(p, fieldIDType); typeNode != nil {
 			typ = ParseTypeExpr(nodeText(typeNode, doc.Content), ns, selfClass)
 		}
 		if docType := docParams[name]; !docType.IsUnknown() && (typ.IsUnknown() || typeReferencesTemplate(docType, templates)) {
 			typ = docType
 		}
-		if defaultNode := p.ChildByFieldName("default_value"); defaultNode != nil && typ.IsUnknown() {
+		if defaultNode := childByFieldID(p, fieldIDDefaultValue); defaultNode != nil && typ.IsUnknown() {
 			// The default expression is not resolved here; keep the parameter
 			// present so positional binding stays aligned.
 			typ = Type{}
@@ -364,6 +379,55 @@ func enclosingDeclaration(n *treesitter.Node, kinds ...string) *treesitter.Node 
 	return nil
 }
 
+// enclosingClassLikeDeclaration returns the nearest enclosing class-like
+// declaration node of n, excluding n itself.
+func enclosingClassLikeDeclaration(n *treesitter.Node) *treesitter.Node {
+	if n == nil {
+		return nil
+	}
+	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
+		switch cur.KindId() {
+		case kindIDClassDeclaration, kindIDInterfaceDeclaration, kindIDTraitDeclaration, kindIDEnumDeclaration:
+			return cur
+		}
+	}
+	return nil
+}
+
+// enclosingAncestorByKindID returns the nearest ancestor of n (excluding n)
+// whose numeric node kind matches kindID.
+func enclosingAncestorByKindID(n *treesitter.Node, kindID uint16) *treesitter.Node {
+	if n == nil {
+		return nil
+	}
+	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.KindId() == kindID {
+			return cur
+		}
+	}
+	return nil
+}
+
+// enclosingPropertyDeclaration returns the owning property_declaration or
+// property_promotion_parameter node. A variable_name start node is returned
+// unchanged, matching the historical property-declaration shortcut so callers
+// can still distinguish multiple properties on one line.
+func enclosingPropertyDeclaration(n *treesitter.Node) *treesitter.Node {
+	if n == nil {
+		return nil
+	}
+	if n.KindId() == kindIDVariableName {
+		return n
+	}
+	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
+		switch cur.KindId() {
+		case kindIDPropertyDeclaration, kindIDPropertyPromotionParameter:
+			return cur
+		}
+	}
+	return nil
+}
+
 // precedingDocComment returns the nearest preceding /** ... */ comment of a
 // declaration, or "" when the nearest preceding node is not a doc comment.
 func precedingDocComment(decl *treesitter.Node, doc *Document) string {
@@ -371,7 +435,7 @@ func precedingDocComment(decl *treesitter.Node, doc *Document) string {
 		return ""
 	}
 	for prev := decl.PrevNamedSibling(); prev != nil; prev = prev.PrevNamedSibling() {
-		if prev.Kind() != "comment" {
+		if prev.KindId() != kindIDComment {
 			return ""
 		}
 		text := strings.TrimSpace(nodeText(prev, doc.Content))

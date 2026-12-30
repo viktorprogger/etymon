@@ -519,8 +519,8 @@ func isDependencyClassNameNode(n *treesitter.Node) bool {
 	if n == nil {
 		return false
 	}
-	switch n.Kind() {
-	case "name", "qualified_name", "relative_name":
+	switch n.KindId() {
+	case kindIDName, kindIDQualifiedName, kindIDRelativeName:
 		return true
 	}
 	return false
@@ -567,7 +567,7 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 		if n == nil {
 			return newEmptyNamespaceInfo()
 		}
-		info := phpDocNamespaceContextAt(contexts, int(n.Range().StartByte)) //nolint:gosec // tree-sitter positions are non-negative
+		info := phpDocNamespaceContextAt(contexts, int(n.StartByte())) //nolint:gosec // tree-sitter positions are non-negative
 		if info == nil {
 			return newEmptyNamespaceInfo()
 		}
@@ -587,14 +587,15 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 		if n == nil {
 			return
 		}
-		switch n.Kind() {
-		case "namespace_use_declaration":
+		switch n.KindId() {
+		case kindIDNamespaceUseDeclaration:
 			// Import declarations are not references; used aliases resolve to
 			// their targets at the reference site, and `use const` never has a
 			// declaration dependency kind.
 			return
-		case "base_clause", "class_interface_clause":
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+		case kindIDBaseClause, kindIDClassInterfaceClause:
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				if isDependencyClassNameNode(child) {
 					addClassName(child)
@@ -603,16 +604,17 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				walk(child)
 			}
 			return
-		case "named_type":
+		case kindIDNamedType:
 			addClassName(n)
 			return
-		case "object_creation_expression":
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+		case kindIDObjectCreationExpression:
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				switch {
 				case isDependencyClassNameNode(child):
 					addClassName(child)
-				case child != nil && child.Kind() == "relative_scope":
+				case child != nil && child.KindId() == kindIDRelativeScope:
 					// self/static/parent class references are resolved through
 					// the local declaration or its parent edge.
 				default:
@@ -620,27 +622,28 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				}
 			}
 			return
-		case "class_constant_access_expression":
+		case kindIDClassConstantAccessExpression:
 			// The first named child is the class scope; the remaining named
 			// children are constant/member names and never dependencies.
 			scope := n.NamedChild(0)
 			switch {
 			case isDependencyClassNameNode(scope):
 				addClassName(scope)
-			case scope != nil && scope.Kind() != "relative_scope":
+			case scope != nil && scope.KindId() != kindIDRelativeScope:
 				walk(scope)
 			}
 			return
-		case "scoped_call_expression":
-			scope := n.ChildByFieldName("scope")
+		case kindIDScopedCallExpression:
+			scope := childByFieldID(n, fieldIDScope)
 			switch {
 			case isDependencyClassNameNode(scope):
 				addClassName(scope)
-			case scope != nil && scope.Kind() != "relative_scope":
+			case scope != nil && scope.KindId() != kindIDRelativeScope:
 				walk(scope)
 			}
-			nameNode := n.ChildByFieldName("name")
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			nameNode := childByFieldID(n, fieldIDName)
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				if child == nil || child.Id() == nodeID(scope) || child.Id() == nodeID(nameNode) {
 					continue
@@ -648,19 +651,20 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				walk(child)
 			}
 			return
-		case "scoped_property_access_expression":
-			scope := n.ChildByFieldName("scope")
+		case kindIDScopedPropertyAccessExpression:
+			scope := childByFieldID(n, fieldIDScope)
 			switch {
 			case isDependencyClassNameNode(scope):
 				addClassName(scope)
-			case scope != nil && scope.Kind() != "relative_scope":
+			case scope != nil && scope.KindId() != kindIDRelativeScope:
 				walk(scope)
 			}
 			return
-		case "member_call_expression", "nullsafe_member_call_expression",
-			"member_access_expression", "nullsafe_member_access_expression":
-			nameNode := n.ChildByFieldName("name")
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+		case kindIDMemberCallExpression, kindIDNullsafeMemberCallExpression,
+			kindIDMemberAccessExpression, kindIDNullsafeMemberAccessExpression:
+			nameNode := childByFieldID(n, fieldIDName)
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				if child != nil && nameNode != nil && child.Id() == nameNode.Id() {
 					continue
@@ -668,8 +672,9 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				walk(child)
 			}
 			return
-		case "attribute":
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+		case kindIDAttribute:
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				if isDependencyClassNameNode(child) {
 					addClassName(child)
@@ -678,8 +683,9 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				walk(child)
 			}
 			return
-		case "use_declaration":
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+		case kindIDUseDeclaration:
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				if isDependencyClassNameNode(child) {
 					addClassName(child)
@@ -688,8 +694,9 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				walk(child)
 			}
 			return
-		case "use_instead_of_clause":
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+		case kindIDUseInsteadOfClause:
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				if isDependencyClassNameNode(child) {
 					addClassName(child)
@@ -698,24 +705,25 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				walk(child)
 			}
 			return
-		case "binary_expression":
-			op := n.ChildByFieldName("operator")
-			right := n.ChildByFieldName("right")
+		case kindIDBinaryExpression:
+			op := childByFieldID(n, fieldIDOperator)
+			right := childByFieldID(n, fieldIDRight)
 			if op != nil && right != nil &&
 				strings.EqualFold(nodeText(op, content), "instanceof") &&
 				isDependencyClassNameNode(right) {
 				addClassName(right)
 			}
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				walk(n.NamedChild(i))
 			}
 			return
-		case "function_call_expression":
-			fn := n.ChildByFieldName("function")
-			args := n.ChildByFieldName("arguments")
+		case kindIDFunctionCallExpression:
+			fn := childByFieldID(n, fieldIDFunction)
+			args := childByFieldID(n, fieldIDArguments)
 			if fn != nil {
-				switch fn.Kind() {
-				case "name", "qualified_name", "relative_name":
+				switch fn.KindId() {
+				case kindIDName, kindIDQualifiedName, kindIDRelativeName:
 					info := contextAt(fn)
 					for _, candidate := range FunctionCallCandidates(info, nodeText(fn, content)) {
 						deps.record(candidate)
@@ -727,7 +735,8 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 			if args != nil {
 				walk(args)
 			}
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				child := n.NamedChild(i)
 				if child == nil || child.Id() == nodeID(fn) || child.Id() == nodeID(args) {
 					continue
@@ -735,23 +744,26 @@ func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol
 				walk(child)
 			}
 			return
-		case "property_declaration":
+		case kindIDPropertyDeclaration:
 			recordPropertyDocblockTemplates(n, doc, propertyTemplates)
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				walk(n.NamedChild(i))
 			}
 			return
-		case "property_promotion_parameter":
+		case kindIDPropertyPromotionParameter:
 			recordPromotedPropertyDocblockTemplates(n, doc, propertyTemplates)
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				walk(n.NamedChild(i))
 			}
 			return
-		case "comment":
+		case kindIDComment:
 			docScan.collectComment(n, doc)
 			return
 		default:
-			for i := uint(0); i < n.NamedChildCount(); i++ {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
 				walk(n.NamedChild(i))
 			}
 		}
@@ -783,16 +795,17 @@ func recordPropertyDocblockTemplates(decl *treesitter.Node, doc *Document, out m
 	if len(names) == 0 {
 		return
 	}
-	for i := uint(0); i < decl.NamedChildCount(); i++ {
+	count := decl.NamedChildCount()
+	for i := uint(0); i < count; i++ {
 		elem := decl.NamedChild(i)
-		if elem == nil || elem.Kind() != "property_element" {
+		if elem == nil || elem.KindId() != kindIDPropertyElement {
 			continue
 		}
-		name := elem.ChildByFieldName("name")
+		name := childByFieldID(elem, fieldIDName)
 		if name == nil {
 			continue
 		}
-		start := uint32(name.Range().StartByte) //nolint:gosec // tree-sitter positions are non-negative
+		start := uint32(name.StartByte()) //nolint:gosec // tree-sitter positions are non-negative
 		out[start] = names
 	}
 }
@@ -824,11 +837,11 @@ func recordPromotedPropertyDocblockTemplates(param *treesitter.Node, doc *Docume
 	if len(names) == 0 {
 		return
 	}
-	name := param.ChildByFieldName("name")
+	name := childByFieldID(param, fieldIDName)
 	if name == nil {
 		return
 	}
-	start := uint32(name.Range().StartByte) //nolint:gosec // tree-sitter positions are non-negative
+	start := uint32(name.StartByte()) //nolint:gosec // tree-sitter positions are non-negative
 	out[start] = names
 }
 
@@ -883,7 +896,7 @@ func (s *docBlockDependencyScan) collectComment(comment *treesitter.Node, doc *D
 	for name := range templates {
 		s.templates[name] = struct{}{}
 	}
-	info := phpDocNamespaceContextAt(s.contexts, int(comment.Range().StartByte)) //nolint:gosec // tree-sitter positions are non-negative
+	info := phpDocNamespaceContextAt(s.contexts, int(comment.StartByte())) //nolint:gosec // tree-sitter positions are non-negative
 	if info == nil {
 		info = newEmptyNamespaceInfo()
 	}
@@ -1037,12 +1050,13 @@ func docBlockTemplateNames(comment *treesitter.Node, text string, doc *Document)
 	add(text)
 	sawNamedDeclaration := false
 	for cur := comment.Parent(); cur != nil; cur = cur.Parent() {
-		if !sawNamedDeclaration && isNamedScopeKind(cur.Kind()) {
+		kindID := cur.KindId()
+		if !sawNamedDeclaration && isNamedScopeKindID(kindID) {
 			add(precedingDocComment(cur, doc))
 			sawNamedDeclaration = true
 			continue
 		}
-		if !isClassLikeNodeKind(cur.Kind()) {
+		if !isClassLikeNodeKindID(kindID) {
 			continue
 		}
 		add(precedingDocComment(cur, doc))
