@@ -21,10 +21,14 @@ import (
 )
 
 type Indexer struct {
-	storage           *store.Storage
-	rootPath          string
-	workspaceRoots    []string
-	workspaceRootsMu  sync.RWMutex
+	storage          *store.Storage
+	rootPath         string
+	workspaceRoots   []string
+	workspaceRootsMu sync.RWMutex
+	// rootGenerations identifies asynchronous scans for added roots. It is
+	// lazily initialized because some tests construct Indexer literals directly.
+	rootGenerations   map[string]uint64
+	rootGenerationSeq uint64
 	workers           int
 	ctx               context.Context
 	cancel            context.CancelFunc
@@ -571,26 +575,95 @@ func (i *Indexer) AddWorkspaceRoot(root string) {
 	if root == "" {
 		return
 	}
+	root = filepath.Clean(root)
 
+	// Serialize registration with removal. The lock is held only for the
+	// registration itself; the asynchronous scan takes its read lock later.
+	i.reindexMu.Lock()
 	i.workspaceRootsMu.Lock()
 	for _, existing := range i.workspaceRoots {
-		if existing == root {
+		if filepath.Clean(existing) == root {
 			i.workspaceRootsMu.Unlock()
+			i.reindexMu.Unlock()
 			return
 		}
 	}
+	if i.rootGenerations == nil {
+		i.rootGenerations = make(map[string]uint64)
+	}
+	i.rootGenerationSeq++
+	generation := i.rootGenerationSeq
+	i.rootGenerations[root] = generation
 	i.workspaceRoots = append(i.workspaceRoots, root)
 	i.workspaceRootsMu.Unlock()
+	i.reindexMu.Unlock()
 
 	go func() {
-		if err := i.indexRoot(root); err != nil {
+		if err := i.indexRoot(root, generation); err != nil {
 			logger.Error("failed to index added workspace root", "root", root, "error", err)
 		}
 	}()
 }
 
+// RemoveWorkspaceRoot removes a workspace root and its persisted workspace rows.
+// The write lock waits for any added-root scan to finish before cleaning storage.
+func (i *Indexer) RemoveWorkspaceRoot(root string) error {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return nil
+	}
+	root = filepath.Clean(root)
+
+	// Initial workers are not covered by reindexMu, so drain them first before
+	// clearing rows. Otherwise their final flush can repopulate this root.
+	i.waitForStartedInitialReady()
+
+	i.reindexMu.Lock()
+	defer i.reindexMu.Unlock()
+
+	i.workspaceRootsMu.Lock()
+	registered := false
+	remaining := make([]string, 0, len(i.workspaceRoots))
+	for _, existing := range i.workspaceRoots {
+		if filepath.Clean(existing) == root {
+			registered = true
+		} else {
+			remaining = append(remaining, existing)
+		}
+	}
+	if !registered {
+		i.workspaceRootsMu.Unlock()
+		return nil
+	}
+	// Invalidate the registration before cleanup. A scan that was launched for
+	// this registration must not be allowed to write into a later re-add.
+	delete(i.rootGenerations, root)
+	i.workspaceRootsMu.Unlock()
+
+	if err := i.storage.ClearWorkspaceRoot(root, remaining); err != nil {
+		return err
+	}
+
+	i.workspaceRootsMu.Lock()
+	for n, existing := range i.workspaceRoots {
+		if filepath.Clean(existing) == root {
+			i.workspaceRoots = append(i.workspaceRoots[:n], i.workspaceRoots[n+1:]...)
+			break
+		}
+	}
+	i.workspaceRootsMu.Unlock()
+	return nil
+}
+
+func (i *Indexer) workspaceRootGenerationMatches(root string, generation uint64) bool {
+	root = filepath.Clean(root)
+	i.workspaceRootsMu.RLock()
+	defer i.workspaceRootsMu.RUnlock()
+	return generation != 0 && i.rootGenerations[root] == generation
+}
+
 // indexRoot indexes PHP files already present under root without clearing existing state.
-func (i *Indexer) indexRoot(root string) error {
+func (i *Indexer) indexRoot(root string, generation uint64) error {
 	i.waitForStartedInitialReady()
 
 	i.reindexMu.RLock()
@@ -598,6 +671,9 @@ func (i *Indexer) indexRoot(root string) error {
 
 	if i.isStopped() {
 		return fmt.Errorf("indexer stopped")
+	}
+	if !i.workspaceRootGenerationMatches(root, generation) {
+		return nil
 	}
 
 	var files []string
@@ -1131,7 +1207,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	}()
 
 	extractStart := time.Now()
-	symbols, err := analysis.ExtractSymbols(doc)
+	symbols, rawSymbols, phpdocSymbols, deps, err := extractSemanticSymbols(doc)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract symbols: %w", err)
 	}
@@ -1140,10 +1216,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	// payload carries the raw extraction symbols (before local resolution), the
 	// raw PHPDoc symbols (before FilePath assignment) and the full extraction
 	// namespace state instead of the post-resolution in-memory cache fields.
-	rawSymbols := symbols
-	symbols, deps := analysis.ResolveLocalUsageTypesWithDeps(doc, symbols)
 	declared := analysis.DeclaredDependencyNames(symbols)
-	phpdocSymbols := analysis.ExtractPhpDocUsageSymbols(doc)
 	needsPass2 := doc.HasPass2SensitiveUsage()
 	if !needsPass2 {
 		for idx := range phpdocSymbols {
@@ -1454,8 +1527,22 @@ type reindexResult struct {
 	mtimeNs  int64
 	size     int64
 	symbols  []analysis.Symbol
+	deps     []string
 	ignored  bool
 	err      error
+}
+
+// extractSemanticSymbols is the single semantic extraction path used by both
+// initial indexing and full reindexing. The raw symbols are returned separately
+// because initial indexing may retain them for its Pass 2 spill payload.
+func extractSemanticSymbols(doc *analysis.Document) (symbols, rawSymbols, phpdocSymbols []analysis.Symbol, deps []string, err error) {
+	rawSymbols, err = analysis.ExtractSymbols(doc)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	symbols, deps = analysis.ResolveLocalUsageTypesWithDeps(doc, rawSymbols)
+	phpdocSymbols = analysis.ExtractPhpDocUsageSymbols(doc)
+	return symbols, rawSymbols, phpdocSymbols, deps, nil
 }
 
 func (i *Indexer) buildReindexResult(filePath string) reindexResult {
@@ -1504,20 +1591,19 @@ func (i *Indexer) buildReindexResult(filePath string) reindexResult {
 	}()
 
 	extractStart := time.Now()
-	symbols, err := analysis.ExtractSymbols(doc)
+	symbols, _, phpdocSymbols, deps, err := extractSemanticSymbols(doc)
 	if err != nil {
 		return reindexResult{filePath: filePath, err: fmt.Errorf("failed to extract symbols: %w", err)}
 	}
-	symbols = analysis.ResolveLocalUsageTypes(doc, symbols)
-	for _, s := range analysis.ExtractPhpDocUsageSymbols(doc) {
-		s.FilePath = filePath
-		symbols = append(symbols, s)
+	for idx := range phpdocSymbols {
+		phpdocSymbols[idx].FilePath = filePath
 	}
+	symbols = append(symbols, phpdocSymbols...)
 	if i.profile {
 		atomic.AddInt64(&i.profileStats.extractNs, time.Since(extractStart).Nanoseconds())
 	}
 
-	return reindexResult{filePath: filePath, mtimeNs: mtimeNs, size: size, symbols: symbols}
+	return reindexResult{filePath: filePath, mtimeNs: mtimeNs, size: size, symbols: symbols, deps: deps}
 }
 
 func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
@@ -1642,7 +1728,7 @@ func (i *Indexer) ReindexAll(progressCallback ProgressCallback) error {
 			continue
 		}
 
-		batch = append(batch, store.FileSymbols{FilePath: res.filePath, MtimeNs: res.mtimeNs, Size: res.size, Symbols: res.symbols})
+		batch = append(batch, store.FileSymbols{FilePath: res.filePath, MtimeNs: res.mtimeNs, Size: res.size, Symbols: res.symbols, Deps: res.deps})
 		if len(batch) >= i.batchSize {
 			flushBatch()
 		}

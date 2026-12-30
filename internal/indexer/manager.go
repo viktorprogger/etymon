@@ -129,6 +129,11 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 		callbacks := wrapMultiRootCallback(len(config.WorkspaceRoots), config.ProgressCallback)
 		for i, root := range config.WorkspaceRoots {
 			dbPath := getDefaultDBPath(root)
+			// A configured path is unambiguous for one per-folder root; keep
+			// isolated defaults for multiple roots.
+			if len(config.WorkspaceRoots) == 1 && config.DBPath != "" {
+				dbPath = config.DBPath
+			}
 
 			idxConfig := IndexerConfig{
 				RootPath:                root,
@@ -473,14 +478,16 @@ func (m *Manager) AddRoot(root string, fileContentReader func(string) ([]byte, e
 }
 
 // RemoveRoot stops and removes the indexer for the given workspace root.
-// In shared mode this is a no-op.
 func (m *Manager) RemoveRoot(root string) {
-	if m.sharedIndexer != nil {
-		return
-	}
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.sharedIndexer != nil {
+		if err := m.sharedIndexer.RemoveWorkspaceRoot(root); err != nil {
+			logger.Error("failed to remove shared workspace root", "root", root, "error", err)
+		}
+		return
+	}
 
 	idx, exists := m.indexers[root]
 	if !exists {

@@ -25,8 +25,8 @@ func TestNew(t *testing.T) {
 				if cfg.ServerName != "php-etymon" {
 					t.Errorf("ServerName = %v, want php-etymon", cfg.ServerName)
 				}
-				if cfg.ServerVersion != "1.0.0" {
-					t.Errorf("ServerVersion = %v, want 1.0.0", cfg.ServerVersion)
+				if cfg.ServerVersion != "0.3.1" {
+					t.Errorf("ServerVersion = %v, want 0.3.1", cfg.ServerVersion)
 				}
 				if cfg.RootPath != "/test/project" {
 					t.Errorf("RootPath = %v, want /test/project", cfg.RootPath)

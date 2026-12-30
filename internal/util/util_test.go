@@ -65,7 +65,7 @@ func TestPathToURI(t *testing.T) {
 		{
 			name:     "path with spaces",
 			path:     "/home/user/my project/file.php",
-			expected: "file:///home/user/my project/file.php",
+			expected: "file:///home/user/my%20project/file.php",
 		},
 		{
 			name:     "empty path",

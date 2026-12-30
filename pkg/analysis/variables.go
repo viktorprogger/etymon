@@ -202,6 +202,101 @@ func variablePathAt(doc *Document, offset int) ([]*treesitter.Node, *treesitter.
 	return path, nil, ErrNoVariableAtPosition
 }
 
+// scopeDeclaresGlobal reports whether scope contains a global declaration for
+// name. Nested function-like scopes are deliberately not inspected.
+func scopeDeclaresGlobal(scope *treesitter.Node, name string, content []byte) bool {
+	if scope == nil {
+		return false
+	}
+	var walk func(*treesitter.Node) bool
+	walk = func(n *treesitter.Node) bool {
+		if n == nil {
+			return false
+		}
+		if n != scope && isScopeKindID(n.KindId()) {
+			return false
+		}
+		if n.Kind() == "global_declaration" {
+			var hasName func(*treesitter.Node) bool
+			hasName = func(child *treesitter.Node) bool {
+				if child == nil {
+					return false
+				}
+				if child.KindId() == kindIDVariableName {
+					return strings.TrimPrefix(nodeTextBytes(child, content), "$") == name
+				}
+				for i := uint(0); i < child.NamedChildCount(); i++ {
+					if hasName(child.NamedChild(i)) {
+						return true
+					}
+				}
+				return false
+			}
+			if hasName(n) {
+				return true
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			if walk(n.NamedChild(i)) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(scope)
+}
+
+func hasTopLevelVariable(root *treesitter.Node, name string, content []byte) bool {
+	var walk func(*treesitter.Node) bool
+	walk = func(n *treesitter.Node) bool {
+		if n == nil {
+			return false
+		}
+		if n != root && isScopeKindID(n.KindId()) {
+			return false
+		}
+		if n.KindId() == kindIDVariableName && !isPropertyDeclarationVariable(n) {
+			return strings.TrimPrefix(nodeTextBytes(n, content), "$") == name
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			if walk(n.NamedChild(i)) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
+// globalRenameEdits collects a document-level binding and the scopes that
+// explicitly alias it. It is only used when a top-level binding exists.
+func globalRenameEdits(root *treesitter.Node, name, newName string, content []byte) []RangeEdit {
+	var edits []RangeEdit
+	var walk func(*treesitter.Node, bool)
+	walk = func(n *treesitter.Node, linked bool) {
+		if n == nil {
+			return
+		}
+		if n != root && isScopeKindID(n.KindId()) {
+			allowed := scopeDeclaresGlobal(n, name, content)
+			if !allowed && linked && isClosureKindID(n.KindId()) {
+				allowed = closureCaptures(n, name, content)
+			}
+			linked = allowed
+		}
+		if linked && n.KindId() == kindIDVariableName {
+			if strings.TrimPrefix(nodeTextBytes(n, content), "$") == name && !isPropertyDeclarationVariable(n) {
+				edits = append(edits, RangeEdit{Start: int(n.StartByte()), End: int(n.EndByte()), Text: "$" + newName})
+			}
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i), linked)
+		}
+	}
+	walk(root, true)
+	return edits
+}
+
 // CollectVariableRenameEdits returns edits renaming the variable at offset
 // within its lexical scope. It follows closure `use` clauses, arrow-function
 // inheritance, and parameter shadowing; nested named functions are independent
@@ -232,6 +327,34 @@ func CollectVariableRenameEdits(doc *Document, offset int, newName string) ([]Ra
 	for _, node := range path {
 		if isScopeKindID(node.KindId()) {
 			scopes = append(scopes, node)
+		}
+	}
+
+	// An explicit global aliases a document-level binding when one is present.
+	// Only closure layers that already capture the name may connect the
+	// selection to an enclosing global scope.
+	globalScope := -1
+	for i := len(scopes) - 1; i >= 0; i-- {
+		if scopeDeclaresGlobal(scopes[i], oldName, doc.Content) {
+			linked := true
+			for j := i + 1; j < len(scopes); j++ {
+				if !closureCaptures(scopes[j], oldName, doc.Content) {
+					linked = false
+					break
+				}
+			}
+			if linked {
+				globalScope = i
+			}
+			break
+		}
+	}
+	if (len(scopes) == 0 || globalScope >= 0) && hasTopLevelVariable(doc.Tree.RootNode(), oldName, doc.Content) {
+		if len(scopes) == 0 || globalScope >= 0 {
+			edits := globalRenameEdits(doc.Tree.RootNode(), oldName, newName, doc.Content)
+			if len(edits) > 0 {
+				return edits, nil
+			}
 		}
 	}
 

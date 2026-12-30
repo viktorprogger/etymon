@@ -114,7 +114,8 @@ func positionBeforeOrEqual(a, b protocol.Position) bool {
 }
 
 // askRenameMode asks whether to rename one declaration or the whole override
-// family. nil context or a client without Call falls back to a single rename.
+// family. nil context or a client without Call falls back to a single rename;
+// an unanswered client callback dismisses the rename.
 func (s *Server) askRenameMode(ctx *glsp.Context, member string, declarations int) renameMode {
 	if ctx == nil || ctx.Call == nil {
 		return renameSingle
@@ -130,10 +131,8 @@ func (s *Server) askRenameMode(ctx *glsp.Context, member string, declarations in
 	var result *protocol.MessageActionItem
 	ctx.Call(string(protocol.ServerWindowShowMessageRequest), params, &result)
 	if result == nil {
-		// The protocol cannot distinguish dismissal from a failed call here;
-		// prefer the safe single-declaration rename.
-		logger.Warn("rename mode dialog returned no choice; renaming one declaration", "member", member)
-		return renameSingle
+		logger.Warn("rename mode dialog returned no choice; dismissing rename", "member", member)
+		return renameDismiss
 	}
 	switch result.Title {
 	case "Rename method and all overrides":

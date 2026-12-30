@@ -82,7 +82,7 @@ jobs:
         fi
         COMMIT=$(git rev-parse HEAD)
         DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-        LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}"
+        LDFLAGS="-s -w -X github.com/viktorprogger/php-etymon/internal/config.Version=${VERSION} -X github.com/viktorprogger/php-etymon/internal/config.Commit=${COMMIT} -X github.com/viktorprogger/php-etymon/internal/config.Date=${DATE}"
 
         for arch in amd64 arm64; do
           GOOS=darwin GOARCH=${arch} CGO_ENABLED=1 \
@@ -109,7 +109,7 @@ jobs:
           archive="php-etymon_${VERSION}_Darwin_${arch_name}.tar.gz"
           dir="dist/php-etymon_darwin_${arch}"
           cp README.md ARCHITECTURE.md CONTRIBUTING.md "${dir}/" 2>/dev/null || true
-          cp LICENSE* "${dir}/" 2>/dev/null || true
+          cp LICENSE* NOTICE "${dir}/" 2>/dev/null || true
           tar -czf "release/${archive}" -C "${dir}" .
         done
 

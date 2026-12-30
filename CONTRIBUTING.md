@@ -22,7 +22,7 @@ This project adheres to a code of conduct that all contributors are expected to 
 
 ### Prerequisites
 
-- Go 1.21 or later
+- Go 1.26 or later
 - Git
 - A PHP project for testing (optional)
 
@@ -31,12 +31,12 @@ This project adheres to a code of conduct that all contributors are expected to 
 1. Fork the repository on GitHub
 2. Clone your fork locally:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/php-etymon.git
-   cd php-etymon
+   git clone https://github.com/YOUR_USERNAME/etymon.git
+   cd etymon
    ```
 3. Add the upstream repository:
    ```bash
-   git remote add upstream https://github.com/viktorprogger/php-etymon.git
+   git remote add upstream https://github.com/viktorprogger/etymon.git
    ```
 
 ## Development Setup
@@ -79,14 +79,14 @@ php-etymon/
 ├── internal/             # Private packages
 │   ├── config/           # Configuration management
 │   ├── errors/           # Error types
+│   ├── indexer/          # File indexing
 │   ├── logger/           # Structured logging
+│   ├── lsp/              # LSP utilities
 │   ├── server/           # LSP server implementation
+│   ├── store/            # Storage layer
 │   └── util/             # Utilities
 ├── pkg/                  # Public packages
-│   ├── analysis/         # PHP code analysis
-│   ├── indexer/          # File indexing
-│   ├── lsp/              # LSP utilities
-│   └── store/            # Storage layer
+│   └── analysis/         # PHP code analysis
 └── test/                 # Integration tests
 ```
 
@@ -150,7 +150,7 @@ func (s *Server) CreateHandler() protocol.Handler {
 
 1. Add tree-sitter query to `pkg/analysis/queries/`
 2. Implement extraction in `pkg/analysis/extractor.go`
-3. Update storage schema if needed in `pkg/store/storage.go`
+3. Update storage schema if needed in `internal/store/storage.go`
 4. Add tests with fixtures in `pkg/analysis/*_test.go`
 
 ### Environment Variables
@@ -403,10 +403,10 @@ For questions:
 
 ### Performance Profiling
 
+The standalone profiling command writes CPU and heap profiles for a complete index run:
+
 ```bash
-export PHP_LSP_PROFILE=true
-# Run server
-# Analyze with pprof
+go run ./cmd/profile-index --root /path/to/php-project --cpu cpu.prof --mem mem.prof
 go tool pprof cpu.prof
 ```
 
@@ -428,7 +428,7 @@ SELECT * FROM symbols LIMIT 10;
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the same license as the project.
+By contributing, you agree that your contributions will be licensed under the [GNU Affero General Public License, version 3 or any later version](LICENSE).
 
 ## Recognition
 

@@ -24,18 +24,23 @@ import (
 
 func URIToPath(uri protocol.DocumentUri) (string, error) {
 	uriStr := uri
-	if !strings.HasPrefix(uriStr, "file://") {
+	parsed, err := url.Parse(uriStr)
+	if err != nil || parsed.Scheme != "file" || !strings.HasPrefix(uriStr, "file://") {
+		if err != nil {
+			return "", errors.Wrap("URIToPath", fmt.Errorf("%w: %v", errors.ErrInvalidURI, err))
+		}
 		return "", errors.Wrap("URIToPath", fmt.Errorf("%w: %s", errors.ErrInvalidURI, uriStr))
 	}
 
-	parsed, err := url.Parse(uriStr)
-	if err != nil {
-		return "", errors.Wrap("URIToPath", fmt.Errorf("%w: %v", errors.ErrInvalidURI, err))
+	path := parsed.Path
+	if parsed.Host != "" && !strings.EqualFold(parsed.Host, "localhost") {
+		path = "//" + parsed.Host + path
 	}
 
-	path := parsed.Path
-	if runtime.GOOS == "windows" && isWindowsPath(path) {
-		path = strings.TrimPrefix(path, "/")
+	if runtime.GOOS == "windows" {
+		if isWindowsPath(parsed.Path) && (parsed.Host == "" || strings.EqualFold(parsed.Host, "localhost")) {
+			path = strings.TrimPrefix(path, "/")
+		}
 		path = filepath.FromSlash(path)
 	}
 
@@ -49,10 +54,33 @@ func isWindowsPath(path string) bool {
 }
 
 func PathToURI(path string) protocol.DocumentUri {
-	if runtime.GOOS == "windows" && len(path) > 1 && path[1] == ':' {
-		path = "/" + filepath.ToSlash(path)
+	if path == "" {
+		return "file://"
 	}
-	return "file://" + path
+
+	parsed := url.URL{Scheme: "file"}
+
+	if runtime.GOOS == "windows" {
+		path = filepath.ToSlash(path)
+		if strings.HasPrefix(path, "//") {
+			uncPath := strings.TrimPrefix(path, "//")
+			if slash := strings.IndexByte(uncPath, '/'); slash >= 0 {
+				parsed.Host = uncPath[:slash]
+				parsed.Path = uncPath[slash:]
+			} else {
+				parsed.Host = uncPath
+			}
+		} else {
+			if len(path) > 1 && path[1] == ':' {
+				path = "/" + path
+			}
+			parsed.Path = path
+		}
+	} else {
+		parsed.Path = path
+	}
+
+	return protocol.DocumentUri(parsed.String())
 }
 
 func PointToOffset(content []byte, line, col int) int {

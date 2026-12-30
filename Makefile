@@ -1,4 +1,4 @@
-.PHONY: build test lint clean install coverage help fmt vet staticcheck docker docker-build docker-run ci-test ci-lint release-snapshot release-check
+.PHONY: build test lint clean install coverage help fmt vet staticcheck ci-test ci-lint release-snapshot release-check
 
 help:
 	@echo "Available targets:"
@@ -11,8 +11,6 @@ help:
 	@echo "  clean           - Remove build artifacts"
 	@echo "  install         - Install php-etymon to GOPATH/bin"
 	@echo "  coverage        - Generate test coverage report"
-	@echo "  docker-build    - Build Docker image"
-	@echo "  docker-run      - Run Docker container"
 	@echo "  ci-test         - Run CI test suite locally"
 	@echo "  ci-lint         - Run CI lint suite locally"
 	@echo "  release-snapshot- Build release snapshot with GoReleaser"
@@ -56,14 +54,6 @@ coverage:
 	@go tool cover -html=coverage.txt -o coverage.html
 	@echo "Coverage report generated: coverage.html"
 	@go tool cover -func=coverage.txt | grep total
-
-docker-build:
-	@echo "Building Docker image..."
-	@docker build -t php-etymon:latest .
-
-docker-run:
-	@echo "Running Docker container..."
-	@docker run --rm -it php-etymon:latest --version
 
 ci-test:
 	@echo "Running CI test suite..."

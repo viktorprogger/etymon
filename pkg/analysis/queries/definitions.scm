@@ -50,6 +50,13 @@
   name: (variable_name) @property_name
 )
 
+; By-reference promoted parameters wrap the variable_name in a by_ref node.
+; Capture the inner variable so its range and declared type match ordinary
+; promoted properties.
+(property_promotion_parameter
+  name: (by_ref (variable_name) @property_name)
+)
+
 ; Find symbol usages
 (qualified_name) @usage
 

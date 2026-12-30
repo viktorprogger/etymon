@@ -73,7 +73,7 @@ func New(rootPath string, initOptions map[string]any) (*Config, error) {
 
 	cfg := &Config{
 		ServerName:     "php-etymon",
-		ServerVersion:  "1.0.0",
+		ServerVersion:  Version,
 		RootPath:       rootPath,
 		WorkspaceRoots: []string{rootPath},
 		MultiRootMode:  multiRootMode,

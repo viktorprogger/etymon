@@ -22,7 +22,9 @@ php-etymon/
 ├── internal/             # Private application code
 │   ├── config/           # Configuration management
 │   ├── errors/           # Error types and handling
+│   ├── indexer/          # Background file indexing
 │   ├── logger/           # Structured logging
+│   ├── lsp/              # LSP-specific utilities
 │   ├── server/           # LSP server implementation
 │   │   ├── server.go     # Server lifecycle and state
 │   │   ├── document.go   # Document state management
@@ -30,12 +32,10 @@ php-etymon/
 │   │   ├── textdocument.go  # Text document handlers
 │   │   ├── rename.go     # Rename operations
 │   │   └── workspace.go  # Workspace operations
+│   ├── store/            # SQLite storage layer
 │   └── util/             # Utility functions
 ├── pkg/                  # Public packages
-│   ├── analysis/         # PHP code analysis (tree-sitter)
-│   ├── indexer/          # Background file indexing
-│   ├── lsp/              # LSP-specific utilities
-│   └── store/            # SQLite storage layer
+│   └── analysis/         # PHP code analysis (tree-sitter)
 └── test/                 # Integration tests
 ```
 
@@ -62,7 +62,7 @@ The server package implements the LSP protocol handlers and manages the server l
 - DocumentManager uses RWMutex for concurrent access
 - Graceful degradation when indexer not ready
 
-### 2. Indexer (`pkg/indexer/`)
+### 2. Indexer (`internal/indexer/`)
 
 Background indexer that parses PHP files and stores symbols in SQLite.
 
@@ -106,7 +106,7 @@ object - typically from `main` or the package that owns the tree-sitter setup -
 or must not import it into that process at all. See the package documentation in
 `pkg/analysis/doc.go`.
 
-### 4. Storage (`pkg/store/`)
+### 4. Storage (`internal/store/`)
 
 SQLite-based persistent storage for symbols and relationships.
 
@@ -118,7 +118,7 @@ SQLite-based persistent storage for symbols and relationships.
 - `trait_uses`: Class/trait membership created by trait use declarations
 - `trait_aliases`: Trait method adaptations (`as` aliases, visibility changes, `insteadof` exclusions)
 - `file_deps`: File-to-FQCN dependency edges for two-pass scheduling
-- `file_state`: file mtime/size plus `origin` (`workspace` or `stub`) and `origin_root`; stub files are read-only, Pass 1 only, and never returned as user-facing reference positions
+- `file_state`: file mtime/size plus `origin` (`workspace` or internal `stub`) and `origin_root`; stub handling is internal preparation, not a supported user-facing configuration in this release
 
 **Type resolution**:
 - Pass 1 parses, extracts, and stores declarations and usages, records the
@@ -391,7 +391,7 @@ pkg/analysis/
   ├── phpdoc_test.go         # PHPDoc parsing tests
   └── testdata/              # Test fixtures
 
-pkg/store/
+internal/store/
   ├── storage_test.go        # Database tests
   └── testdata/
 

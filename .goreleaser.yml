@@ -42,9 +42,9 @@ builds:
         goarch: arm64
     ldflags:
       - -s -w
-      - -X main.version={{.Version}}
-      - -X main.commit={{.Commit}}
-      - -X main.date={{.Date}}
+      - -X github.com/viktorprogger/php-etymon/internal/config.Version={{.Version}}
+      - -X github.com/viktorprogger/php-etymon/internal/config.Commit={{.Commit}}
+      - -X github.com/viktorprogger/php-etymon/internal/config.Date={{.Date}}
     flags:
       - -trimpath
 
@@ -67,6 +67,7 @@ archives:
       - ARCHITECTURE.md
       - CONTRIBUTING.md
       - LICENSE*
+      - NOTICE
 
 checksum:
   name_template: 'checksums.txt'

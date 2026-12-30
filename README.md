@@ -31,14 +31,14 @@ php-etymon/
 ├── internal/             # Private application code
 │   ├── config/           # Configuration management
 │   ├── errors/           # Typed error handling
+│   ├── indexer/          # Background file indexing
 │   ├── logger/           # Structured logging
+│   ├── lsp/              # LSP-specific utilities
 │   ├── server/           # LSP server implementation
+│   ├── store/            # SQLite storage layer
 │   └── util/             # Utility functions
 └── pkg/                  # Public packages
-    ├── analysis/         # PHP code analysis (tree-sitter)
-    ├── indexer/          # Background file indexing
-    ├── lsp/              # LSP-specific utilities
-    └── store/            # SQLite storage layer
+    └── analysis/         # PHP code analysis (tree-sitter)
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation.
@@ -71,8 +71,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation.
 
 ```bash
 # Clone the repository
-git clone https://github.com/viktorprogger/php-etymon.git
-cd php-etymon
+git clone https://github.com/viktorprogger/etymon.git
+cd etymon
 
 # Install dependencies
 go mod download
@@ -88,24 +88,10 @@ make install
 
 ## Testing
 
-Run the basic functionality test:
+Run the complete test suite:
 
 ```bash
-go run test_basic.go
-```
-
-Expected output:
-```
-Using simple regex-based symbol extraction (tree-sitter disabled)
-Testing PHP LSP basic functionality...
-✓ Parsing successful
-✓ Extracted 2 symbols
-  - App\Models\User (class)
-  - App\Models\User::getName (method)
-✓ Symbol indexing successful
-✓ Found definition: App\Models\User at test_temp.php:1
-✓ Found 1 children of Model
-All tests passed! PHP LSP server is working correctly.
+go test ./... -count=1
 ```
 
 ## Usage with Editors
@@ -151,7 +137,6 @@ You can override this via LSP initialization options:
 - `PHP_LSP_BATCH_SIZE` - Batch size for indexing (default: `100`)
 - `PHP_LSP_MAX_FILE_SIZE` - Max file size to index in bytes (default: unlimited)
 - `PHP_LSP_SKIP_PATH_SUBSTRINGS` - Comma-separated paths to skip (e.g., `vendor,node_modules`)
-- `PHP_LSP_STUB_PATHS` - Comma-separated read-only stub roots for stdlib/extension/package types (e.g., php-stubs directories); also settable as `stubPaths` initialization option
 - `PHP_LSP_PROFILE` - Enable profiling (default: `false`)
 - `PHP_LSP_INDEX_LOG` - Enable per-file index logging (default: `false`)
 
@@ -188,7 +173,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed architecture documentation.
 
 1. **New LSP Handlers**: Add handler methods to `Server` struct in `internal/server/`
 2. **Analysis Features**: Add tree-sitter queries to `pkg/analysis/queries/`
-3. **Storage Queries**: Add methods to `pkg/store/storage.go`
+3. **Storage Queries**: Add methods to `internal/store/storage.go`
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed contribution guidelines.
 
@@ -218,11 +203,10 @@ Main areas for contribution:
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - Detailed architecture documentation
 - [CONTRIBUTING.md](CONTRIBUTING.md) - Contribution guidelines
-- [REFACTORING_PROGRESS.md](REFACTORING_PROGRESS.md) - Refactoring progress tracking
 
 ## License
 
-[Add your license here]
+PHP Etymon is licensed under the [GNU Affero General Public License, version 3 or any later version](LICENSE). Attribution details are in [NOTICE](NOTICE).
 
 ## Acknowledgments
 

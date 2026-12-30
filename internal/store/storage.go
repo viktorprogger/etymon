@@ -17,7 +17,7 @@ import (
 	"github.com/viktorprogger/php-etymon/pkg/analysis"
 )
 
-const IndexFormatVersion = 36
+const IndexFormatVersion = 37
 
 //go:embed schema.sql
 var schemaSQL string
@@ -2069,6 +2069,64 @@ func (s *Storage) ClearFile(filePath string) error {
 	}
 
 	return tx.Commit()
+}
+
+// ClearWorkspaceRoot removes workspace-origin files under root that are not
+// covered by a remaining workspace root. It uses persisted paths so files
+// deleted from disk are removed as well.
+func (s *Storage) ClearWorkspaceRoot(root string, remainingRoots []string) error {
+	root = filepath.Clean(root)
+	remaining := make([]string, 0, len(remainingRoots))
+	for _, candidate := range remainingRoots {
+		remaining = append(remaining, filepath.Clean(candidate))
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback after commit is a no-op
+
+	rows, err := tx.Query("SELECT file_path, origin FROM file_state")
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for rows.Next() {
+		var path, origin string
+		if err := rows.Scan(&path, &origin); err != nil {
+			rows.Close()
+			return err
+		}
+		if ParseOrigin(origin) == OriginStub || !pathUnderRoot(path, root) {
+			continue
+		}
+		covered := false
+		for _, candidate := range remaining {
+			if pathUnderRoot(path, candidate) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			paths = append(paths, path)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := deleteFilesTx(tx, paths); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func pathUnderRoot(path, root string) bool {
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // ClearStubsNotUnder removes stub-origin files whose root is no longer
