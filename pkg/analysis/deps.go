@@ -85,12 +85,15 @@ func (d *dependencyRecorder) PropertyOwner(class, property string) (string, bool
 // ResolveLocalUsageTypesWithDeps runs one local resolution pass and also
 // returns the dependency names that Pass 2 must wait for. The dependency
 // recorder never resolves lookups, so the rewritten symbols match
-// ResolveLocalUsageTypes while avoiding a second AST walk.
+// ResolveLocalUsageTypes while collecting AST dependencies during that same
+// traversal instead of walking the tree a second time.
 func ResolveLocalUsageTypesWithDeps(doc *Document, symbols []Symbol) ([]Symbol, []string) {
 	recorder := &dependencyRecorder{deps: make(map[string]struct{})}
-	r, out := resolveUsageTypes(doc, symbols, recorder)
-	deps, excluded, propertyTemplates := collectTypeDependencies(doc, r, recorder.deps, symbols)
-	return sanitizeSymbolDependencyMetadata(out, excluded, propertyTemplates), deps
+	deps := newDependencySet()
+	scan := newASTDependencyCollector(deps, doc, symbols, fileTemplateNames(symbols), true)
+	r, out := resolveUsageTypesWithDependencyScan(doc, symbols, recorder, scan)
+	names, excluded, propertyTemplates := finalizeTypeDependencies(deps, r, recorder.deps, symbols, scan.excluded(), scan.templates, scan.propertyTemplates)
+	return sanitizeSymbolDependencyMetadata(out, excluded, propertyTemplates), names
 }
 
 // sanitizeSymbolDependencyMetadata returns symbols whose ReturnType and
@@ -273,7 +276,9 @@ func symbolTemplateNames(s Symbol, classTemplates map[string]map[string]struct{}
 // eligibility policy as ResolveLocalUsageTypesWithDeps, so both entry points
 // agree for identical inputs.
 func CollectTypeDependencies(doc *Document, symbols []Symbol) []string {
-	_, deps := ResolveLocalUsageTypesWithDeps(doc, symbols)
+	recorder := &dependencyRecorder{deps: make(map[string]struct{})}
+	r, _ := resolveUsageTypes(doc, symbols, recorder)
+	deps, _, _ := collectTypeDependencies(doc, r, recorder.deps, symbols)
 	return deps
 }
 
@@ -410,10 +415,17 @@ func collectTypeDependencies(doc *Document, r *localResolver, recorderDeps map[s
 	// template references leak neither from symbol metadata nor from the
 	// declaration lookups the resolution pass consulted.
 	excluded, templates, propertyTemplates := collectASTDependencies(deps, doc, symbols, fileTemplateNames(symbols))
-	// templates is now the file-wide set of declared template parameter names;
-	// propertyTemplates scopes each property's docblock templates (including an
-	// enclosing constructor's for promoted parameters) to that property for
-	// symbol metadata.
+	return finalizeTypeDependencies(deps, r, recorderDeps, symbols, excluded, templates, propertyTemplates)
+}
+
+// finalizeTypeDependencies combines already scanned AST dependencies with
+// resolver, lookup-recorder and symbol metadata dependencies using the same
+// eligibility policy for both the standalone and integrated scanning paths.
+// templates is the file-wide set of declared template parameter names, and
+// propertyTemplates scopes each property's docblock templates (including an
+// enclosing constructor's for promoted parameters) to that property for
+// symbol metadata.
+func finalizeTypeDependencies(deps *dependencySet, r *localResolver, recorderDeps map[string]struct{}, symbols []Symbol, excluded, templates map[string]struct{}, propertyTemplates map[uint32]map[string]struct{}) ([]string, map[string]struct{}, map[uint32]map[string]struct{}) {
 	declared := declaredDependencyNames(symbols)
 	if r != nil {
 		for name := range r.deps {
@@ -526,6 +538,397 @@ func isDependencyClassNameNode(n *treesitter.Node) bool {
 	return false
 }
 
+// astDependencyCollector centralizes AST dependency collection for both the
+// standalone reference walk (CollectTypeDependencies) and the Pass 1
+// resolution walk (ResolveLocalUsageTypesWithDeps). The local node handling,
+// subtree-pruning rules, PHPDoc scanning and context resolution are shared so
+// both entry points stay behaviorally identical. In integrated mode the
+// resolver invokes scanNode on each node it visits, and pruneChild records the
+// child subtrees the standalone walk would not descend into so resolver
+// traversal of those subtrees does not collect dependencies.
+type astDependencyCollector struct {
+	deps              *dependencySet
+	doc               *Document
+	root              *treesitter.Node
+	content           []byte
+	contexts          []phpDocNamespaceContext
+	docScan           *docBlockDependencyScan
+	templates         map[string]struct{}
+	propertyTemplates map[uint32]map[string]struct{}
+	integrated        bool
+	pruned            map[uintptr]struct{}
+	mute              int
+}
+
+func newASTDependencyCollector(deps *dependencySet, doc *Document, symbols []Symbol, fileTemplates map[string]struct{}, integrated bool) *astDependencyCollector {
+	templates := fileTemplates
+	if templates == nil {
+		templates = make(map[string]struct{})
+	}
+	c := &astDependencyCollector{
+		deps:              deps,
+		doc:               doc,
+		templates:         templates,
+		propertyTemplates: make(map[uint32]map[string]struct{}),
+		integrated:        integrated,
+	}
+	if integrated {
+		c.pruned = make(map[uintptr]struct{})
+	}
+	if doc == nil || doc.Tree == nil {
+		return c
+	}
+	root := doc.Tree.RootNode()
+	if root == nil {
+		return c
+	}
+	c.root = root
+	c.content = doc.Content
+	c.contexts = phpDocNamespaceContextsFromDoc(doc)
+	c.docScan = &docBlockDependencyScan{
+		deps:         deps,
+		contexts:     c.contexts,
+		declarations: fileClassLikeDeclarations(symbols),
+		allowed:      make(map[string]struct{}),
+		prose:        make(map[string]struct{}),
+		templates:    templates,
+	}
+	return c
+}
+
+// excluded returns the resolved PHPDoc names no eligible reference reached.
+// The standalone path keeps returning a nil map until the document tree is
+// available, matching the original collector contract.
+func (c *astDependencyCollector) excluded() map[string]struct{} {
+	if c.docScan == nil {
+		return nil
+	}
+	return c.docScan.excluded()
+}
+
+// consumePruned reports whether n roots a subtree the standalone collector
+// would not visit, consuming the marker so resolver traversal mutes collection
+// for that entire subtree.
+func (c *astDependencyCollector) consumePruned(n *treesitter.Node) bool {
+	if !c.integrated || n == nil || c.mute > 0 || c.pruned == nil {
+		return false
+	}
+	id := n.Id()
+	if _, ok := c.pruned[id]; !ok {
+		return false
+	}
+	delete(c.pruned, id)
+	return true
+}
+
+// walkStandalone performs a full recursive dependency scan over n's subtree
+// using the standalone collector rules. It is used by the reference walk and
+// to cover regions the resolver's custom walkers skip.
+func (c *astDependencyCollector) walkStandalone(n *treesitter.Node) {
+	if n == nil {
+		return
+	}
+	c.scanNode(n, true)
+}
+
+// scanIntegratedNode handles the local dependency effects of one node the
+// resolver visits, recording which child subtrees the standalone walk prunes.
+func (c *astDependencyCollector) scanIntegratedNode(n *treesitter.Node) {
+	if n == nil || !c.integrated || c.mute > 0 {
+		return
+	}
+	c.scanNode(n, false)
+}
+
+func (c *astDependencyCollector) processChild(child *treesitter.Node, recursive bool) {
+	if recursive {
+		c.walkStandalone(child)
+	}
+}
+
+func (c *astDependencyCollector) pruneChild(child *treesitter.Node, recursive bool) {
+	if !recursive && c.integrated && child != nil && c.pruned != nil {
+		c.pruned[child.Id()] = struct{}{}
+	}
+}
+
+func (c *astDependencyCollector) pruneChildren(n *treesitter.Node) {
+	if !c.integrated || c.pruned == nil || n == nil {
+		return
+	}
+	count := n.NamedChildCount()
+	for i := uint(0); i < count; i++ {
+		c.pruneChild(n.NamedChild(i), false)
+	}
+}
+
+func (c *astDependencyCollector) contextAt(n *treesitter.Node) *NamespaceInfo {
+	if n == nil {
+		return newEmptyNamespaceInfo()
+	}
+	info := phpDocNamespaceContextAt(c.contexts, int(n.StartByte())) //nolint:gosec // tree-sitter positions are non-negative
+	if info == nil {
+		return newEmptyNamespaceInfo()
+	}
+	return info
+}
+
+func (c *astDependencyCollector) addClassName(n *treesitter.Node) {
+	raw := nodeText(n, c.content)
+	if raw == "" {
+		return
+	}
+	resolver := &localResolver{ns: c.contextAt(n)}
+	c.deps.record(resolver.resolveClassNameRef(raw))
+}
+
+// scanNode applies the standalone collector's handling for one node. When
+// recursive is true it walks every child the standalone walk would visit;
+// otherwise (integrated resolver mode) it records the exact local effects and
+// marks pruned child subtrees so later resolver traversal does not collect
+// dependencies the standalone walk would have skipped.
+func (c *astDependencyCollector) scanNode(n *treesitter.Node, recursive bool) {
+	if n == nil {
+		return
+	}
+	content := c.content
+	switch n.KindId() {
+	case kindIDNamespaceUseDeclaration:
+		// Import declarations are not references; used aliases resolve to
+		// their targets at the reference site, and `use const` never has a
+		// declaration dependency kind. Comments inside them are pruned too.
+		if !recursive {
+			c.pruneChildren(n)
+		}
+		return
+	case kindIDBaseClause, kindIDClassInterfaceClause:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			if isDependencyClassNameNode(child) {
+				c.addClassName(child)
+				c.pruneChild(child, recursive)
+				continue
+			}
+			c.processChild(child, recursive)
+		}
+		return
+	case kindIDNamedType:
+		c.addClassName(n)
+		if !recursive {
+			c.pruneChildren(n)
+		}
+		return
+	case kindIDObjectCreationExpression:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			switch {
+			case isDependencyClassNameNode(child):
+				c.addClassName(child)
+				c.pruneChild(child, recursive)
+			case child != nil && child.KindId() == kindIDRelativeScope:
+				// self/static/parent class references are resolved through
+				// the local declaration or its parent edge.
+				c.pruneChild(child, recursive)
+			default:
+				c.processChild(child, recursive)
+			}
+		}
+		return
+	case kindIDClassConstantAccessExpression:
+		// The first named child is the class scope; the remaining named
+		// children are constant/member names and never dependencies.
+		count := n.NamedChildCount()
+		if count == 0 {
+			return
+		}
+		scope := n.NamedChild(0)
+		switch {
+		case isDependencyClassNameNode(scope):
+			c.addClassName(scope)
+			c.pruneChild(scope, recursive)
+		case scope != nil && scope.KindId() != kindIDRelativeScope:
+			c.processChild(scope, recursive)
+		default:
+			c.pruneChild(scope, recursive)
+		}
+		if !recursive {
+			for i := uint(1); i < count; i++ {
+				c.pruneChild(n.NamedChild(i), recursive)
+			}
+		}
+		return
+	case kindIDScopedCallExpression:
+		scope := childByFieldID(n, fieldIDScope)
+		switch {
+		case isDependencyClassNameNode(scope):
+			c.addClassName(scope)
+			c.pruneChild(scope, recursive)
+		case scope != nil && scope.KindId() != kindIDRelativeScope:
+			c.processChild(scope, recursive)
+		case scope != nil:
+			c.pruneChild(scope, recursive)
+		}
+		nameNode := childByFieldID(n, fieldIDName)
+		c.pruneChild(nameNode, recursive)
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			if child == nil || child.Id() == nodeID(scope) || child.Id() == nodeID(nameNode) {
+				continue
+			}
+			c.processChild(child, recursive)
+		}
+		return
+	case kindIDScopedPropertyAccessExpression:
+		scope := childByFieldID(n, fieldIDScope)
+		switch {
+		case isDependencyClassNameNode(scope):
+			c.addClassName(scope)
+			c.pruneChild(scope, recursive)
+		case scope != nil && scope.KindId() != kindIDRelativeScope:
+			c.processChild(scope, recursive)
+		case scope != nil:
+			c.pruneChild(scope, recursive)
+		}
+		if !recursive {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
+				child := n.NamedChild(i)
+				if child == nil || child.Id() == nodeID(scope) {
+					continue
+				}
+				c.pruneChild(child, recursive)
+			}
+		}
+		return
+	case kindIDMemberCallExpression, kindIDNullsafeMemberCallExpression,
+		kindIDMemberAccessExpression, kindIDNullsafeMemberAccessExpression:
+		nameNode := childByFieldID(n, fieldIDName)
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			if child != nil && nameNode != nil && child.Id() == nameNode.Id() {
+				c.pruneChild(child, recursive)
+				continue
+			}
+			c.processChild(child, recursive)
+		}
+		return
+	case kindIDAttribute:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			if isDependencyClassNameNode(child) {
+				c.addClassName(child)
+				c.pruneChild(child, recursive)
+				continue
+			}
+			c.processChild(child, recursive)
+		}
+		return
+	case kindIDUseDeclaration:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			if isDependencyClassNameNode(child) {
+				c.addClassName(child)
+				c.pruneChild(child, recursive)
+				continue
+			}
+			c.processChild(child, recursive)
+		}
+		return
+	case kindIDUseInsteadOfClause:
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			if isDependencyClassNameNode(child) {
+				c.addClassName(child)
+				c.pruneChild(child, recursive)
+				continue
+			}
+			c.processChild(child, recursive)
+		}
+		return
+	case kindIDBinaryExpression:
+		op := childByFieldID(n, fieldIDOperator)
+		right := childByFieldID(n, fieldIDRight)
+		if op != nil && right != nil &&
+			strings.EqualFold(nodeText(op, content), "instanceof") &&
+			isDependencyClassNameNode(right) {
+			c.addClassName(right)
+		}
+		if recursive {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
+				c.walkStandalone(n.NamedChild(i))
+			}
+		}
+		return
+	case kindIDFunctionCallExpression:
+		fn := childByFieldID(n, fieldIDFunction)
+		args := childByFieldID(n, fieldIDArguments)
+		if fn != nil {
+			switch fn.KindId() {
+			case kindIDName, kindIDQualifiedName, kindIDRelativeName:
+				info := c.contextAt(fn)
+				for _, candidate := range FunctionCallCandidates(info, nodeText(fn, content)) {
+					c.deps.record(candidate)
+				}
+				c.pruneChild(fn, recursive)
+			default:
+				c.processChild(fn, recursive)
+			}
+		}
+		if args != nil {
+			c.processChild(args, recursive)
+		}
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			child := n.NamedChild(i)
+			if child == nil || child.Id() == nodeID(fn) || child.Id() == nodeID(args) {
+				continue
+			}
+			c.processChild(child, recursive)
+		}
+		return
+	case kindIDPropertyDeclaration:
+		recordPropertyDocblockTemplates(n, c.doc, c.propertyTemplates)
+		if recursive {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
+				c.walkStandalone(n.NamedChild(i))
+			}
+		}
+		return
+	case kindIDPropertyPromotionParameter:
+		recordPromotedPropertyDocblockTemplates(n, c.doc, c.propertyTemplates)
+		if recursive {
+			count := n.NamedChildCount()
+			for i := uint(0); i < count; i++ {
+				c.walkStandalone(n.NamedChild(i))
+			}
+		}
+		return
+	case kindIDComment:
+		c.docScan.collectComment(n, c.doc)
+		if !recursive {
+			c.pruneChildren(n)
+		}
+		return
+	default:
+		if !recursive {
+			return
+		}
+		count := n.NamedChildCount()
+		for i := uint(0); i < count; i++ {
+			c.walkStandalone(n.NamedChild(i))
+		}
+	}
+}
+
 // collectASTDependencies performs one bounded tree walk over declaration
 // reference positions: class-name contexts, function-call candidates and
 // PHPDoc type tags. Member names, local variables, constants, expressions and
@@ -540,236 +943,11 @@ func isDependencyClassNameNode(n *treesitter.Node) bool {
 // variable_name start byte, so metadata neutralization stays scoped to that
 // property.
 func collectASTDependencies(deps *dependencySet, doc *Document, symbols []Symbol, fileTemplates map[string]struct{}) (excluded, templates map[string]struct{}, propertyTemplates map[uint32]map[string]struct{}) {
-	templates = fileTemplates
-	if templates == nil {
-		templates = make(map[string]struct{})
+	scan := newASTDependencyCollector(deps, doc, symbols, fileTemplates, false)
+	if scan.root != nil {
+		scan.walkStandalone(scan.root)
 	}
-	propertyTemplates = make(map[uint32]map[string]struct{})
-	if doc == nil || doc.Tree == nil {
-		return nil, templates, propertyTemplates
-	}
-	root := doc.Tree.RootNode()
-	if root == nil {
-		return nil, templates, propertyTemplates
-	}
-	content := doc.Content
-	contexts := phpDocNamespaceContextsFromDoc(doc)
-	docScan := &docBlockDependencyScan{
-		deps:         deps,
-		contexts:     contexts,
-		declarations: fileClassLikeDeclarations(symbols),
-		allowed:      make(map[string]struct{}),
-		prose:        make(map[string]struct{}),
-		templates:    templates,
-	}
-
-	contextAt := func(n *treesitter.Node) *NamespaceInfo {
-		if n == nil {
-			return newEmptyNamespaceInfo()
-		}
-		info := phpDocNamespaceContextAt(contexts, int(n.StartByte())) //nolint:gosec // tree-sitter positions are non-negative
-		if info == nil {
-			return newEmptyNamespaceInfo()
-		}
-		return info
-	}
-	addClassName := func(n *treesitter.Node) {
-		raw := nodeText(n, content)
-		if raw == "" {
-			return
-		}
-		resolver := &localResolver{ns: contextAt(n)}
-		deps.record(resolver.resolveClassNameRef(raw))
-	}
-
-	var walk func(*treesitter.Node)
-	walk = func(n *treesitter.Node) {
-		if n == nil {
-			return
-		}
-		switch n.KindId() {
-		case kindIDNamespaceUseDeclaration:
-			// Import declarations are not references; used aliases resolve to
-			// their targets at the reference site, and `use const` never has a
-			// declaration dependency kind.
-			return
-		case kindIDBaseClause, kindIDClassInterfaceClause:
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				if isDependencyClassNameNode(child) {
-					addClassName(child)
-					continue
-				}
-				walk(child)
-			}
-			return
-		case kindIDNamedType:
-			addClassName(n)
-			return
-		case kindIDObjectCreationExpression:
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				switch {
-				case isDependencyClassNameNode(child):
-					addClassName(child)
-				case child != nil && child.KindId() == kindIDRelativeScope:
-					// self/static/parent class references are resolved through
-					// the local declaration or its parent edge.
-				default:
-					walk(child)
-				}
-			}
-			return
-		case kindIDClassConstantAccessExpression:
-			// The first named child is the class scope; the remaining named
-			// children are constant/member names and never dependencies.
-			scope := n.NamedChild(0)
-			switch {
-			case isDependencyClassNameNode(scope):
-				addClassName(scope)
-			case scope != nil && scope.KindId() != kindIDRelativeScope:
-				walk(scope)
-			}
-			return
-		case kindIDScopedCallExpression:
-			scope := childByFieldID(n, fieldIDScope)
-			switch {
-			case isDependencyClassNameNode(scope):
-				addClassName(scope)
-			case scope != nil && scope.KindId() != kindIDRelativeScope:
-				walk(scope)
-			}
-			nameNode := childByFieldID(n, fieldIDName)
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				if child == nil || child.Id() == nodeID(scope) || child.Id() == nodeID(nameNode) {
-					continue
-				}
-				walk(child)
-			}
-			return
-		case kindIDScopedPropertyAccessExpression:
-			scope := childByFieldID(n, fieldIDScope)
-			switch {
-			case isDependencyClassNameNode(scope):
-				addClassName(scope)
-			case scope != nil && scope.KindId() != kindIDRelativeScope:
-				walk(scope)
-			}
-			return
-		case kindIDMemberCallExpression, kindIDNullsafeMemberCallExpression,
-			kindIDMemberAccessExpression, kindIDNullsafeMemberAccessExpression:
-			nameNode := childByFieldID(n, fieldIDName)
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				if child != nil && nameNode != nil && child.Id() == nameNode.Id() {
-					continue
-				}
-				walk(child)
-			}
-			return
-		case kindIDAttribute:
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				if isDependencyClassNameNode(child) {
-					addClassName(child)
-					continue
-				}
-				walk(child)
-			}
-			return
-		case kindIDUseDeclaration:
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				if isDependencyClassNameNode(child) {
-					addClassName(child)
-					continue
-				}
-				walk(child)
-			}
-			return
-		case kindIDUseInsteadOfClause:
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				if isDependencyClassNameNode(child) {
-					addClassName(child)
-					continue
-				}
-				walk(child)
-			}
-			return
-		case kindIDBinaryExpression:
-			op := childByFieldID(n, fieldIDOperator)
-			right := childByFieldID(n, fieldIDRight)
-			if op != nil && right != nil &&
-				strings.EqualFold(nodeText(op, content), "instanceof") &&
-				isDependencyClassNameNode(right) {
-				addClassName(right)
-			}
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				walk(n.NamedChild(i))
-			}
-			return
-		case kindIDFunctionCallExpression:
-			fn := childByFieldID(n, fieldIDFunction)
-			args := childByFieldID(n, fieldIDArguments)
-			if fn != nil {
-				switch fn.KindId() {
-				case kindIDName, kindIDQualifiedName, kindIDRelativeName:
-					info := contextAt(fn)
-					for _, candidate := range FunctionCallCandidates(info, nodeText(fn, content)) {
-						deps.record(candidate)
-					}
-				default:
-					walk(fn)
-				}
-			}
-			if args != nil {
-				walk(args)
-			}
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				child := n.NamedChild(i)
-				if child == nil || child.Id() == nodeID(fn) || child.Id() == nodeID(args) {
-					continue
-				}
-				walk(child)
-			}
-			return
-		case kindIDPropertyDeclaration:
-			recordPropertyDocblockTemplates(n, doc, propertyTemplates)
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				walk(n.NamedChild(i))
-			}
-			return
-		case kindIDPropertyPromotionParameter:
-			recordPromotedPropertyDocblockTemplates(n, doc, propertyTemplates)
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				walk(n.NamedChild(i))
-			}
-			return
-		case kindIDComment:
-			docScan.collectComment(n, doc)
-			return
-		default:
-			count := n.NamedChildCount()
-			for i := uint(0); i < count; i++ {
-				walk(n.NamedChild(i))
-			}
-		}
-	}
-	walk(root)
-	return docScan.excluded(), docScan.templates, propertyTemplates
+	return scan.excluded(), scan.templates, scan.propertyTemplates
 }
 
 // recordPropertyDocblockTemplates maps each property declared by a

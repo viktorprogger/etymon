@@ -97,6 +97,9 @@ type localResolver struct {
 	resolution ResolutionLookup // lookup negotiated once as the composite contract
 	cache      map[string]lookupResult
 	deps       map[string]struct{}
+	// astDeps, when non-nil, collects AST dependencies during this walk
+	// instead of requiring a second full-tree traversal.
+	astDeps *astDependencyCollector
 	// classTemplates holds template declarations from the current document;
 	// templateCache memoizes lookups for the rest.
 	classTemplates    map[string]TemplateParams
@@ -141,6 +144,18 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 }
 
 func resolveUsageTypesWithNamespace(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo) (*localResolver, []Symbol) {
+	return resolveUsageTypesInternal(doc, symbols, lookup, nsInfo, nil)
+}
+
+// resolveUsageTypesWithDependencyScan runs the same resolution pass as
+// resolveUsageTypes while collecting AST dependencies during the resolver's
+// walk. Pass 2 resolution keeps calling resolveUsageTypesWithNamespace with a
+// nil scanner, so it performs no dependency work.
+func resolveUsageTypesWithDependencyScan(doc *Document, symbols []Symbol, lookup TypeLookup, scan *astDependencyCollector) (*localResolver, []Symbol) {
+	return resolveUsageTypesInternal(doc, symbols, lookup, nil, scan)
+}
+
+func resolveUsageTypesInternal(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo, scan *astDependencyCollector) (*localResolver, []Symbol) {
 	if doc == nil || doc.Tree == nil {
 		return nil, symbols
 	}
@@ -159,6 +174,7 @@ func resolveUsageTypesWithNamespace(doc *Document, symbols []Symbol, lookup Type
 		lookup:            lookup,
 		cache:             make(map[string]lookupResult),
 		deps:              make(map[string]struct{}),
+		astDeps:           scan,
 		classTemplates:    make(map[string]TemplateParams),
 		classTemplateArgs: make(map[string]TemplateArgs),
 		templateCache:     make(map[string]TemplateParams),
