@@ -1394,8 +1394,7 @@ func (i *Indexer) resolveFileUsagesWithWriter(filePath string, content []byte, h
 		}
 		phpdocSymbols = analysis.ExtractPhpDocUsageSymbols(doc)
 	}
-	symbols = analysis.ResolveUsageTypesWithNamespaceInfo(doc, symbols, lookup, cachedNamespaceInfo)
-	symbols = analysis.ResolveFunctionCallUsages(doc, symbols, lookup, cachedNamespaceInfo)
+	symbols = analysis.ResolveUsageTypesAndFunctionCallUsages(doc, symbols, lookup, cachedNamespaceInfo)
 	phpdocSymbols = analysis.ResolvePhpDocFunctionUsageSymbols(phpdocSymbols, lookup)
 	allSymbols := make([]analysis.Symbol, 0, len(symbols)+len(phpdocSymbols))
 	allSymbols = append(allSymbols, symbols...)

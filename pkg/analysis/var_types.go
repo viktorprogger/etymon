@@ -100,6 +100,9 @@ type localResolver struct {
 	// astDeps, when non-nil, collects AST dependencies during this walk
 	// instead of requiring a second full-tree traversal.
 	astDeps *astDependencyCollector
+	// functionCalls, when non-nil, collects function-call name spans during
+	// this walk so Pass 2 does not need a second full-tree traversal.
+	functionCalls *functionCallCollector
 	// classTemplates holds template declarations from the current document;
 	// templateCache memoizes lookups for the rest.
 	classTemplates    map[string]TemplateParams
@@ -136,6 +139,26 @@ func ResolveUsageTypesWithNamespaceInfo(doc *Document, symbols []Symbol, lookup 
 	return out
 }
 
+// ResolveUsageTypesAndFunctionCallUsages resolves usage types and function-call
+// usages in one Pass 2 resolver walk, returning the same symbol slice content
+// and order as ResolveUsageTypesWithNamespaceInfo followed by
+// ResolveFunctionCallUsages.
+func ResolveUsageTypesAndFunctionCallUsages(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo) []Symbol {
+	if doc == nil || doc.Tree == nil {
+		return symbols
+	}
+	var collector *functionCallCollector
+	if lookup != nil {
+		collector = newFunctionCallCollector(doc, lookup)
+	}
+	_, resolved := resolveUsageTypesInternal(doc, symbols, lookup, nsInfo, nil, collector)
+	if collector == nil {
+		return resolved
+	}
+	collector.resolveSpans()
+	return collector.apply(resolved)
+}
+
 // resolveUsageTypes runs one resolution pass and returns the resolver state
 // together with the rewritten symbols, so callers can inspect inferred types
 // and collected dependencies.
@@ -144,7 +167,7 @@ func resolveUsageTypes(doc *Document, symbols []Symbol, lookup TypeLookup) (*loc
 }
 
 func resolveUsageTypesWithNamespace(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo) (*localResolver, []Symbol) {
-	return resolveUsageTypesInternal(doc, symbols, lookup, nsInfo, nil)
+	return resolveUsageTypesInternal(doc, symbols, lookup, nsInfo, nil, nil)
 }
 
 // resolveUsageTypesWithDependencyScan runs the same resolution pass as
@@ -152,10 +175,10 @@ func resolveUsageTypesWithNamespace(doc *Document, symbols []Symbol, lookup Type
 // walk. Pass 2 resolution keeps calling resolveUsageTypesWithNamespace with a
 // nil scanner, so it performs no dependency work.
 func resolveUsageTypesWithDependencyScan(doc *Document, symbols []Symbol, lookup TypeLookup, scan *astDependencyCollector) (*localResolver, []Symbol) {
-	return resolveUsageTypesInternal(doc, symbols, lookup, nil, scan)
+	return resolveUsageTypesInternal(doc, symbols, lookup, nil, scan, nil)
 }
 
-func resolveUsageTypesInternal(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo, scan *astDependencyCollector) (*localResolver, []Symbol) {
+func resolveUsageTypesInternal(doc *Document, symbols []Symbol, lookup TypeLookup, nsInfo *NamespaceInfo, scan *astDependencyCollector, functionCalls *functionCallCollector) (*localResolver, []Symbol) {
 	if doc == nil || doc.Tree == nil {
 		return nil, symbols
 	}
@@ -175,6 +198,7 @@ func resolveUsageTypesInternal(doc *Document, symbols []Symbol, lookup TypeLooku
 		cache:             make(map[string]lookupResult),
 		deps:              make(map[string]struct{}),
 		astDeps:           scan,
+		functionCalls:     functionCalls,
 		classTemplates:    make(map[string]TemplateParams),
 		classTemplateArgs: make(map[string]TemplateArgs),
 		templateCache:     make(map[string]TemplateParams),

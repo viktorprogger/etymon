@@ -18,18 +18,40 @@ func (r *localResolver) walk(n *treesitter.Node) {
 	r.walkBody(n)
 }
 
-// dependencyWalkSubtree collects dependency effects from a subtree the
-// resolver's custom walkers skip, using the same scanner and pruning rules as
-// the standalone collector. It is a no-op on Pass 2 and inside pruned subtrees.
-func (r *localResolver) dependencyWalkSubtree(n *treesitter.Node) {
-	if n == nil || r.astDeps == nil || r.astDeps.mute != 0 {
+// scansSkippedSubtrees reports whether any collector needs a subtree the
+// resolver's custom walkers do not visit. Dependency collection stays muted
+// inside pruned subtrees, while fused function-call collection always runs.
+func (r *localResolver) scansSkippedSubtrees() bool {
+	if r.functionCalls != nil {
+		return true
+	}
+	return r.astDeps != nil && r.astDeps.mute == 0
+}
+
+// walkSkippedSubtree covers a subtree the resolver's custom walkers skip: it
+// collects dependency effects with the same scanner and pruning rules as the
+// standalone collector when Pass 1 collection is active, and collects
+// function-call spans when fused Pass 2 collection is active. The two
+// collectors share no state, so dependency scanning order and mute behavior are
+// unchanged.
+func (r *localResolver) walkSkippedSubtree(n *treesitter.Node) {
+	if n == nil {
 		return
 	}
-	r.astDeps.walkStandalone(n)
+	if r.astDeps != nil && r.astDeps.mute == 0 {
+		r.astDeps.walkStandalone(n)
+	}
+	if r.functionCalls != nil {
+		r.functionCalls.walkSubtree(n)
+	}
 }
 
 func (r *localResolver) walkBody(n *treesitter.Node) {
-	switch n.KindId() {
+	kindID := n.KindId()
+	if r.functionCalls != nil {
+		r.functionCalls.recordNode(n, kindID)
+	}
+	switch kindID {
 	case kindIDFunctionDefinition, kindIDMethodDeclaration, kindIDAnonymousFunction, kindIDArrowFunction:
 		r.walkFunction(n)
 		return
@@ -350,7 +372,7 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 	}
 	r.env = outerEnv
 	r.class = outerClass
-	if r.astDeps != nil && r.astDeps.mute == 0 {
+	if r.scansSkippedSubtrees() {
 		if kindID == kindIDArrowFunction {
 			body := childByFieldID(n, fieldIDBody)
 			for i := uint(0); i < childCount; i++ {
@@ -358,7 +380,7 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 				if ch == nil || (body != nil && ch.Id() == body.Id()) {
 					continue
 				}
-				r.dependencyWalkSubtree(ch)
+				r.walkSkippedSubtree(ch)
 			}
 		} else {
 			for i := uint(0); i < childCount; i++ {
@@ -366,7 +388,7 @@ func (r *localResolver) walkFunction(n *treesitter.Node) {
 				if ch == nil || ch.KindId() == kindIDCompoundStatement {
 					continue
 				}
-				r.dependencyWalkSubtree(ch)
+				r.walkSkippedSubtree(ch)
 			}
 		}
 	}
@@ -425,7 +447,7 @@ func (r *localResolver) walkAssignment(n *treesitter.Node, augmented bool) {
 		r.walk(left)
 	}
 
-	if r.astDeps != nil && r.astDeps.mute == 0 {
+	if r.scansSkippedSubtrees() {
 		leftID := nodeID(left)
 		rightID := nodeID(right)
 		walkLeft := left != nil && left.KindId() != kindIDVariableName
@@ -439,7 +461,7 @@ func (r *localResolver) walkAssignment(n *treesitter.Node, augmented bool) {
 			if id == rightID || (walkLeft && id == leftID) {
 				continue
 			}
-			r.dependencyWalkSubtree(ch)
+			r.walkSkippedSubtree(ch)
 		}
 	}
 }
@@ -479,7 +501,7 @@ func (r *localResolver) walkIf(n *treesitter.Node) {
 		}
 	}
 
-	if r.astDeps != nil && r.astDeps.mute == 0 {
+	if r.scansSkippedSubtrees() {
 		condID := nodeID(childByFieldID(n, fieldIDCondition))
 		bodyID := nodeID(childByFieldID(n, fieldIDBody))
 		count := n.NamedChildCount()
@@ -498,12 +520,12 @@ func (r *localResolver) walkIf(n *treesitter.Node) {
 					if e == nil || e.Id() == elseCondID || e.Id() == elseBodyID {
 						continue
 					}
-					r.dependencyWalkSubtree(e)
+					r.walkSkippedSubtree(e)
 				}
 			case kindIDElseClause:
 				// r.walk already visited the full else clause subtree.
 			default:
-				r.dependencyWalkSubtree(ch)
+				r.walkSkippedSubtree(ch)
 			}
 		}
 	}
@@ -711,7 +733,7 @@ func (r *localResolver) walkSwitch(n *treesitter.Node) {
 		r.env = mergeBranchEnvs(r.env, res, r.env)
 	}
 
-	if r.astDeps != nil && r.astDeps.mute == 0 {
+	if r.scansSkippedSubtrees() {
 		condID := nodeID(childByFieldID(n, fieldIDCondition))
 		count := n.NamedChildCount()
 		for i := uint(0); i < count; i++ {
@@ -726,7 +748,7 @@ func (r *localResolver) walkSwitch(n *treesitter.Node) {
 				// Resolver walkSwitch already visited these nodes or every
 				// named child of the switch/match block wrapper.
 			default:
-				r.dependencyWalkSubtree(ch)
+				r.walkSkippedSubtree(ch)
 			}
 		}
 	}
@@ -762,7 +784,7 @@ func (r *localResolver) walkTry(n *treesitter.Node) {
 		r.env = mergeBranchEnvs(r.env, res, r.env)
 	}
 
-	if r.astDeps != nil && r.astDeps.mute == 0 {
+	if r.scansSkippedSubtrees() {
 		count := n.NamedChildCount()
 		for i := uint(0); i < count; i++ {
 			ch := n.NamedChild(i)
@@ -773,7 +795,7 @@ func (r *localResolver) walkTry(n *treesitter.Node) {
 			case kindIDCompoundStatement, kindIDCatchClause, kindIDFinallyClause:
 				// Resolver walkTry already visited these subtrees.
 			default:
-				r.dependencyWalkSubtree(ch)
+				r.walkSkippedSubtree(ch)
 			}
 		}
 	}
