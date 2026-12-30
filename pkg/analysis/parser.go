@@ -55,6 +55,19 @@ type Document struct {
 	// populated result is authoritative and shared read-only.
 	nsContextsOnce  sync.Once
 	nsContextsCache []phpDocNamespaceContext
+
+	// pass2SensitiveUsage records that extraction created a code usage symbol
+	// whose row can be rewritten or dropped by Pass 2 cross-file resolution.
+	// It is a syntax-only flag and never retains an AST or tree.
+	pass2SensitiveUsage bool
+}
+
+// HasPass2SensitiveUsage reports whether extraction observed a code usage
+// construct whose usage row can be mutated or dropped by Pass 2 cross-file
+// resolution. The signal is conservative and derived only from syntax parent
+// kinds; it stores no AST or tree state.
+func (d *Document) HasPass2SensitiveUsage() bool {
+	return d != nil && d.pass2SensitiveUsage
 }
 
 func Parse(ctx context.Context, content []byte, path string) (*Document, error) {

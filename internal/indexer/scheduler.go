@@ -16,6 +16,10 @@ type pass2Task struct {
 	// bulk marks a task registered while initial Pass 2 was held, i.e. part
 	// of the initial bulk pass that may read the immutable snapshot.
 	bulk bool
+	// needsPass2 marks a task whose Pass 1 observed usage forms that can be
+	// rewritten or dropped by Pass 2 cross-file lookup. It is copied from the
+	// registration and only consulted for bulk initial tasks.
+	needsPass2 bool
 	// rerunCount records how many Pass 1 reruns this change chain already
 	// triggered, so the rerun cap is per change rather than per lifetime.
 	rerunCount int
@@ -48,7 +52,10 @@ type filePass struct {
 	closedResolved bool
 	// bulk is captured at registration time from holdPass2, so only files
 	// registered during the initial held Pass 1 are marked bulk.
-	bulk       bool
+	bulk bool
+	// needsPass2 is captured at registration time; initial Pass 1 safe files
+	// may skip bulk Pass 2 while all other registrations default to resolving.
+	needsPass2 bool
 	rerunCount int
 	done       chan struct{}
 	content    []byte
@@ -343,13 +350,24 @@ func (s *passScheduler) propagateLocked(names []string) {
 // complete. The returned channel closes when this generation's Pass 2 finishes
 // or is superseded.
 func (s *passScheduler) register(file string, declared, deps []string, content []byte, hasContent bool) <-chan struct{} {
-	return s.registerGeneration(file, declared, deps, content, hasContent, 0)
+	return s.registerGenerationWithNeedsPass2(file, declared, deps, content, hasContent, 0, true)
+}
+
+// registerWithNeedsPass2 is register for initial Pass 1 outcomes that may
+// carry a conservative needsPass2 flag. It has the same registration semantics
+// as register otherwise.
+func (s *passScheduler) registerWithNeedsPass2(file string, declared, deps []string, content []byte, hasContent bool, needsPass2 bool) <-chan struct{} {
+	return s.registerGenerationWithNeedsPass2(file, declared, deps, content, hasContent, 0, needsPass2)
 }
 
 // registerGeneration is register with an explicit Pass 1 rerun count for the
 // new generation, so the rerun cap is scoped to the change chain that caused
 // it instead of the file's lifetime generation counter.
 func (s *passScheduler) registerGeneration(file string, declared, deps []string, content []byte, hasContent bool, rerunCount int) <-chan struct{} {
+	return s.registerGenerationWithNeedsPass2(file, declared, deps, content, hasContent, rerunCount, true)
+}
+
+func (s *passScheduler) registerGenerationWithNeedsPass2(file string, declared, deps []string, content []byte, hasContent bool, rerunCount int, needsPass2 bool) <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -379,6 +397,7 @@ func (s *passScheduler) registerGeneration(file string, declared, deps []string,
 		deps:       setOf(deps),
 		declared:   setOf(declared),
 		bulk:       s.holdPass2,
+		needsPass2: needsPass2,
 		rerunCount: rerunCount,
 		done:       make(chan struct{}),
 		content:    content,
@@ -496,6 +515,7 @@ func (s *passScheduler) enqueueLocked(f *filePass) {
 		content:    f.content,
 		hasContent: f.hasContent,
 		bulk:       f.bulk,
+		needsPass2: f.needsPass2,
 		rerunCount: f.rerunCount,
 		done:       f.done,
 	})
@@ -684,6 +704,51 @@ func (s *passScheduler) markPass2Resolved(task *pass2Task) {
 		return
 	}
 	f.closedResolved = true
+}
+
+// completeSkippedPass2 finishes a claimed bulk task whose Pass 2 was safely
+// skipped without writing. Resolution and completion happen under one
+// scheduler lock so a Stop close interleaving preparation, marking and cleanup
+// cannot leave the skipped generation unresolved, while a stale attempt keeps
+// the existing unresolved/retry semantics. The task completes exactly once.
+func (s *passScheduler) completeSkippedPass2(task *pass2Task) {
+	if task == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	f := s.files[task.file]
+	if f == nil || f.generation != task.generation {
+		return
+	}
+	if s.closed {
+		// Close already released waiters and marked f.pass2Done. A matching
+		// non-stale skipped task is resolved; a stale attempt stays unresolved.
+		if !f.pass2Stale {
+			f.closedResolved = true
+		}
+		return
+	}
+	if f.pass2Done {
+		return
+	}
+	if f.pass2Stale || f.pending != 0 {
+		f.pass2InFlight = false
+		f.pass2Stale = false
+		f.pass2Queued = false
+		if f.pending == 0 {
+			s.enqueueLocked(f)
+		}
+		return
+	}
+	f.pass2InFlight = false
+	f.pass2Queued = false
+	f.pass2Done = true
+	f.closedResolved = true
+	close(f.done)
+	s.pending--
+	s.updateIdleLocked()
 }
 
 // completePass2 marks a task generation finished, or aborts an attempt that

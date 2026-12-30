@@ -1112,6 +1112,15 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	for idx := range phpdocSymbols {
 		phpdocSymbols[idx].FilePath = filePath
 	}
+	needsPass2 := doc.HasPass2SensitiveUsage()
+	if !needsPass2 {
+		for idx := range phpdocSymbols {
+			if len(phpdocSymbols[idx].FunctionCandidates) > 0 {
+				needsPass2 = true
+				break
+			}
+		}
+	}
 	batchSymbols := make([]analysis.Symbol, 0, len(symbols)+len(phpdocSymbols))
 	batchSymbols = append(batchSymbols, symbols...)
 	batchSymbols = append(batchSymbols, phpdocSymbols...)
@@ -1145,7 +1154,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 		entry.hasUsages = containsUsageSymbol(symbols) || containsUsageSymbol(phpdocSymbols)
 	}
 	i.pass1Cache.put(filePath, entry)
-	return &pass1Outcome{declared: declared, deps: deps, mtimeNs: mtimeNs, size: size}, nil
+	return &pass1Outcome{declared: declared, deps: deps, mtimeNs: mtimeNs, size: size, needsPass2: needsPass2}, nil
 }
 
 func (i *Indexer) Flush() error {
@@ -1619,6 +1628,11 @@ type pass1Outcome struct {
 	deps     []string
 	mtimeNs  int64
 	size     int64
+	// needsPass2 reports that Pass 1 observed code usage forms or PHPDoc
+	// function-link candidates that Pass 2 cross-file lookup can rewrite or
+	// drop. Safe files keep their durable Pass 1 usage rows during the initial
+	// bulk Pass 2; incremental paths always resolve.
+	needsPass2 bool
 }
 
 type pass1CacheEntry struct {
@@ -1803,7 +1817,7 @@ func (i *Indexer) indexPass1(f fileToIndex) {
 		i.ensureScheduler().registerStub(f.path, outcome.declared)
 		return
 	}
-	i.ensureScheduler().register(f.path, outcome.declared, outcome.deps, nil, false)
+	i.ensureScheduler().registerWithNeedsPass2(f.path, outcome.declared, outcome.deps, nil, false, outcome.needsPass2)
 }
 
 // schedulePass2 registers a file for Pass 2 and waits for it. Waiting keeps the
@@ -1855,38 +1869,49 @@ type pass2UsageEntry struct {
 // prepareBulkPass2Task resolves one claimed bulk task into a captured usage
 // replacement without writing storage. It preserves the same ignore, changed
 // file rerun, lookup selection, cache accounting and retry behavior as
-// runPass2Task.
-func (i *Indexer) prepareBulkPass2Task(task *pass2Task) *pass2UsageEntry {
+// runPass2Task. The second return value reports a safe initial bulk skip: the
+// task's Pass 1 usage rows are final, so storage must not be written. Skipping
+// is decided only after ignore checks, cache accounting and the changed-file
+// rerun path, and only for a verified unchanged cache entry.
+func (i *Indexer) prepareBulkPass2Task(task *pass2Task) (*pass2UsageEntry, bool) {
 	if i.ignoreFilePath(task.file) {
-		return nil
+		return nil, false
 	}
 
+	cacheVerified := false
 	if !task.hasContent && task.rerunCount < maxPass1Generations {
 		if entry, ok := i.pass1Cache.get(task.file); ok {
 			atomic.AddInt64(&i.profileStats.cacheHits, 1)
-			if info, err := os.Stat(task.file); err == nil &&
-				(info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size) {
-				// The file changed after the bulk snapshot was built: restore
-				// the full index set before unpublishing the snapshot so the
-				// remaining SQL lookups never run without their indexes.
-				i.recreateIndexesIfDropped()
-				i.bulkLookup.Store(nil)
-				outcome, err := i.indexFile(task.file)
-				if err == nil {
-					if err := i.flushBatch(); err != nil {
-						logger.Warn("failed to flush rerun pass 1 batch", "path", task.file, "error", err)
-					} else if outcome != nil {
-						atomic.AddInt64(&i.profileStats.pass1Reruns, 1)
-						i.scheduler.registerGeneration(task.file, outcome.declared, outcome.deps, nil, false, task.rerunCount+1)
-						return nil
+			if info, err := os.Stat(task.file); err == nil {
+				if info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size {
+					// The file changed after the bulk snapshot was built: restore
+					// the full index set before unpublishing the snapshot so the
+					// remaining SQL lookups never run without their indexes.
+					i.recreateIndexesIfDropped()
+					i.bulkLookup.Store(nil)
+					outcome, err := i.indexFile(task.file)
+					if err == nil {
+						if err := i.flushBatch(); err != nil {
+							logger.Warn("failed to flush rerun pass 1 batch", "path", task.file, "error", err)
+						} else if outcome != nil {
+							atomic.AddInt64(&i.profileStats.pass1Reruns, 1)
+							i.scheduler.registerGeneration(task.file, outcome.declared, outcome.deps, nil, false, task.rerunCount+1)
+							return nil, false
+						}
+					} else {
+						logger.Warn("failed to rerun pass 1 for changed file", "path", task.file, "error", err)
 					}
 				} else {
-					logger.Warn("failed to rerun pass 1 for changed file", "path", task.file, "error", err)
+					cacheVerified = true
 				}
 			}
 		} else {
 			atomic.AddInt64(&i.profileStats.cacheMisses, 1)
 		}
+	}
+
+	if task.bulk && !task.needsPass2 && cacheVerified {
+		return nil, true
 	}
 
 	lookup := analysis.TypeLookup(store.NewLookup(i.storage))
@@ -1916,21 +1941,28 @@ func (i *Indexer) prepareBulkPass2Task(task *pass2Task) *pass2UsageEntry {
 			if captured == nil {
 				i.scheduler.markPass2Resolved(task)
 			}
-			return captured
+			return captured, false
 		}
 		atomic.AddInt64(&i.profileStats.pass2Retries, 1)
 		logger.Warn("pass 2 attempt failed", "path", task.file, "attempt", attempt, "error", err)
 	}
 	logger.Error("pass 2 incomplete after retries; keeping previous usages", "path", task.file, "error", err)
-	return nil
+	return nil, false
 }
 
 // cleanupBulkPass2Task releases the cached pass 1 payload and finishes the
 // attempt exactly once for a claimed bulk task. It mirrors runPass2Task's
-// deferred cleanup order and accounts cleanup time to pass 2.
-func (i *Indexer) cleanupBulkPass2Task(task *pass2Task) {
+// deferred cleanup order and accounts cleanup time to pass 2. A safe skipped
+// task marks its generation resolved and complete under one scheduler lock so a
+// Stop close interleaving preparation, marking and cleanup cannot leave a
+// skipped file unresolved.
+func (i *Indexer) cleanupBulkPass2Task(task *pass2Task, skipped bool) {
 	cleanupStart := time.Now()
-	i.scheduler.completePass2(task.file, task.generation)
+	if skipped {
+		i.scheduler.completeSkippedPass2(task)
+	} else {
+		i.scheduler.completePass2(task.file, task.generation)
+	}
 	i.pass1Cache.clearPayload(task.file)
 	atomic.AddInt64(&i.profileStats.pass2Ns, time.Since(cleanupStart).Nanoseconds())
 }
@@ -1975,11 +2007,11 @@ func (i *Indexer) runPass2BulkTasks(tasks []*pass2Task) {
 
 		prepStart := time.Now()
 		atomic.AddInt64(&i.profileStats.pass2Files, 1)
-		entry := i.prepareBulkPass2Task(task)
+		entry, skipped := i.prepareBulkPass2Task(task)
 		atomic.AddInt64(&i.profileStats.pass2Ns, time.Since(prepStart).Nanoseconds())
 
 		if entry == nil {
-			i.cleanupBulkPass2Task(task)
+			i.cleanupBulkPass2Task(task, skipped)
 			continue
 		}
 
@@ -2054,7 +2086,7 @@ func (i *Indexer) commitBulkPass2Entries(entries []*pass2UsageEntry) {
 	}
 
 	for _, entry := range entries {
-		i.cleanupBulkPass2Task(entry.task)
+		i.cleanupBulkPass2Task(entry.task, false)
 	}
 }
 

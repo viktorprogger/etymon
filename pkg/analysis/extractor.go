@@ -3516,6 +3516,9 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 				// else: the scope (class) node — keep the default resolved class name.
 			}
 		}
+		if doc != nil && usageParentNeedsPass2(c.Node.Parent()) {
+			doc.pass2SensitiveUsage = true
+		}
 		return &Symbol{
 			Name:       name,
 			Kind:       SymbolKindUsage,
@@ -3558,6 +3561,35 @@ func createSymbolFromCaptureInner(captureName string, c treesitter.QueryCapture,
 
 	default:
 		return nil
+	}
+}
+
+// usageParentNeedsPass2 reports whether a usage symbol's syntax parent is one
+// of the call/member forms whose row Pass 2 can rewrite or drop. Both Pass 2
+// mutation stages are covered conservatively:
+//   - ResolveUsageTypesWithNamespaceInfo fixes rows for member calls/accesses,
+//     scoped calls/properties and `$this` receivers, whose usage nodes are
+//     direct children of these parents;
+//   - ResolveFunctionCallUsages rewrites or drops the function-name usage of
+//     function_call_expression (name, qualified_name or relative_name child).
+//
+// Malformed/recovered trees that still create these usage symbols keep the
+// same parent kinds, so no special ERROR-parent fallback is needed.
+func usageParentNeedsPass2(parent *treesitter.Node) bool {
+	if parent == nil {
+		return false
+	}
+	switch parent.KindId() {
+	case kindIDMemberCallExpression,
+		kindIDNullsafeMemberCallExpression,
+		kindIDMemberAccessExpression,
+		kindIDNullsafeMemberAccessExpression,
+		kindIDScopedCallExpression,
+		kindIDScopedPropertyAccessExpression,
+		kindIDFunctionCallExpression:
+		return true
+	default:
+		return false
 	}
 }
 
