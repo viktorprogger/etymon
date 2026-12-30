@@ -1145,6 +1145,7 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 		entry.phpdocSymbols = phpdocSymbols
 		entry.namespaceInfo = analysis.CachedNamespaceInfo(doc)
 		entry.hasPayload = true
+		entry.usageKnown = true
 		entry.hasUsages = containsUsageSymbol(symbols) || containsUsageSymbol(phpdocSymbols)
 	}
 	i.pass1Cache.put(filePath, entry)
@@ -1344,6 +1345,20 @@ func (i *Indexer) resolveFileUsagesWithWriter(filePath string, content []byte, h
 			return fmt.Errorf("failed to replace usages: %w", err)
 		}
 		return nil
+	}
+
+	// A payload-evicted entry that explicitly recorded zero usages is still
+	// authoritative while the disk stat matches what Pass 1 saw. Only content
+	// from disk can be validated without the evicted payload, so supplied
+	// content (hasContent) always falls through to the normal path.
+	if cacheOK && !entry.hasPayload && entry.usageKnown && !entry.hasUsages && !hasContent {
+		if info, err := os.Stat(filePath); err == nil &&
+			info.ModTime().UnixNano() == entry.mtimeNs && info.Size() == entry.size {
+			if err := write(filePath, nil); err != nil {
+				return fmt.Errorf("failed to replace usages: %w", err)
+			}
+			return nil
+		}
 	}
 
 	if useCached && !hasContent {
@@ -1685,9 +1700,13 @@ type pass1Outcome struct {
 }
 
 type pass1CacheEntry struct {
-	mtimeNs       int64
-	size          int64
-	hasPayload    bool
+	mtimeNs    int64
+	size       int64
+	hasPayload bool
+	// usageKnown reports whether hasUsages was computed for this entry. It is
+	// kept when the payload is evicted so Pass 2 can still distinguish a known
+	// zero-usage file from one whose status is unknown (stub or legacy entry).
+	usageKnown    bool
 	hasUsages     bool
 	content       []byte
 	symbols       []analysis.Symbol
@@ -1750,7 +1769,8 @@ func (c *pass1ResultCache) put(path string, entry pass1CacheEntry) {
 
 	if !entry.hasPayload {
 		entry.hasPayload = false
-		entry.hasUsages = false
+		// Keep lightweight usage metadata (usageKnown/hasUsages) while
+		// dropping only the full payload fields.
 		entry.content = nil
 		entry.symbols = nil
 		entry.phpdocSymbols = nil
@@ -1794,7 +1814,8 @@ func (c *pass1ResultCache) dropPayloadLocked(path string) {
 		return
 	}
 	entry.hasPayload = false
-	entry.hasUsages = false
+	// Preserve usageKnown/hasUsages so the metadata-only zero-usage fast
+	// path still works after payload eviction.
 	entry.content = nil
 	entry.symbols = nil
 	entry.phpdocSymbols = nil
