@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 driver
 
@@ -22,6 +24,10 @@ var schemaSQL string
 
 type Storage struct {
 	db *sql.DB
+	// threadsMu serializes scoped PRAGMA threads bracketing around index
+	// creation so a concurrent index builder cannot observe another call's
+	// saved/restored value on the single SQLite connection.
+	threadsMu sync.Mutex
 }
 
 // Origin is the provenance of an indexed file. It is persisted as TEXT in
@@ -445,7 +451,11 @@ func (s *Storage) reindexFiles(files []FileSymbols) error {
 	}
 	defer func() { _ = tx.Rollback() }() //nolint:errcheck // rollback on commit is a no-op; error ignored intentionally
 
-	allSymbols := make([]analysis.Symbol, 0, 1024)
+	totalSymbols := 0
+	for i := range files {
+		totalSymbols += len(files[i].Symbols)
+	}
+	allSymbols := make([]analysis.Symbol, 0, totalSymbols)
 	existed := make(map[string]bool, len(files))
 	if len(files) > 0 {
 		filePaths := make([]string, len(files))
@@ -631,10 +641,15 @@ func (s *Storage) CreateIndexes() error {
 		"CREATE INDEX IF NOT EXISTS idx_trait_aliases_class_lower ON trait_aliases(lower(class_name))",
 		"CREATE INDEX IF NOT EXISTS idx_file_deps_fqcn_lower ON file_deps(lower(dep_fqcn))",
 	}
-	for _, stmt := range indexes {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("failed to create index: %w", err)
+	if err := s.withIndexBuildThreads(func() error {
+		for _, stmt := range indexes {
+			if _, err := s.db.Exec(stmt); err != nil {
+				return fmt.Errorf("failed to create index: %w", err)
+			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	// Force WAL checkpoint after creating indexes to prevent WAL growth
 	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
@@ -643,14 +658,68 @@ func (s *Storage) CreateIndexes() error {
 	return nil
 }
 
+// sqliteMaxWorkerThreads is the MAX_WORKER_THREADS the bundled go-sqlite3
+// SQLite build is compiled with; larger PRAGMA threads values have no effect.
+const sqliteMaxWorkerThreads = 8
+
+// desiredIndexBuildThreads is the worker thread count used for scoped index
+// building: GOMAXPROCS capped at the bundled SQLite maximum. A value below 2
+// leaves index creation single-threaded, so the pragma is not touched.
+func desiredIndexBuildThreads() int {
+	threads := runtime.GOMAXPROCS(0)
+	if threads > sqliteMaxWorkerThreads {
+		return sqliteMaxWorkerThreads
+	}
+	return threads
+}
+
+// withIndexBuildThreads brackets fn with a scoped per-connection
+// `PRAGMA threads = <desired>` setting and restores the previous value
+// afterwards on both success and error. The pragma value is derived internally
+// (never from user input). Pragma read, set, and restore failures are
+// warning-only: index creation always proceeds and fn's result is never
+// replaced by a pragma failure. The scope lives on the storage's single SQLite
+// connection, so invocations are serialized to keep save/restore isolated.
+func (s *Storage) withIndexBuildThreads(fn func() error) error {
+	desired := desiredIndexBuildThreads()
+	if desired < 2 {
+		return fn()
+	}
+
+	s.threadsMu.Lock()
+	defer s.threadsMu.Unlock()
+
+	var previous int
+	if err := s.db.QueryRow("PRAGMA threads").Scan(&previous); err != nil {
+		logger.Warn("failed to read PRAGMA threads for index build", "error", err)
+		return fn()
+	}
+	if previous == desired {
+		return fn()
+	}
+	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA threads = %d", desired)); err != nil {
+		logger.Warn("failed to set PRAGMA threads for index build", "error", err, "threads", desired)
+		return fn()
+	}
+
+	result := fn()
+
+	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA threads = %d", previous)); err != nil {
+		logger.Warn("failed to restore PRAGMA threads after index build", "error", err, "threads", previous)
+	}
+	return result
+}
+
 // CreateUsageFileIndex creates the usage-file lookup index required during the
 // initial bulk Pass 2. It creates only that index and is idempotent. Any storage
 // error is returned.
 func (s *Storage) CreateUsageFileIndex() error {
-	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)"); err != nil {
-		return fmt.Errorf("failed to create idx_usages_file: %w", err)
-	}
-	return nil
+	return s.withIndexBuildThreads(func() error {
+		if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_usages_file ON usages(file_path)"); err != nil {
+			return fmt.Errorf("failed to create idx_usages_file: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *Storage) initSchema() error {
