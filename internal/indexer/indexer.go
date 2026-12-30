@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -478,6 +479,10 @@ func (i *Indexer) Start() error {
 		}
 		i.scheduler.sealPass1()
 		<-i.initialIdle
+		// Initial Pass 2 is idle, so no task can read the Pass 1 spill file
+		// anymore: close and remove it before signalling readiness. A later
+		// incremental spill creates a fresh temp file that Stop cleans up.
+		i.pass1Cache.releaseSpill()
 		i.bulkLookup.Store(nil)
 		// Pass 2 is idle: restore the full index set before signalling
 		// readiness so later SQL lookups (and the final invariants) never
@@ -719,6 +724,10 @@ func (i *Indexer) Stop() {
 	}
 	i.pass2Wg.Wait()
 	i.initWg.Wait()
+	// Every Pass 1 and Pass 2 worker is drained: close and remove any spill
+	// file created after initial readiness and refuse later spills so Stop
+	// never leaves the temp file behind.
+	i.pass1Cache.shutdownSpill()
 
 	// Flush any remaining batch symbols
 	if err := i.flushBatch(); err != nil {
@@ -1106,12 +1115,15 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract symbols: %w", err)
 	}
+	// Cycle 8 spill capture: the pre-Cycle-8 evicted-entry fallback re-ran
+	// ExtractSymbols and ExtractPhpDocUsageSymbols in Pass 2, so a spilled
+	// payload carries the raw extraction symbols (before local resolution), the
+	// raw PHPDoc symbols (before FilePath assignment) and the full extraction
+	// namespace state instead of the post-resolution in-memory cache fields.
+	rawSymbols := symbols
 	symbols, deps := analysis.ResolveLocalUsageTypesWithDeps(doc, symbols)
 	declared := analysis.DeclaredDependencyNames(symbols)
 	phpdocSymbols := analysis.ExtractPhpDocUsageSymbols(doc)
-	for idx := range phpdocSymbols {
-		phpdocSymbols[idx].FilePath = filePath
-	}
 	needsPass2 := doc.HasPass2SensitiveUsage()
 	if !needsPass2 {
 		for idx := range phpdocSymbols {
@@ -1120,6 +1132,21 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 				break
 			}
 		}
+	}
+	hasUsages := containsUsageSymbol(symbols) || containsUsageSymbol(phpdocSymbols)
+	var spillRawSymbols, spillRawPhpdocSymbols []analysis.Symbol
+	var spillNamespaceState *analysis.DocumentNamespaceStateSnapshot
+	if f.origin != string(store.OriginStub) && needsPass2 && hasUsages {
+		// Capture spill-only fields for eligible entries. ExtractSymbols seeded
+		// doc.nsInfo and doc.nsContextsCache, and the read-only namespace state
+		// is unchanged by local resolution and PHPDoc extraction, so this
+		// snapshot is the extraction namespace state the old fallback recreated.
+		spillRawSymbols = slices.Clone(rawSymbols)
+		spillRawPhpdocSymbols = slices.Clone(phpdocSymbols)
+		spillNamespaceState = analysis.SnapshotDocumentNamespaceState(doc)
+	}
+	for idx := range phpdocSymbols {
+		phpdocSymbols[idx].FilePath = filePath
 	}
 	batchSymbols := make([]analysis.Symbol, 0, len(symbols)+len(phpdocSymbols))
 	batchSymbols = append(batchSymbols, symbols...)
@@ -1151,7 +1178,13 @@ func (i *Indexer) indexFileWithData(f fileToIndex) (*pass1Outcome, error) {
 		entry.namespaceInfo = analysis.CachedNamespaceInfo(doc)
 		entry.hasPayload = true
 		entry.usageKnown = true
-		entry.hasUsages = containsUsageSymbol(symbols) || containsUsageSymbol(phpdocSymbols)
+		entry.hasUsages = hasUsages
+		// Only entries that still need Pass 2 computation with usage symbols
+		// are worth spilling when their full payload is evicted.
+		entry.needsPass2 = needsPass2
+		entry.spillRawSymbols = spillRawSymbols
+		entry.spillRawPhpdocSymbols = spillRawPhpdocSymbols
+		entry.spillNamespaceState = spillNamespaceState
 	}
 	i.pass1Cache.put(filePath, entry)
 	return &pass1Outcome{declared: declared, deps: deps, mtimeNs: mtimeNs, size: size, needsPass2: needsPass2}, nil
@@ -1253,12 +1286,40 @@ func (i *Indexer) resolveFileUsagesWithWriter(filePath string, content []byte, h
 
 	entry, cacheOK := i.pass1Cache.get(filePath)
 	useCached := cacheOK && entry.hasPayload
+	spilledRawReuse := false
+	var spilledNamespaceState *analysis.DocumentNamespaceStateSnapshot
 	if useCached {
 		if hasContent {
 			useCached = bytes.Equal(entry.content, content)
 		} else if info, err := os.Stat(filePath); err != nil ||
 			info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size {
 			useCached = false
+		}
+	} else if cacheOK && entry.spill.valid() {
+		// The payload was evicted into the spill file. The metadata entry is
+		// validated against disk exactly like the in-memory cached path and
+		// only then is the spilled record trusted; any read/decode failure
+		// leaves useCached false so the source-read/extract fallback runs.
+		metadataMatches := hasContent
+		if !hasContent {
+			if info, err := os.Stat(filePath); err == nil &&
+				info.ModTime().UnixNano() == entry.mtimeNs && info.Size() == entry.size {
+				metadataMatches = true
+			}
+		}
+		if metadataMatches {
+			if payload, ok := i.loadSpilledPass1Payload(filePath, entry); ok {
+				entry.content = payload.content
+				entry.symbols = payload.symbols
+				entry.phpdocSymbols = payload.phpdocSymbols
+				useCached = !hasContent || bytes.Equal(entry.content, content)
+				if useCached {
+					// Reuse the raw extraction payload exactly like the old
+					// evicted-entry fallback, seeded onto the fresh document.
+					spilledRawReuse = true
+					spilledNamespaceState = payload.namespaceState
+				}
+			}
 		}
 	}
 
@@ -1313,7 +1374,16 @@ func (i *Indexer) resolveFileUsagesWithWriter(filePath string, content []byte, h
 	var symbols []analysis.Symbol
 	var phpdocSymbols []analysis.Symbol
 	var cachedNamespaceInfo *analysis.NamespaceInfo
-	if useCached {
+	if useCached && spilledRawReuse {
+		// Exact pre-Cycle-8 evicted-entry fallback parity: seed the fresh
+		// document with the cached extraction namespace state, use the raw
+		// extraction symbols and raw PHPDoc symbols, and pass a nil namespace
+		// override to the resolvers (they then read the seeded document state).
+		analysis.RestoreDocumentNamespaceState(doc, spilledNamespaceState)
+		symbols = entry.symbols
+		phpdocSymbols = entry.phpdocSymbols
+		cachedNamespaceInfo = nil
+	} else if useCached {
 		symbols = entry.symbols
 		phpdocSymbols = entry.phpdocSymbols
 		cachedNamespaceInfo = entry.namespaceInfo
@@ -1604,8 +1674,13 @@ const (
 	pass1CacheLimit = 10000
 	// pass1PayloadCacheLimit bounds how many full Pass 1 payloads (content and
 	// extracted symbols) stay in memory between Pass 1 and Pass 2. Metadata for
-	// change detection remains in the larger FIFO; an evicted payload makes
-	// Pass 2 re-read and re-extract the file.
+	// change detection remains in the larger FIFO. Evicting a payload spills
+	// the raw extraction symbols, raw PHPDoc symbols and extraction namespace
+	// state to a temporary file so initial Pass 2 can mimic the old fallback
+	// without re-reading/re-extracting, but only for entries that still need
+	// Pass 2 computation and recorded usage symbols (needsPass2 && hasUsages);
+	// safe, zero-usage and cache-miss entries keep the re-read/re-extract
+	// fallback.
 	pass1PayloadCacheLimit = 128
 	// pass2MaxAttempts bounds retries of a failing Pass 2 before the file is
 	// reported incomplete and indexing continues.
@@ -1648,6 +1723,23 @@ type pass1CacheEntry struct {
 	symbols       []analysis.Symbol
 	phpdocSymbols []analysis.Symbol
 	namespaceInfo *analysis.NamespaceInfo
+	// needsPass2 reports that Pass 1 observed Pass 2 sensitive usage forms or
+	// PHPDoc function-link candidates. Together with hasUsages it marks the
+	// entries whose evicted payload is worth spilling for Pass 2 reuse; safe
+	// and zero-usage entries are never spilled.
+	needsPass2 bool
+	// The spill-only capture fields reproduce the pre-Cycle-8 evicted-entry
+	// fallback in Pass 2: raw extraction symbols (before local resolution), raw
+	// PHPDoc symbols (before FilePath assignment) and the full extraction
+	// namespace state (document NamespaceInfo + per-range namespace contexts).
+	// They are held alongside the bounded in-memory payload fields and are
+	// cleared whenever that payload is spilled, dropped, cleared or removed.
+	spillRawSymbols       []analysis.Symbol
+	spillRawPhpdocSymbols []analysis.Symbol
+	spillNamespaceState   *analysis.DocumentNamespaceStateSnapshot
+	// spill references the spilled copy of an evicted payload, if any. It is
+	// released whenever the payload or the whole metadata entry is cleared.
+	spill spillRecordRef
 }
 
 // containsUsageSymbol reports whether symbols include a usage that Pass 2 must
@@ -1665,8 +1757,12 @@ func containsUsageSymbol(symbols []analysis.Symbol) bool {
 // are bounded by max so change detection still works for recent files, while
 // full payloads (content and extracted symbols) are separately bounded by
 // maxPayloads so a large project cannot pin every file's payload in memory
-// until Pass 2 drains. Evicting a payload only disables reuse for that file;
-// Pass 2 re-reads and re-extracts its content.
+// until Pass 2 drains. Evicting a payload spills its raw extraction symbols,
+// raw PHPDoc symbols and extraction namespace state to a temporary file when
+// the entry is eligible for reuse (needsPass2 && hasUsages), so initial Pass 2
+// reproduces the old source-read/re-extract fallback semantics without
+// re-reading or re-extracting; safe-skip, zero-usage and cache-miss entries
+// keep the source-read/re-extract fallback.
 type pass1ResultCache struct {
 	mu           sync.Mutex
 	entries      map[string]pass1CacheEntry
@@ -1674,6 +1770,9 @@ type pass1ResultCache struct {
 	payloadOrder []string
 	max          int
 	maxPayloads  int
+	// spill holds evicted eligible payloads for Pass 2 reuse. It is created
+	// lazily on the first spill and cleaned up at initial readiness and Stop.
+	spill *pass1SpillStore
 }
 
 func newPass1ResultCache(max int) *pass1ResultCache {
@@ -1685,6 +1784,7 @@ func newPass1ResultCache(max int) *pass1ResultCache {
 		entries:     make(map[string]pass1CacheEntry),
 		max:         max,
 		maxPayloads: maxPayloads,
+		spill:       newPass1SpillStore(),
 	}
 }
 
@@ -1711,6 +1811,9 @@ func (c *pass1ResultCache) put(path string, entry pass1CacheEntry) {
 		entry.symbols = nil
 		entry.phpdocSymbols = nil
 		entry.namespaceInfo = nil
+		entry.spillRawSymbols = nil
+		entry.spillRawPhpdocSymbols = nil
+		entry.spillNamespaceState = nil
 		c.removePayloadOrderLocked(path)
 		c.entries[path] = entry
 		return
@@ -1724,7 +1827,7 @@ func (c *pass1ResultCache) put(path string, entry pass1CacheEntry) {
 	for len(c.payloadOrder) > c.maxPayloads {
 		oldest := c.payloadOrder[0]
 		c.payloadOrder = c.payloadOrder[1:]
-		c.dropPayloadLocked(oldest)
+		c.evictPayloadLocked(oldest)
 	}
 }
 
@@ -1744,9 +1847,49 @@ func (c *pass1ResultCache) removePayloadOrderLocked(path string) {
 	}
 }
 
-func (c *pass1ResultCache) dropPayloadLocked(path string) {
+// evictPayloadLocked releases one in-memory payload for a metadata entry that
+// stays in the cache. Eligible entries (needsPass2 && hasUsages) spill their
+// raw extraction symbols, raw PHPDoc symbols and extraction namespace state
+// first so initial Pass 2 reproduces the pre-Cycle-8 fallback without
+// re-reading or re-extracting; a spill failure leaves no reference and Pass 2
+// falls back to the source read+extract. Safe-skip and zero-usage entries are
+// never spilled.
+func (c *pass1ResultCache) evictPayloadLocked(path string) {
 	entry, ok := c.entries[path]
 	if !ok || !entry.hasPayload {
+		return
+	}
+	if entry.needsPass2 && entry.hasUsages && c.spill != nil && entry.spillNamespaceState != nil {
+		if ref, ok := c.spill.append(path, spilledPass1Payload{
+			content:        entry.content,
+			symbols:        entry.spillRawSymbols,
+			phpdocSymbols:  entry.spillRawPhpdocSymbols,
+			namespaceState: entry.spillNamespaceState,
+		}); ok {
+			entry.hasPayload = false
+			entry.content = nil
+			entry.symbols = nil
+			entry.phpdocSymbols = nil
+			entry.namespaceInfo = nil
+			entry.spillRawSymbols = nil
+			entry.spillRawPhpdocSymbols = nil
+			entry.spillNamespaceState = nil
+			entry.spill = ref
+			c.entries[path] = entry
+			return
+		}
+	}
+	c.dropPayloadLocked(path)
+}
+
+func (c *pass1ResultCache) dropPayloadLocked(path string) {
+	entry, ok := c.entries[path]
+	if !ok {
+		return
+	}
+	if !entry.hasPayload && !entry.spill.valid() &&
+		entry.spillRawSymbols == nil && entry.spillRawPhpdocSymbols == nil &&
+		entry.spillNamespaceState == nil {
 		return
 	}
 	entry.hasPayload = false
@@ -1756,7 +1899,30 @@ func (c *pass1ResultCache) dropPayloadLocked(path string) {
 	entry.symbols = nil
 	entry.phpdocSymbols = nil
 	entry.namespaceInfo = nil
+	entry.spillRawSymbols = nil
+	entry.spillRawPhpdocSymbols = nil
+	entry.spillNamespaceState = nil
+	// Release any spilled reference so a cleared payload can never reopen
+	// stale spill data.
+	entry.spill = spillRecordRef{}
 	c.entries[path] = entry
+}
+
+// releaseSpill closes and removes the current spill file, invalidating every
+// outstanding record reference. A later spill lazily creates a fresh file.
+func (c *pass1ResultCache) releaseSpill() {
+	if c == nil || c.spill == nil {
+		return
+	}
+	c.spill.release()
+}
+
+// shutdownSpill closes and removes the spill file and refuses later spills.
+func (c *pass1ResultCache) shutdownSpill() {
+	if c == nil || c.spill == nil {
+		return
+	}
+	c.spill.shutdown()
 }
 
 func (c *pass1ResultCache) clearPayload(path string) {
@@ -1772,8 +1938,11 @@ func (c *pass1ResultCache) remove(path string) {
 	if _, ok := c.entries[path]; !ok {
 		return
 	}
-	delete(c.entries, path)
+	// Release any retained payload/spill capture fields before dropping the
+	// metadata entry.
 	c.removePayloadOrderLocked(path)
+	c.dropPayloadLocked(path)
+	delete(c.entries, path)
 	for idx, p := range c.order {
 		if p == path {
 			c.order = append(c.order[:idx], c.order[idx+1:]...)

@@ -31,10 +31,10 @@ import (
 // The same delta also makes the delete audit blind to Pass 2 computation for
 // an unchanged safe fixture: computing and then diffing away nothing produces
 // zero deletes just like skipping does. The initial bulk tests therefore also
-// evict every Pass 1 payload and count per-path FileContentReader reads: with
-// no cached payload, Pass 2 can only resolve a file by re-reading it, so one
-// read means Pass 1 only (skipped) and two reads mean Pass 1 plus a real
-// Pass 2 computation.
+// evict every Pass 1 payload and count per-path FileContentReader reads. Safe
+// files skip Pass 2 and read once; eligible unsafe files now reuse the spilled
+// Pass 1 payload and also read once (Pass 1 only), while the delete audit keeps
+// proving Pass 2 actually computed and wrote rows.
 
 const p2ssDeclarationsPHP = `<?php
 namespace App;
@@ -590,9 +590,10 @@ func (c *p2ssReadCounter) count(filePath string) int {
 // p2ssNewEvictedPayloadIndexer prepares the audited indexer used by the
 // initial bulk tests. Setting maxPayloads to 0 before Start evicts every Pass 1
 // payload while keeping the metadata entry (usageKnown/hasUsages), which is
-// exactly the production evicted-payload condition; installing a counting
-// FileContentReader then makes a Pass 2 computation observable as a second
-// read of the same file even when delta ReplaceFilesUsages writes nothing.
+// exactly the production evicted-payload condition. Installing a counting
+// FileContentReader makes any non-spilled re-read observable: safe files skip
+// Pass 2 and read once, and Cycle 8 spill reuse also keeps eligible unsafe files
+// at one read; the delete audit remains the proof that Pass 2 computed rows.
 func p2ssNewEvictedPayloadIndexer(t *testing.T, dir string) (*Indexer, *p2ssReadCounter) {
 	t.Helper()
 	idx := p2ssNewAuditedIndexer(t, dir)
@@ -739,8 +740,8 @@ func TestPass2SafeSkipInitialBulkUnsafeConstructsRunPass2(t *testing.T) {
 			if got := audit[filePath]; got == 0 {
 				t.Errorf("Pass 2 delete audit for unsafe file = 0, want >0 (sensitive syntax must not be safely skipped)")
 			}
-			if got := reads.count(filePath); got != 2 {
-				t.Errorf("file reads for unsafe file = %d, want 2 (Pass 1 plus Pass 2 re-read of the evicted payload; sensitive syntax must run Pass 2 computation)", got)
+			if got := reads.count(filePath); got != 1 {
+				t.Errorf("file reads for unsafe file = %d, want 1 (Pass 1 only; Pass 2 must reuse the spilled Pass 1 payload instead of re-reading the source)", got)
 			}
 		})
 	}
