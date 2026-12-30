@@ -77,9 +77,6 @@ type Indexer struct {
 	// bulkLookup is the immutable lookup snapshot for initial bulk Pass 2.
 	// It is nil outside the initial pass, falling back to SQL lookups.
 	bulkLookup atomic.Pointer[store.SnapshotLookup]
-	// bulkUsages coalesces usage writes of initial bulk Pass 2 tasks. Other
-	// paths bypass it and write through Storage.ReplaceFileUsages directly.
-	bulkUsages *bulkUsageBatcher
 
 	filesScanned  int64
 	filesUpToDate int64
@@ -323,7 +320,6 @@ func NewIndexer(config IndexerConfig) (*Indexer, error) {
 		stubPaths:         append([]string(nil), config.StubPaths...),
 		perFileIndexLog:   parsePerFileIndexLogEnabled(),
 		pass1Cache:        newPass1ResultCache(pass1CacheLimit),
-		bulkUsages:        newBulkUsageBatcher(storage.ReplaceFilesUsages),
 	}
 	idx.lifecycleCond = sync.NewCond(&idx.lifecycleMu)
 	return idx, nil
@@ -1225,89 +1221,10 @@ func (i *Indexer) ReindexFileContent(filePath string, content []byte) error {
 	return i.schedulePass2(filePath, outcome, content, true)
 }
 
-// fileUsageWriter persists one file's resolved usage rows. It is either the
-// storage's direct per-file replace or the initial bulk batcher.
+// fileUsageWriter persists or collects one file's resolved usage rows. It is
+// either the storage's direct per-file replace or the in-memory collector used
+// by the bounded initial bulk batch commit.
 type fileUsageWriter func(filePath string, symbols []analysis.Symbol) error
-
-// bulkUsageRequest is one file's pending usage replacement. result receives
-// the outcome of the ReplaceFilesUsages transaction that contained it.
-type bulkUsageRequest struct {
-	file   store.FileUsages
-	result chan error
-}
-
-// bulkUsageBatcher coalesces concurrent initial bulk Pass 2 usage writes into
-// shared ReplaceFilesUsages transactions. It is safe for concurrent use.
-//
-// Draining is synchronous and group-led: the submitter that starts a batch
-// becomes its leader, writes every pending request, delivers the shared result
-// to all requesters, and repeats while requests accumulated during the commit
-// remain. Non-leaders block on their own result channel, so each worker holds
-// at most one request and the pending set is bounded by the worker count.
-type bulkUsageBatcher struct {
-	mu       sync.Mutex
-	pending  []*bulkUsageRequest
-	draining bool
-	write    func([]store.FileUsages) error
-}
-
-func newBulkUsageBatcher(write func([]store.FileUsages) error) *bulkUsageBatcher {
-	return &bulkUsageBatcher{write: write}
-}
-
-// replace appends one file's usage rows and waits until a batch containing it
-// has been written, returning that transaction's shared error.
-func (b *bulkUsageBatcher) replace(filePath string, symbols []analysis.Symbol) error {
-	req := &bulkUsageRequest{
-		file:   store.FileUsages{FilePath: filePath, Symbols: symbols},
-		result: make(chan error, 1),
-	}
-
-	b.mu.Lock()
-	b.pending = append(b.pending, req)
-	leader := !b.draining
-	if leader {
-		b.draining = true
-	}
-	b.mu.Unlock()
-
-	if leader {
-		b.drain()
-	}
-	return <-req.result
-}
-
-// drain writes pending requests until none remain. New requests that arrive
-// while a transaction is committing are picked up by the next iteration, so no
-// request can be stranded after the leader stops.
-func (b *bulkUsageBatcher) drain() {
-	for {
-		b.mu.Lock()
-		batch := b.pending
-		b.pending = nil
-		if len(batch) == 0 {
-			b.draining = false
-			b.mu.Unlock()
-			return
-		}
-		b.mu.Unlock()
-
-		files := make([]store.FileUsages, len(batch))
-		for idx, req := range batch {
-			files[idx] = req.file
-		}
-		err := b.write(files)
-		// Release the batch's references to cached Pass 1 payloads as soon as
-		// the write returns; requesters are released right after.
-		for idx := range files {
-			files[idx].Symbols = nil
-		}
-		for _, req := range batch {
-			req.file.Symbols = nil
-			req.result <- err
-		}
-	}
-}
 
 // resolveFileUsages runs Pass 2 for one file against the current index
 // snapshot: reuse the content and extracted symbols captured during Pass 1
@@ -1318,8 +1235,8 @@ func (i *Indexer) resolveFileUsages(filePath string, content []byte, hasContent 
 }
 
 // resolveFileUsagesWithWriter is resolveFileUsages with an explicit usage
-// writer, so the initial bulk pass can batch the write while incremental paths
-// keep writing directly.
+// writer, so the initial bulk pass can collect and batch writes while
+// incremental paths keep writing directly.
 func (i *Indexer) resolveFileUsagesWithWriter(filePath string, content []byte, hasContent bool, lookup analysis.TypeLookup, write fileUsageWriter) error {
 	if i.ignoreFilePath(filePath) {
 		return nil
@@ -1684,6 +1601,11 @@ const (
 	// pass2MaxAttempts bounds retries of a failing Pass 2 before the file is
 	// reported incomplete and indexing continues.
 	pass2MaxAttempts = 3
+	// pass2BatchMaxFiles bounds the leading bulk Pass 2 run claimed per worker
+	// batch, and pass2BatchMaxSymbols bounds the captured symbol slices held
+	// pending until the batch transaction commits.
+	pass2BatchMaxFiles   = 64
+	pass2BatchMaxSymbols = 4096
 	// maxPass1Generations bounds Pass 1 reruns triggered by one change chain
 	// where the file keeps changing between passes. It is not a lifetime
 	// generation counter: a fresh registration starts a new rerun budget.
@@ -1909,12 +1831,260 @@ func (i *Indexer) schedulePass2(filePath string, outcome *pass1Outcome, content 
 func (i *Indexer) pass2Worker() {
 	defer i.pass2Wg.Done()
 	for {
-		task, ok := i.scheduler.nextTask()
+		tasks, ok := i.scheduler.nextTaskBatch(pass2BatchMaxFiles)
 		if !ok {
 			return
 		}
-		i.runPass2Task(task)
+		if len(tasks) == 1 && !tasks[0].bulk {
+			i.runPass2Task(tasks[0])
+			continue
+		}
+		i.runPass2BulkTasks(tasks)
 	}
+}
+
+// pass2UsageEntry is one captured usage replacement produced by bulk task
+// preparation. Its symbols stay in memory only while the bounded pending batch
+// waits for commit or direct fallback, then are released after cleanup.
+type pass2UsageEntry struct {
+	task     *pass2Task
+	filePath string
+	symbols  []analysis.Symbol
+}
+
+// prepareBulkPass2Task resolves one claimed bulk task into a captured usage
+// replacement without writing storage. It preserves the same ignore, changed
+// file rerun, lookup selection, cache accounting and retry behavior as
+// runPass2Task.
+func (i *Indexer) prepareBulkPass2Task(task *pass2Task) *pass2UsageEntry {
+	if i.ignoreFilePath(task.file) {
+		return nil
+	}
+
+	if !task.hasContent && task.rerunCount < maxPass1Generations {
+		if entry, ok := i.pass1Cache.get(task.file); ok {
+			atomic.AddInt64(&i.profileStats.cacheHits, 1)
+			if info, err := os.Stat(task.file); err == nil &&
+				(info.ModTime().UnixNano() != entry.mtimeNs || info.Size() != entry.size) {
+				// The file changed after the bulk snapshot was built: restore
+				// the full index set before unpublishing the snapshot so the
+				// remaining SQL lookups never run without their indexes.
+				i.recreateIndexesIfDropped()
+				i.bulkLookup.Store(nil)
+				outcome, err := i.indexFile(task.file)
+				if err == nil {
+					if err := i.flushBatch(); err != nil {
+						logger.Warn("failed to flush rerun pass 1 batch", "path", task.file, "error", err)
+					} else if outcome != nil {
+						atomic.AddInt64(&i.profileStats.pass1Reruns, 1)
+						i.scheduler.registerGeneration(task.file, outcome.declared, outcome.deps, nil, false, task.rerunCount+1)
+						return nil
+					}
+				} else {
+					logger.Warn("failed to rerun pass 1 for changed file", "path", task.file, "error", err)
+				}
+			}
+		} else {
+			atomic.AddInt64(&i.profileStats.cacheMisses, 1)
+		}
+	}
+
+	lookup := analysis.TypeLookup(store.NewLookup(i.storage))
+	if task.bulk {
+		if snapshot := i.bulkLookup.Load(); snapshot != nil {
+			lookup = snapshot
+		}
+	}
+
+	// The collector captures the resolved replacement in memory; storage is
+	// untouched until the bounded batch commits.
+	var captured *pass2UsageEntry
+	writeUsages := func(filePath string, symbols []analysis.Symbol) error {
+		captured = &pass2UsageEntry{
+			task:     task,
+			filePath: filePath,
+			symbols:  symbols,
+		}
+		return nil
+	}
+
+	var err error
+	for attempt := 1; attempt <= pass2MaxAttempts; attempt++ {
+		captured = nil
+		err = i.resolveFileUsagesWithWriter(task.file, task.content, task.hasContent, lookup, writeUsages)
+		if err == nil {
+			if captured == nil {
+				i.scheduler.markPass2Resolved(task)
+			}
+			return captured
+		}
+		atomic.AddInt64(&i.profileStats.pass2Retries, 1)
+		logger.Warn("pass 2 attempt failed", "path", task.file, "attempt", attempt, "error", err)
+	}
+	logger.Error("pass 2 incomplete after retries; keeping previous usages", "path", task.file, "error", err)
+	return nil
+}
+
+// cleanupBulkPass2Task releases the cached pass 1 payload and finishes the
+// attempt exactly once for a claimed bulk task. It mirrors runPass2Task's
+// deferred cleanup order and accounts cleanup time to pass 2.
+func (i *Indexer) cleanupBulkPass2Task(task *pass2Task) {
+	cleanupStart := time.Now()
+	i.scheduler.completePass2(task.file, task.generation)
+	i.pass1Cache.clearPayload(task.file)
+	atomic.AddInt64(&i.profileStats.pass2Ns, time.Since(cleanupStart).Nanoseconds())
+}
+
+// runPass2BulkTasks executes a bounded run of bulk Pass 2 tasks. Each task is
+// prepared into an in-memory usage replacement; pending replacements commit in
+// one ReplaceFilesUsages transaction bounded by pending file and symbol count,
+// falling back to revalidated direct per-file writes if the batch fails.
+func (i *Indexer) runPass2BulkTasks(tasks []*pass2Task) {
+	if i.scheduler == nil || len(tasks) == 0 {
+		return
+	}
+
+	pending := make([]*pass2UsageEntry, 0, len(tasks))
+	pendingSymbols := 0
+
+	commitPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		entries := pending
+		pending = make([]*pass2UsageEntry, 0, len(tasks))
+		pendingSymbols = 0
+		i.commitBulkPass2Entries(entries)
+		// Release captured symbols promptly once commit/fallback finished.
+		for _, entry := range entries {
+			entry.symbols = nil
+		}
+	}
+
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+		if !i.scheduler.claimPass2(task) {
+			// Invalidated before preparation: release the outstanding slot and
+			// queue at most one retry when still current, with no profile task
+			// count matching runPass2Task.
+			i.scheduler.completePass2(task.file, task.generation)
+			continue
+		}
+
+		prepStart := time.Now()
+		atomic.AddInt64(&i.profileStats.pass2Files, 1)
+		entry := i.prepareBulkPass2Task(task)
+		atomic.AddInt64(&i.profileStats.pass2Ns, time.Since(prepStart).Nanoseconds())
+
+		if entry == nil {
+			i.cleanupBulkPass2Task(task)
+			continue
+		}
+
+		// Keep memory bounded by both pending files and accumulated symbols; a
+		// single oversized entry may still form a batch of one.
+		if len(pending) > 0 &&
+			(len(pending) >= pass2BatchMaxFiles || pendingSymbols+len(entry.symbols) > pass2BatchMaxSymbols) {
+			commitPending()
+		}
+		pending = append(pending, entry)
+		pendingSymbols += len(entry.symbols)
+	}
+	commitPending()
+}
+
+// commitBulkPass2Entries commits captured usage replacements for a pending
+// batch in input order, then cleans up every claimed entry exactly once. On
+// batch failure each attempted entry retries direct per-file replacement while
+// keeping generation ownership revalidated.
+func (i *Indexer) commitBulkPass2Entries(entries []*pass2UsageEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	writeStart := time.Now()
+	defer func() {
+		// Count the shared batch write/fallback window once per worker batch.
+		atomic.AddInt64(&i.profileStats.pass2Ns, time.Since(writeStart).Nanoseconds())
+	}()
+
+	tasks := make([]*pass2Task, len(entries))
+	for idx, entry := range entries {
+		tasks[idx] = entry.task
+	}
+	attempted, err := i.scheduler.commitPass2Batch(tasks, func(validIndices []int) error {
+		files := make([]store.FileUsages, 0, len(validIndices))
+		for _, idx := range validIndices {
+			entry := entries[idx]
+			files = append(files, store.FileUsages{
+				FilePath: entry.filePath,
+				Symbols:  entry.symbols,
+			})
+		}
+		defer func() {
+			for idx := range files {
+				files[idx].Symbols = nil
+			}
+		}()
+		return i.storage.ReplaceFilesUsages(files)
+	})
+
+	if err != nil {
+		for idx, entry := range entries {
+			if !attempted[idx] {
+				continue
+			}
+			// The failed batch transaction is attempt 1 for each valid entry.
+			atomic.AddInt64(&i.profileStats.pass2Retries, 1)
+			logger.Warn("pass 2 attempt failed", "path", entry.task.file, "attempt", 1, "error", err)
+			i.fallbackBulkPass2Write(entry, err)
+		}
+	} else {
+		// Mirror runPass2Task's post-success mark: closedResolved is set while
+		// the batch commit holds the scheduler mutex, but a Stop close that
+		// interleaves after it is released must not overwrite the successful
+		// write. Invalid/unattempted entries are not marked.
+		for idx, entry := range entries {
+			if !attempted[idx] {
+				continue
+			}
+			i.scheduler.markPass2Resolved(entry.task)
+		}
+	}
+
+	for _, entry := range entries {
+		i.cleanupBulkPass2Task(entry.task)
+	}
+}
+
+// fallbackBulkPass2Write retries one attempted batch entry with direct
+// single-file usage replacement up to pass2MaxAttempts total attempts. The
+// failed batch write already counted as attempt 1, so direct retries start at
+// attempt 2 and each revalidates generation ownership through commitPass2.
+func (i *Indexer) fallbackBulkPass2Write(entry *pass2UsageEntry, batchErr error) {
+	lastErr := batchErr
+	for attempt := 2; attempt <= pass2MaxAttempts; attempt++ {
+		committed, err := i.scheduler.commitPass2(entry.task, func() error {
+			return i.storage.ReplaceFileUsages(entry.filePath, entry.symbols)
+		})
+		if !committed && err == nil {
+			// Superseded or invalidated before the retry could write; stop
+			// without marking the generation as resolved.
+			return
+		}
+		if err == nil {
+			// Mirror runPass2Task's post-success mark so a Stop close that
+			// interleaves after commitPass2 released the mutex keeps the
+			// usages that were just persisted.
+			i.scheduler.markPass2Resolved(entry.task)
+			return
+		}
+		lastErr = err
+		atomic.AddInt64(&i.profileStats.pass2Retries, 1)
+		logger.Warn("pass 2 attempt failed", "path", entry.task.file, "attempt", attempt, "error", err)
+	}
+	logger.Error("pass 2 incomplete after retries; keeping previous usages", "path", entry.task.file, "error", lastErr)
 }
 
 // runPass2Task executes one scheduled Pass 2. A task whose generation was
@@ -1981,21 +2151,14 @@ func (i *Indexer) runPass2Task(task *pass2Task) {
 		}
 	}
 
-	writeUsages := fileUsageWriter(i.storage.ReplaceFileUsages)
-	// Only the initial bulk pass coalesces writes; incremental and direct
-	// resolution keep the immediate per-file transaction.
-	if task.bulk && i.bulkUsages != nil {
-		writeUsages = i.bulkUsages.replace
-	}
-	// Re-check generation ownership before the transactional write so a task
-	// superseded while resolving cannot overwrite newer usage rows.
-	baseWrite := writeUsages
-	writeUsages = func(filePath string, symbols []analysis.Symbol) error {
+	writeUsages := fileUsageWriter(func(filePath string, symbols []analysis.Symbol) error {
+		// Re-check generation ownership before the transactional per-file write
+		// so a task superseded while resolving cannot overwrite newer rows.
 		_, err := i.scheduler.commitPass2(task, func() error {
-			return baseWrite(filePath, symbols)
+			return i.storage.ReplaceFileUsages(filePath, symbols)
 		})
 		return err
-	}
+	})
 
 	var err error
 	for attempt := 1; attempt <= pass2MaxAttempts; attempt++ {

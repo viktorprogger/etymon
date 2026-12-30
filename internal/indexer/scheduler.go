@@ -523,6 +523,46 @@ func (s *passScheduler) nextTask() (*pass2Task, bool) {
 	return task, true
 }
 
+// nextTaskBatch blocks until a Pass 2 task is ready or the scheduler is closed
+// and returns a bounded leading run of queued tasks. A non-bulk first task (or
+// maxBulk <= 1) is returned alone so incremental work keeps immediate direct
+// handling; otherwise up to maxBulk consecutive bulk tasks are dequeued in
+// queue order, stopping before the first non-bulk task. Every dequeued matching
+// live current-generation task is marked in flight like nextTask.
+func (s *passScheduler) nextTaskBatch(maxBulk int) ([]*pass2Task, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.ready) == 0 && !s.closed {
+		s.cond.Wait()
+	}
+	if len(s.ready) == 0 {
+		return nil, false
+	}
+
+	limit := 1
+	if maxBulk > 1 && s.ready[0].bulk {
+		limit = maxBulk
+	}
+	count := 0
+	for count < len(s.ready) && count < limit && s.ready[count].bulk {
+		count++
+	}
+	if count == 0 {
+		// The first ready task is non-bulk: dequeue exactly one task.
+		count = 1
+	}
+
+	batch := make([]*pass2Task, count)
+	copy(batch, s.ready[:count])
+	s.ready = s.ready[count:]
+	for _, task := range batch {
+		if f := s.files[task.file]; f != nil && f.generation == task.generation && !f.pass2Done {
+			f.pass2InFlight = true
+		}
+	}
+	return batch, true
+}
+
 // claimPass2 reports whether task's generation is still the current
 // registration of its file. Workers call it before executing a dequeued task
 // and again before writing usages, so a superseded generation can never write
@@ -578,6 +618,47 @@ func (s *passScheduler) commitPass2(task *pass2Task, commit func() error) (bool,
 		f.closedResolved = true
 	}
 	return true, nil
+}
+
+// commitPass2Batch revalidates every task and executes commit for all valid
+// tasks while holding the scheduler mutex. A superseding registration or Stop
+// close cannot interleave between validation and the storage transaction, so
+// older generations can never overwrite rows written by newer ones.
+// attempted mirrors tasks: a true entry was valid and included in the batch
+// commit, false entries were invalid and must not be written. A failed commit
+// leaves closedResolved untouched so fallback retries can revalidate ownership.
+func (s *passScheduler) commitPass2Batch(tasks []*pass2Task, commit func(validIndices []int) error) (attempted []bool, err error) {
+	attempted = make([]bool, len(tasks))
+	if len(tasks) == 0 {
+		return attempted, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	validIndices := make([]int, 0, len(tasks))
+	for idx, task := range tasks {
+		if !s.claimPass2Locked(task) {
+			continue
+		}
+		validIndices = append(validIndices, idx)
+		attempted[idx] = true
+	}
+	if len(validIndices) == 0 {
+		return attempted, nil
+	}
+	if commit != nil {
+		if err := commit(validIndices); err != nil {
+			return attempted, err
+		}
+	}
+	for _, idx := range validIndices {
+		task := tasks[idx]
+		if f := s.files[task.file]; f != nil && f.generation == task.generation {
+			f.closedResolved = true
+		}
+	}
+	return attempted, nil
 }
 
 // markPass2Resolved records that task's usages were resolved successfully so
