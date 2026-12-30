@@ -73,6 +73,14 @@ type filePass struct {
 //   - a file is enqueued for Pass 2 exactly once per generation, when pending
 //     reaches zero.
 type passScheduler struct {
+	// commitMu is the commit serialization barrier. Any scheduler operation
+	// that can supersede a generation, propagate a late dependency, release
+	// initial Pass 2 or close the scheduler holds commitMu before mu, and
+	// commitPass2/commitPass2Batch hold it across generation validation and
+	// the storage write while releasing mu for the I/O. Lock ordering is
+	// always commitMu -> mu; mu is never held while acquiring commitMu, and
+	// no storage I/O or user callback runs while mu is held.
+	commitMu    sync.Mutex
 	mu          sync.Mutex
 	cond        *sync.Cond
 	files       map[string]*filePass
@@ -167,6 +175,33 @@ func (s *passScheduler) updateIdleLocked() {
 	}
 	close(s.idleCh)
 	s.idleClosed = true
+}
+
+// waitIdle blocks until Pass 1 is sealed and no registered file has unfinished
+// Pass 2 work. It always waits on the current idle epoch, so a registration
+// after an earlier idle close starts a new epoch that is also awaited.
+func (s *passScheduler) waitIdle() {
+	for {
+		s.mu.Lock()
+		if s.pass1Sealed && s.pending == 0 && s.idleClosed {
+			s.mu.Unlock()
+			return
+		}
+		if s.idleCh == nil {
+			s.idleCh = make(chan struct{})
+			s.idleClosed = false
+		}
+		ch := s.idleCh
+		s.mu.Unlock()
+		<-ch
+	}
+}
+
+// idleNow reports whether the scheduler is currently in the idle state.
+func (s *passScheduler) idleNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pass1Sealed && s.pending == 0 && (s.idleCh == nil || s.idleClosed)
 }
 
 func (s *passScheduler) isCompletedLocked(name string) bool {
@@ -368,6 +403,8 @@ func (s *passScheduler) registerGeneration(file string, declared, deps []string,
 }
 
 func (s *passScheduler) registerGenerationWithNeedsPass2(file string, declared, deps []string, content []byte, hasContent bool, rerunCount int, needsPass2 bool) <-chan struct{} {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -440,6 +477,8 @@ func (s *passScheduler) registerGenerationWithNeedsPass2(file string, declared, 
 // enqueueing Pass 2: stub usages are never resolved, but workspace files may
 // wait on the declarations.
 func (s *passScheduler) registerStub(file string, declared []string) {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -618,32 +657,39 @@ func (s *passScheduler) claimPass2Locked(task *pass2Task) bool {
 	return !f.pass2Done && !f.pass2Stale && f.pending == 0
 }
 
-// commitPass2 revalidates task ownership and executes commit while holding the
-// scheduler mutex. A superseding registration cannot interleave between the
-// ownership check and the storage commit, so older generations can never
-// overwrite rows written by newer ones.
+// commitPass2 revalidates task ownership and executes commit under the commit
+// barrier. The barrier excludes superseding registrations, late-dependency
+// propagation and close between validation and the storage write, while mu is
+// released for the I/O so unrelated scheduler operations keep making progress.
 func (s *passScheduler) commitPass2(task *pass2Task, commit func() error) (bool, error) {
 	if task == nil || commit == nil {
 		return false, nil
 	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.claimPass2Locked(task) {
+	valid := s.claimPass2Locked(task)
+	s.mu.Unlock()
+	if !valid {
 		return false, nil
 	}
 	if err := commit(); err != nil {
 		return true, err
 	}
+	s.mu.Lock()
 	if f := s.files[task.file]; f != nil && f.generation == task.generation {
 		f.closedResolved = true
 	}
+	s.mu.Unlock()
 	return true, nil
 }
 
 // commitPass2Batch revalidates every task and executes commit for all valid
-// tasks while holding the scheduler mutex. A superseding registration or Stop
-// close cannot interleave between validation and the storage transaction, so
-// older generations can never overwrite rows written by newer ones.
+// tasks under the commit barrier. The barrier excludes superseding
+// registrations, late-dependency propagation and Stop close between validation
+// and the storage transaction, so older generations can never overwrite rows
+// written by newer ones, while mu is released for the I/O so other workers can
+// dequeue/claim/complete unrelated tasks meanwhile.
 // attempted mirrors tasks: a true entry was valid and included in the batch
 // commit, false entries were invalid and must not be written. A failed commit
 // leaves closedResolved untouched so fallback retries can revalidate ownership.
@@ -653,9 +699,10 @@ func (s *passScheduler) commitPass2Batch(tasks []*pass2Task, commit func(validIn
 		return attempted, nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 
+	s.mu.Lock()
 	validIndices := make([]int, 0, len(tasks))
 	for idx, task := range tasks {
 		if !s.claimPass2Locked(task) {
@@ -664,6 +711,7 @@ func (s *passScheduler) commitPass2Batch(tasks []*pass2Task, commit func(validIn
 		validIndices = append(validIndices, idx)
 		attempted[idx] = true
 	}
+	s.mu.Unlock()
 	if len(validIndices) == 0 {
 		return attempted, nil
 	}
@@ -672,12 +720,14 @@ func (s *passScheduler) commitPass2Batch(tasks []*pass2Task, commit func(validIn
 			return attempted, err
 		}
 	}
+	s.mu.Lock()
 	for _, idx := range validIndices {
 		task := tasks[idx]
 		if f := s.files[task.file]; f != nil && f.generation == task.generation {
 			f.closedResolved = true
 		}
 	}
+	s.mu.Unlock()
 	return attempted, nil
 }
 
@@ -785,6 +835,8 @@ func (s *passScheduler) completePass2(file string, generation int) {
 // releases them. Files that become ready while held stay pending; sealing
 // enqueues every file whose dependencies are resolved.
 func (s *passScheduler) holdPass2UntilSealed() {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.holdPass2 = true
@@ -794,6 +846,8 @@ func (s *passScheduler) holdPass2UntilSealed() {
 // are still incomplete (vendor or missing classes) can never complete, so they
 // are treated as satisfied to avoid waiting forever.
 func (s *passScheduler) sealPass1() {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -826,6 +880,8 @@ func (s *passScheduler) sealPass1() {
 
 // close releases every waiter and stops the Pass 2 executors.
 func (s *passScheduler) close() {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

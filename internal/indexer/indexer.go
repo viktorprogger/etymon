@@ -59,7 +59,22 @@ type Indexer struct {
 	scheduler     *passScheduler
 	schedulerOnce sync.Once
 	pass2Wg       sync.WaitGroup
-	initialIdle   <-chan struct{}
+	// pass2CommitCh is the bounded queue of prepared bulk usage batches for
+	// the serial commit writer. It is nil before ensureScheduler (and for
+	// manually assigned schedulers in tests), where bulk commits stay
+	// synchronous. pass2WriterWg tracks the writer goroutine so Stop can
+	// drain it before spilling/close.
+	pass2CommitCh chan []*pass2UsageEntry
+	pass2WriterWg sync.WaitGroup
+	// pass2StateMu guards the commit queue handoff and the quiescence barrier:
+	// pass2Active counts Pass 2 workers currently executing a claimed task
+	// batch, and pass2PendingCommits counts batches handed to (or being sent
+	// to) the writer whose cleanup has not finished yet.
+	pass2StateMu        sync.Mutex
+	pass2StateCond      *sync.Cond
+	pass2Active         int
+	pass2PendingCommits int
+	initialIdle         <-chan struct{}
 	// initialDone is closed once initial indexing has fully finished: Pass 2
 	// is idle and the complete secondary index set has been restored.
 	initialDone chan struct{}
@@ -478,8 +493,9 @@ func (i *Indexer) Start() error {
 			i.bulkLookup.Store(snapshot)
 		}
 		i.scheduler.sealPass1()
-		<-i.initialIdle
-		// Initial Pass 2 is idle, so no task can read the Pass 1 spill file
+		i.waitInitialPass2Drained()
+		// Initial Pass 2 is idle (including its final commit/cleanup), so no
+		// task or pipeline operation can read the Pass 1 spill file
 		// anymore: close and remove it before signalling readiness. A later
 		// incremental spill creates a fresh temp file that Stop cleans up.
 		i.pass1Cache.releaseSpill()
@@ -723,6 +739,10 @@ func (i *Indexer) Stop() {
 		i.scheduler.close()
 	}
 	i.pass2Wg.Wait()
+	// All Pass 2 workers exited, so no further batch can be enqueued. Close
+	// and drain the commit writer before readiness/spill/cleanup/shutdown so
+	// no usage write or cleanup is still running when storage closes.
+	i.closePass2Pipeline()
 	i.initWg.Wait()
 	// Every Pass 1 and Pass 2 worker is drained: close and remove any spill
 	// file created after initial readiness and refuse later spills so Stop
@@ -1693,6 +1713,12 @@ const (
 	// pending until the batch transaction commits.
 	pass2BatchMaxFiles   = 64
 	pass2BatchMaxSymbols = 4096
+	// pass2CommitQueueBatches bounds how many prepared bulk usage batches may
+	// wait for the serial commit writer. Every batch is already bounded by
+	// pass2BatchMaxFiles and pass2BatchMaxSymbols, so the queue plus one
+	// pending batch per Pass 2 worker bounds captured usage memory and applies
+	// backpressure to preparation.
+	pass2CommitQueueBatches = 4
 	// maxPass1Generations bounds Pass 1 reruns triggered by one change chain
 	// where the file keeps changing between passes. It is not a lifetime
 	// generation counter: a fresh registration starts a new rerun budget.
@@ -1962,6 +1988,13 @@ func (c *pass1ResultCache) remove(path string) {
 func (i *Indexer) ensureScheduler() *passScheduler {
 	i.schedulerOnce.Do(func() {
 		i.scheduler = newPassScheduler()
+		ch := make(chan []*pass2UsageEntry, pass2CommitQueueBatches)
+		i.pass2StateMu.Lock()
+		i.pass2CommitCh = ch
+		i.pass2StateCond = sync.NewCond(&i.pass2StateMu)
+		i.pass2StateMu.Unlock()
+		i.pass2WriterWg.Add(1)
+		go i.pass2CommitWriter(ch)
 		for w := 0; w < i.workers; w++ {
 			i.pass2Wg.Add(1)
 			go i.pass2Worker()
@@ -2016,6 +2049,123 @@ func (i *Indexer) schedulePass2(filePath string, outcome *pass1Outcome, content 
 	}
 }
 
+// markPass2WorkActive records that a worker is executing a claimed task batch.
+// The initial readiness barrier uses it together with pass2PendingCommits so
+// spill/cache are not released while a superseded or final cleanup is still
+// touching them.
+func (i *Indexer) markPass2WorkActive() {
+	i.pass2StateMu.Lock()
+	i.pass2Active++
+	i.pass2StateMu.Unlock()
+}
+
+func (i *Indexer) markPass2WorkIdle() {
+	i.pass2StateMu.Lock()
+	i.pass2Active--
+	if i.pass2Active == 0 && i.pass2PendingCommits == 0 && i.pass2StateCond != nil {
+		i.pass2StateCond.Broadcast()
+	}
+	i.pass2StateMu.Unlock()
+}
+
+// waitPass2PipelineQuiescent blocks until no Pass 2 worker is executing a
+// claimed batch and every batch handed to the commit writer (including its
+// commit/fallback/cleanup and symbol release) has finished.
+func (i *Indexer) waitPass2PipelineQuiescent() {
+	i.pass2StateMu.Lock()
+	defer i.pass2StateMu.Unlock()
+	for i.pass2Active > 0 || i.pass2PendingCommits > 0 {
+		if i.pass2StateCond == nil {
+			return
+		}
+		i.pass2StateCond.Wait()
+	}
+}
+
+// waitInitialPass2Drained waits until the initial bulk Pass 2 is idle, its
+// workers (when stopping) and commit pipeline are quiescent, and no new idle
+// epoch opened meanwhile. It mirrors the old <-initialIdle wait but also
+// covers delayed offline cleanup in the commit writer.
+func (i *Indexer) waitInitialPass2Drained() {
+	if i.initialIdle != nil {
+		<-i.initialIdle
+	}
+	for {
+		if i.isStopped() {
+			// close() releases the idle wait while Pass 2 workers may still
+			// be draining queued tasks. Stop adds no more workers after this
+			// point, so waiting here keeps spill/cache alive for the drain.
+			i.pass2Wg.Wait()
+		}
+		if i.scheduler != nil {
+			i.scheduler.waitIdle()
+		}
+		i.waitPass2PipelineQuiescent()
+		if i.scheduler == nil || i.scheduler.idleNow() {
+			return
+		}
+	}
+}
+
+// enqueuePass2CommitBatch hands a bounded prepared usage batch to the serial
+// commit writer, applying backpressure when the queue is full. Without a
+// pipeline (manually assigned test schedulers) it commits synchronously.
+func (i *Indexer) enqueuePass2CommitBatch(entries []*pass2UsageEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	i.pass2StateMu.Lock()
+	ch := i.pass2CommitCh
+	if ch == nil {
+		i.pass2StateMu.Unlock()
+		i.commitBulkPass2Entries(entries)
+		for _, entry := range entries {
+			entry.symbols = nil
+		}
+		return
+	}
+	i.pass2PendingCommits++
+	i.pass2StateMu.Unlock()
+
+	ch <- entries
+}
+
+// pass2CommitWriter is the single serial consumer of prepared bulk usage
+// batches. Preparation workers keep resolving the next claimed batch while
+// this goroutine writes storage transactions and performs the post-commit
+// fallback/cleanup, mirroring the old synchronous commitPending path exactly.
+func (i *Indexer) pass2CommitWriter(ch chan []*pass2UsageEntry) {
+	defer i.pass2WriterWg.Done()
+	for entries := range ch {
+		i.commitBulkPass2Entries(entries)
+		// Release captured symbols promptly once commit/fallback cleanup
+		// finished, matching the old pending-batch reset.
+		for _, entry := range entries {
+			entry.symbols = nil
+		}
+		i.pass2StateMu.Lock()
+		i.pass2PendingCommits--
+		if i.pass2Active == 0 && i.pass2PendingCommits == 0 && i.pass2StateCond != nil {
+			i.pass2StateCond.Broadcast()
+		}
+		i.pass2StateMu.Unlock()
+	}
+}
+
+// closePass2Pipeline closes the commit queue after all Pass 2 workers exited
+// and waits for the writer to drain every queued batch and exit.
+func (i *Indexer) closePass2Pipeline() {
+	i.pass2StateMu.Lock()
+	ch := i.pass2CommitCh
+	i.pass2CommitCh = nil
+	i.pass2StateMu.Unlock()
+	if ch == nil {
+		return
+	}
+	close(ch)
+	i.pass2WriterWg.Wait()
+}
+
 func (i *Indexer) pass2Worker() {
 	defer i.pass2Wg.Done()
 	for {
@@ -2023,11 +2173,13 @@ func (i *Indexer) pass2Worker() {
 		if !ok {
 			return
 		}
+		i.markPass2WorkActive()
 		if len(tasks) == 1 && !tasks[0].bulk {
 			i.runPass2Task(tasks[0])
-			continue
+		} else {
+			i.runPass2BulkTasks(tasks)
 		}
-		i.runPass2BulkTasks(tasks)
+		i.markPass2WorkIdle()
 	}
 }
 
@@ -2142,9 +2294,11 @@ func (i *Indexer) cleanupBulkPass2Task(task *pass2Task, skipped bool) {
 }
 
 // runPass2BulkTasks executes a bounded run of bulk Pass 2 tasks. Each task is
-// prepared into an in-memory usage replacement; pending replacements commit in
-// one ReplaceFilesUsages transaction bounded by pending file and symbol count,
-// falling back to revalidated direct per-file writes if the batch fails.
+// prepared into an in-memory usage replacement; pending replacements are handed
+// in bounded batches to the serial commit writer so preparation can overlap the
+// previous ReplaceFilesUsages transaction. The writer commits each bounded
+// batch in one transaction and falls back to revalidated direct per-file writes
+// if the batch fails.
 func (i *Indexer) runPass2BulkTasks(tasks []*pass2Task) {
 	if i.scheduler == nil || len(tasks) == 0 {
 		return
@@ -2160,11 +2314,7 @@ func (i *Indexer) runPass2BulkTasks(tasks []*pass2Task) {
 		entries := pending
 		pending = make([]*pass2UsageEntry, 0, len(tasks))
 		pendingSymbols = 0
-		i.commitBulkPass2Entries(entries)
-		// Release captured symbols promptly once commit/fallback finished.
-		for _, entry := range entries {
-			entry.symbols = nil
-		}
+		i.enqueuePass2CommitBatch(entries)
 	}
 
 	for _, task := range tasks {
@@ -2202,7 +2352,8 @@ func (i *Indexer) runPass2BulkTasks(tasks []*pass2Task) {
 }
 
 // commitBulkPass2Entries commits captured usage replacements for a pending
-// batch in input order, then cleans up every claimed entry exactly once. On
+// batch in input order, then cleans up every claimed entry exactly once. It is
+// called by the serial commit writer (or directly when no pipeline exists). On
 // batch failure each attempted entry retries direct per-file replacement while
 // keeping generation ownership revalidated.
 func (i *Indexer) commitBulkPass2Entries(entries []*pass2UsageEntry) {
