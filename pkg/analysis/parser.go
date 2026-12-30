@@ -49,6 +49,12 @@ type Document struct {
 
 	nsOnce sync.Once
 	nsInfo *NamespaceInfo
+
+	// Per-document namespace/import contexts derived once from either the
+	// extraction query controls or the fallback full-tree scan. The first
+	// populated result is authoritative and shared read-only.
+	nsContextsOnce  sync.Once
+	nsContextsCache []phpDocNamespaceContext
 }
 
 func Parse(ctx context.Context, content []byte, path string) (*Document, error) {

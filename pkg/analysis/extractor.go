@@ -1487,13 +1487,56 @@ func phpDocNamespaceContextsFromContent(content []byte) []phpDocNamespaceContext
 	return phpDocNamespaceContextsFromDoc(doc)
 }
 
+// phpDocNamespaceContextsFromScopes builds the immutable context slice for a
+// document from its namespace scope index. The full-document global context is
+// first when content is non-empty, followed by each non-empty scope in index
+// order; the global context is the sole fallback when no range is emitted.
+func phpDocNamespaceContextsFromScopes(scopes *namespaceScopeIndex, contentLen int) []phpDocNamespaceContext {
+	global := (*NamespaceInfo)(nil)
+	var ranges []namespaceScopeRange
+	if scopes != nil {
+		global = scopes.global
+		ranges = scopes.scopes
+	}
+	if global == nil {
+		global = newEmptyNamespaceInfo()
+	}
+	contexts := make([]phpDocNamespaceContext, 0, len(ranges)+1)
+	if contentLen > 0 {
+		contexts = append(contexts, phpDocNamespaceContext{Start: 0, End: contentLen, Info: global})
+	}
+	for _, sc := range ranges {
+		if sc.end > sc.start {
+			contexts = append(contexts, phpDocNamespaceContext{Start: sc.start, End: sc.end, Info: sc.info})
+		}
+	}
+	if len(contexts) == 0 {
+		contexts = append(contexts, phpDocNamespaceContext{Start: 0, End: contentLen, Info: global})
+	}
+	return contexts
+}
+
+// phpDocNamespaceContextsFromDoc returns the per-document cached namespace
+// contexts. The first caller populates them from extraction's query-derived
+// scopes or from the full-tree fallback scan, and every later caller reuses that
+// result; sync.Once makes concurrent first callers race-free and preserves the
+// first result.
 func phpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext {
 	if doc == nil {
 		return []phpDocNamespaceContext{{Start: 0, End: 0, Info: newEmptyNamespaceInfo()}}
 	}
+	doc.nsContextsOnce.Do(func() {
+		doc.nsContextsCache = scanPhpDocNamespaceContextsFromDoc(doc)
+	})
+	return doc.nsContextsCache
+}
+
+// scanPhpDocNamespaceContextsFromDoc is the fallback context builder used when
+// extraction has not populated the document cache yet.
+func scanPhpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext {
 	content := doc.Content
 	if doc.Tree == nil || doc.Tree.RootNode() == nil {
-		return []phpDocNamespaceContext{{Start: 0, End: len(content), Info: newEmptyNamespaceInfo()}}
+		return phpDocNamespaceContextsFromScopes(nil, len(content))
 	}
 
 	var defs []treesitter.Node
@@ -1515,20 +1558,7 @@ func phpDocNamespaceContextsFromDoc(doc *Document) []phpDocNamespaceContext {
 	}
 	walk(doc.Tree.RootNode())
 
-	scopes := buildNamespaceScopes(defs, uses, content)
-	contexts := make([]phpDocNamespaceContext, 0, len(scopes.scopes)+1)
-	if len(content) > 0 {
-		contexts = append(contexts, phpDocNamespaceContext{Start: 0, End: len(content), Info: scopes.global})
-	}
-	for _, sc := range scopes.scopes {
-		if sc.end > sc.start {
-			contexts = append(contexts, phpDocNamespaceContext{Start: sc.start, End: sc.end, Info: sc.info})
-		}
-	}
-	if len(contexts) == 0 {
-		contexts = append(contexts, phpDocNamespaceContext{Start: 0, End: len(content), Info: scopes.global})
-	}
-	return contexts
+	return phpDocNamespaceContextsFromScopes(buildNamespaceScopes(defs, uses, content), len(content))
 }
 
 func phpDocNamespaceContextAt(contexts []phpDocNamespaceContext, offset int) *NamespaceInfo {
@@ -2192,6 +2222,12 @@ func ExtractSymbolsTreeSitter(doc *Document) ([]Symbol, error) {
 	}
 
 	scopes := buildNamespaceScopes(namespaceDefs, namespaceUses, doc.Content)
+	// Seed the context cache from the query-derived scopes so PHPDoc usage
+	// extraction, dependency collection, and call resolution do not rescan the
+	// tree; an earlier fallback result remains authoritative via sync.Once.
+	doc.nsContextsOnce.Do(func() {
+		doc.nsContextsCache = phpDocNamespaceContextsFromScopes(scopes, len(doc.Content))
+	})
 	nsInfo := namespaceInfoFromControls(namespaceDefs, namespaceUses, doc.Content)
 	doc.nsOnce.Do(func() {
 		doc.nsInfo = nsInfo
