@@ -1,6 +1,7 @@
 package server
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -204,16 +205,16 @@ func (w *fileWatcher) addDirLocked(dir string, scheduleExisting bool) error {
 	}
 
 	var phpFiles []string
-	walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if info != nil && info.IsDir() {
+			if d != nil && d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 
 		path = filepath.Clean(path)
-		if info.IsDir() {
+		if d.IsDir() {
 			if indexer.ShouldSkipDirectory(path) {
 				return filepath.SkipDir
 			}
