@@ -1,7 +1,7 @@
 package util
 
 import (
-	"runtime"
+	"path/filepath"
 	"testing"
 )
 
@@ -22,7 +22,7 @@ func TestURIToPathRequiresFileAuthority(t *testing.T) {
 }
 
 func TestPathToURIReservedCharactersRoundTrip(t *testing.T) {
-	path := "/tmp/my file#name?100%.php"
+	path := filepath.FromSlash("/tmp/my file#name?100%.php")
 	wantURI := "file:///tmp/my%20file%23name%3F100%25.php"
 
 	if got := PathToURI(path); got != wantURI {
@@ -37,10 +37,7 @@ func TestPathToURIReservedCharactersRoundTrip(t *testing.T) {
 
 func TestFileURIHostPreserved(t *testing.T) {
 	uri := "file://server/share/project/file.php"
-	want := "//server/share/project/file.php"
-	if runtime.GOOS == "windows" {
-		want = `\\server\share\project\file.php`
-	}
+	want := filepath.FromSlash("//server/share/project/file.php")
 
 	got, err := URIToPath(uri)
 	if err != nil {
@@ -53,10 +50,7 @@ func TestFileURIHostPreserved(t *testing.T) {
 
 func TestFileURILocalhostRemainsLocal(t *testing.T) {
 	uri := "file://localhost/tmp/project/file.php"
-	want := "/tmp/project/file.php"
-	if runtime.GOOS == "windows" {
-		want = `\tmp\project\file.php`
-	}
+	want := filepath.FromSlash("/tmp/project/file.php")
 
 	got, err := URIToPath(uri)
 	if err != nil {

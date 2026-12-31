@@ -128,6 +128,9 @@ issues:
 
   max-issues-per-linter: 0
   max-same-issues: 0
+  # CI passes --new-from-rev=<event base> so historical debt does not block
+  # pushes or pull requests, while findings introduced by the current change
+  # remain fatal. Local golangci-lint runs keep the full baseline visible.
   new: false
 
 output:

@@ -170,13 +170,16 @@ type c8SpillWantUsage struct {
 	occurrence int
 }
 
-// c8SpillIsolateTempDir points TMPDIR at a fresh test temp dir so spill files
-// never leak into the real /tmp and can be audited per test. Callers must create
-// any other temp dirs before calling this helper.
+// c8SpillIsolateTempDir points the temporary-directory environment
+// variables at a fresh test temp dir so spill files never leak into the real
+// /tmp and can be audited per test. Callers must create any other temp dirs
+// before calling this helper.
 func c8SpillIsolateTempDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
 	return dir
 }
 
@@ -1254,7 +1257,8 @@ function releasedSpill(Target $t): void {
 }
 
 // TestCycle8SpillCreationFailureFallsBackWithoutFailingIndex makes spill file
-// creation fail by pointing TMPDIR at a regular file. Pass 1 must still succeed
+// creation fail by pointing the temporary-directory environment variables at a
+// regular file. Pass 1 must still succeed
 // (the file index must not fail) and Pass 2 must fall back to the normal source
 // read/extract path with exact rows.
 func TestCycle8SpillCreationFailureFallsBackWithoutFailingIndex(t *testing.T) {
@@ -1278,6 +1282,8 @@ function spillFailFallback(Target $t): void {
 		t.Fatalf("create non-directory TMPDIR target: %v", err)
 	}
 	t.Setenv("TMPDIR", notADir)
+	t.Setenv("TMP", notADir)
+	t.Setenv("TEMP", notADir)
 
 	idx := c8SpillNewAuditedIndexer(t, project, filepath.Join(base, "index.db"), 0)
 	reads := &c8SpillReadCounter{}

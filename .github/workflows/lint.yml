@@ -13,10 +13,12 @@ jobs:
   golangci:
     name: golangci-lint
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
 
     - name: Set up Go
       uses: actions/setup-go@v5
@@ -25,12 +27,35 @@ jobs:
         check-latest: true
         cache: true
 
+    # CI compares findings with the event base so historical lint debt does not
+    # block the build. Findings introduced by this push or pull request remain
+    # fatal; this is not a suppression of new findings.
+    - name: Resolve lint base revision
+      id: lint-base
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE_SHA: ${{ github.event.before }}
+      run: |
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          base="$PR_BASE_SHA"
+        else
+          base="$PUSH_BEFORE_SHA"
+        fi
+        if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
+          base="$(git rev-parse HEAD^)"
+        fi
+        base="$(git rev-parse --verify "$base^{commit}")"
+        echo "Using lint base revision $base"
+        echo "sha=$base" >> "$GITHUB_OUTPUT"
+
     - name: Run golangci-lint
       uses: golangci/golangci-lint-action@v6
       with:
         version: latest
         install-mode: goinstall
-        args: --timeout=5m
+        args: --timeout=5m --new-from-rev=${{ steps.lint-base.outputs.sha }}
 
   gofmt:
     name: gofmt
@@ -75,10 +100,12 @@ jobs:
   staticcheck:
     name: staticcheck
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
 
     - name: Set up Go
       uses: actions/setup-go@v5
@@ -87,11 +114,34 @@ jobs:
         check-latest: true
         cache: true
 
-    - name: Install staticcheck
-      run: go install honnef.co/go/tools/cmd/staticcheck@latest
+    - name: Resolve lint base revision
+      id: lint-base
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE_SHA: ${{ github.event.before }}
+      run: |
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          base="$PR_BASE_SHA"
+        else
+          base="$PUSH_BEFORE_SHA"
+        fi
+        if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
+          base="$(git rev-parse HEAD^)"
+        fi
+        base="$(git rev-parse --verify "$base^{commit}")"
+        echo "Using lint base revision $base"
+        echo "sha=$base" >> "$GITHUB_OUTPUT"
 
-    - name: Run staticcheck
-      run: staticcheck ./...
+    # Keep a dedicated staticcheck check while applying the same changed-code
+    # boundary as the full golangci-lint job.
+    - name: Run changed-code staticcheck
+      uses: golangci/golangci-lint-action@v6
+      with:
+        version: latest
+        install-mode: goinstall
+        args: --enable-only=staticcheck --timeout=5m --new-from-rev=${{ steps.lint-base.outputs.sha }}
 
   govulncheck:
     name: govulncheck

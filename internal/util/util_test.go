@@ -1,6 +1,7 @@
 package util
 
 import (
+	"path/filepath"
 	"testing"
 )
 
@@ -14,13 +15,13 @@ func TestURIToPath(t *testing.T) {
 		{
 			name:     "valid file URI",
 			uri:      "file:///home/user/project/file.php",
-			expected: "/home/user/project/file.php",
+			expected: filepath.FromSlash("/home/user/project/file.php"),
 			wantErr:  false,
 		},
 		{
 			name:     "file URI with spaces",
 			uri:      "file:///home/user/my%20project/file.php",
-			expected: "/home/user/my project/file.php",
+			expected: filepath.FromSlash("/home/user/my project/file.php"),
 			wantErr:  false,
 		},
 		{
@@ -59,12 +60,12 @@ func TestPathToURI(t *testing.T) {
 	}{
 		{
 			name:     "absolute path",
-			path:     "/home/user/project/file.php",
+			path:     filepath.FromSlash("/home/user/project/file.php"),
 			expected: "file:///home/user/project/file.php",
 		},
 		{
 			name:     "path with spaces",
-			path:     "/home/user/my project/file.php",
+			path:     filepath.FromSlash("/home/user/my project/file.php"),
 			expected: "file:///home/user/my%20project/file.php",
 		},
 		{

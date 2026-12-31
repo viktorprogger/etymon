@@ -376,42 +376,47 @@ func TestGenerateDBPathConsistency(t *testing.T) {
 }
 
 func TestStubPaths(t *testing.T) {
+	root := filepath.FromSlash("/root")
+	pathA := filepath.FromSlash("/a")
+	pathB := filepath.FromSlash("/b")
+	pathInit := filepath.FromSlash("/init")
+
 	t.Run("env only", func(t *testing.T) {
-		t.Setenv("PHP_LSP_STUB_PATHS", "/a, /b,,/a")
-		cfg, err := New("/root", nil)
+		t.Setenv("PHP_LSP_STUB_PATHS", pathA+", "+pathB+",,"+pathA)
+		cfg, err := New(root, nil)
 		if err != nil {
 			t.Fatalf("New failed: %v", err)
 		}
-		if len(cfg.StubPaths) != 2 || cfg.StubPaths[0] != "/a" || cfg.StubPaths[1] != "/b" {
+		if len(cfg.StubPaths) != 2 || cfg.StubPaths[0] != pathA || cfg.StubPaths[1] != pathB {
 			t.Fatalf("StubPaths = %v", cfg.StubPaths)
 		}
 	})
 
 	t.Run("relative resolves against root", func(t *testing.T) {
 		t.Setenv("PHP_LSP_STUB_PATHS", "stubs")
-		cfg, err := New("/root", nil)
+		cfg, err := New(root, nil)
 		if err != nil {
 			t.Fatalf("New failed: %v", err)
 		}
-		if len(cfg.StubPaths) != 1 || cfg.StubPaths[0] != "/root/stubs" {
+		if len(cfg.StubPaths) != 1 || cfg.StubPaths[0] != filepath.Join(root, "stubs") {
 			t.Fatalf("StubPaths = %v", cfg.StubPaths)
 		}
 	})
 
 	t.Run("init option overrides env", func(t *testing.T) {
-		t.Setenv("PHP_LSP_STUB_PATHS", "/env")
-		cfg, err := New("/root", map[string]any{"stubPaths": []interface{}{"/init", "/init"}})
+		t.Setenv("PHP_LSP_STUB_PATHS", filepath.FromSlash("/env"))
+		cfg, err := New(root, map[string]any{"stubPaths": []interface{}{pathInit, pathInit}})
 		if err != nil {
 			t.Fatalf("New failed: %v", err)
 		}
-		if len(cfg.StubPaths) != 1 || cfg.StubPaths[0] != "/init" {
+		if len(cfg.StubPaths) != 1 || cfg.StubPaths[0] != pathInit {
 			t.Fatalf("StubPaths = %v", cfg.StubPaths)
 		}
 	})
 
 	t.Run("empty disables", func(t *testing.T) {
 		t.Setenv("PHP_LSP_STUB_PATHS", "")
-		cfg, err := New("/root", nil)
+		cfg, err := New(root, nil)
 		if err != nil {
 			t.Fatalf("New failed: %v", err)
 		}

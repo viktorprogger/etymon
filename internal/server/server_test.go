@@ -1,6 +1,7 @@
 package server
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/tliron/glsp"
@@ -142,16 +143,17 @@ func TestCreateHandler(t *testing.T) {
 }
 
 func TestOriginForPath(t *testing.T) {
-	srv := &Server{config: &config.Config{StubPaths: []string{"/stubs"}}}
+	stubRoot := filepath.FromSlash("/stubs")
+	srv := &Server{config: &config.Config{StubPaths: []string{stubRoot}}}
 
 	cases := []struct {
 		path string
 		want store.Origin
 	}{
-		{"/stubs", store.OriginStub},
-		{"/stubs/PDO.php", store.OriginStub},
-		{"/stubs-other/PDO.php", store.OriginWorkspace},
-		{"/workspace/App.php", store.OriginWorkspace},
+		{stubRoot, store.OriginStub},
+		{filepath.Join(stubRoot, "PDO.php"), store.OriginStub},
+		{filepath.FromSlash("/stubs-other/PDO.php"), store.OriginWorkspace},
+		{filepath.FromSlash("/workspace/App.php"), store.OriginWorkspace},
 	}
 	for _, tc := range cases {
 		if got := srv.originForPath(tc.path); got != tc.want {
@@ -162,7 +164,7 @@ func TestOriginForPath(t *testing.T) {
 		}
 	}
 
-	if got := (&Server{}).originForPath("/stubs/PDO.php"); got != store.OriginWorkspace {
+	if got := (&Server{}).originForPath(filepath.Join(stubRoot, "PDO.php")); got != store.OriginWorkspace {
 		t.Errorf("originForPath without config = %q, want workspace", got)
 	}
 }

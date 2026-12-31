@@ -62,21 +62,22 @@ func TestBuildRenameWorkspaceEditRejectsOverlap(t *testing.T) {
 }
 
 func TestBuildRenameWorkspaceEditDeduplicates(t *testing.T) {
+	path := filepath.FromSlash("/a.php")
 	edit, err := buildRenameWorkspaceEdit([]renameOccurrence{
-		{path: "/a.php", start: protocol.Position{Line: 2, Character: 0}, end: protocol.Position{Line: 2, Character: 5}, text: "x"},
-		{path: "/a.php", start: protocol.Position{Line: 2, Character: 0}, end: protocol.Position{Line: 2, Character: 5}, text: "x"},
-		{path: "/a.php", start: protocol.Position{Line: 1, Character: 0}, end: protocol.Position{Line: 1, Character: 5}, text: "y"},
+		{path: path, start: protocol.Position{Line: 2, Character: 0}, end: protocol.Position{Line: 2, Character: 5}, text: "x"},
+		{path: path, start: protocol.Position{Line: 2, Character: 0}, end: protocol.Position{Line: 2, Character: 5}, text: "x"},
+		{path: path, start: protocol.Position{Line: 1, Character: 0}, end: protocol.Position{Line: 1, Character: 5}, text: "y"},
 	})
 	if err != nil {
 		t.Fatalf("buildRenameWorkspaceEdit failed: %v", err)
 	}
 	byFile := collectRenameEdits(t, edit)
-	if len(byFile["/a.php"]) != 2 {
+	if len(byFile[path]) != 2 {
 		t.Fatalf("expected deduplicated edits, got %+v", byFile)
 	}
 	// Descending order is required for applying edits in one pass.
-	if byFile["/a.php"][0].Range.Start.Line != 2 {
-		t.Fatalf("edits must be sorted descending: %+v", byFile["/a.php"])
+	if byFile[path][0].Range.Start.Line != 2 {
+		t.Fatalf("edits must be sorted descending: %+v", byFile[path])
 	}
 }
 

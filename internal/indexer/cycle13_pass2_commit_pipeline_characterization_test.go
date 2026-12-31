@@ -386,6 +386,8 @@ func TestCycle13InitialBulkSafeSkipZeroUsageAndSpillStayExact(t *testing.T) {
 	}
 	spillDir := t.TempDir()
 	t.Setenv("TMPDIR", spillDir)
+	t.Setenv("TMP", spillDir)
+	t.Setenv("TEMP", spillDir)
 
 	declarationsPath := writePHPFile(t, project, "Declarations.php", c13DeclarationsPHP)
 	safeSource := `<?php
@@ -463,7 +465,8 @@ function spillCaller(Target $t): void {
 
 // TestCycle13StopDuringInitialBulkPass2DrainsAndIsIdempotent blocks every Pass 2
 // worker deterministically on its Pass 2 source read (spill creation is forced
-// to fail by pointing TMPDIR at a regular file), leaving further tasks queued.
+// to fail by pointing the temporary-directory environment variables at a regular
+// file), leaving further tasks queued.
 // Stop must release via scheduler close, drain both blocked and queued work,
 // persist exact rows, leave no unresolved file_state cleared, reject restarts
 // and later reindexes, and remain idempotent on a second Stop.
@@ -478,6 +481,8 @@ func TestCycle13StopDuringInitialBulkPass2DrainsAndIsIdempotent(t *testing.T) {
 		t.Fatalf("create non-directory TMPDIR target: %v", err)
 	}
 	t.Setenv("TMPDIR", notADir)
+	t.Setenv("TMP", notADir)
+	t.Setenv("TEMP", notADir)
 
 	declarationsPath := writePHPFile(t, project, "Declarations.php", c13DeclarationsPHP)
 	// More than pass2BatchMaxFiles tasks let both workers claim a non-empty
@@ -640,6 +645,8 @@ func TestCycle13IncrementalReindexFileWaitsForPass2AndStaysExact(t *testing.T) {
 		t.Fatalf("create non-directory TMPDIR target: %v", err)
 	}
 	t.Setenv("TMPDIR", notADir)
+	t.Setenv("TMP", notADir)
+	t.Setenv("TEMP", notADir)
 
 	declarationsPath := writePHPFile(t, project, "Declarations.php", c13DeclarationsPHP)
 	mutablePath := filepath.Join(project, "mutable.php")
