@@ -2952,8 +2952,7 @@ func findPhpDocMemberEdits(content []byte, oldClass, oldName, newName string, mo
 			for classStart > 0 && isClassChar(block[classStart-1]) {
 				classStart--
 			}
-			classTok := string(block[classStart:i])
-			if !acceptedClasses[classTok] {
+			if !acceptedClasses[string(block[classStart:i])] {
 				continue
 			}
 			j := i + 2

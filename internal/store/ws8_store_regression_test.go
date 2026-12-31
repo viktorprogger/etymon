@@ -233,22 +233,22 @@ func (c *ws8RecordingConn) Prepare(query string) (driver.Stmt, error) {
 	return c.Conn.Prepare(query)
 }
 
-func (c *ws8RecordingConn) Exec(query string, args []driver.Value) (driver.Result, error) {
+func (c *ws8RecordingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.recorder.record(query)
-	execer, ok := c.Conn.(driver.Execer)
+	execer, ok := c.Conn.(driver.ExecerContext)
 	if !ok {
-		return nil, fmt.Errorf("wrapped connection does not implement driver.Execer")
+		return nil, fmt.Errorf("wrapped connection does not implement driver.ExecerContext")
 	}
-	return execer.Exec(query, args)
+	return execer.ExecContext(ctx, query, args)
 }
 
-func (c *ws8RecordingConn) Query(query string, args []driver.Value) (driver.Rows, error) {
+func (c *ws8RecordingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.recorder.record(query)
-	queryer, ok := c.Conn.(driver.Queryer)
+	queryer, ok := c.Conn.(driver.QueryerContext)
 	if !ok {
-		return nil, fmt.Errorf("wrapped connection does not implement driver.Queryer")
+		return nil, fmt.Errorf("wrapped connection does not implement driver.QueryerContext")
 	}
-	return queryer.Query(query, args)
+	return queryer.QueryContext(ctx, query, args)
 }
 
 // newQueryRecordingStorage builds a storage whose database records every

@@ -3683,9 +3683,6 @@ func ResolveFunctionCallUsages(doc *Document, symbols []Symbol, lookup TypeLooku
 	if doc == nil || doc.Tree == nil || lookup == nil {
 		return symbols
 	}
-	if nsInfo == nil {
-		nsInfo = CachedNamespaceInfo(doc)
-	}
 	contexts := phpDocNamespaceContextsFromDoc(doc)
 	type functionCallSpan struct {
 		start, end uint32

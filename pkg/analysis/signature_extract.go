@@ -610,7 +610,7 @@ func precedingDocComment(decl *treesitter.Node, doc *Document) string {
 	if decl == nil {
 		return ""
 	}
-	for prev := decl.PrevNamedSibling(); prev != nil; prev = prev.PrevNamedSibling() {
+	if prev := decl.PrevNamedSibling(); prev != nil {
 		if prev.KindId() != kindIDComment {
 			return ""
 		}
