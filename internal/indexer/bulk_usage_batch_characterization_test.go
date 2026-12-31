@@ -48,42 +48,48 @@ type exp11WantUsage struct {
 func exp11CallerFixture(i int) (string, []exp11WantUsage) {
 	switch i % 4 {
 	case 0:
-		return fmt.Sprintf(`<?php
+		source := fmt.Sprintf(`<?php
 namespace App;
 function run%d(Target $t): void {
     $t->hit();
 }
-`, i), []exp11WantUsage{
+`, i)
+		want := []exp11WantUsage{
 			{name: "App\\Target", token: "Target"},
 			{name: "App\\Target::hit", token: "hit"},
 		}
+		return source, want
 	case 1:
-		return fmt.Sprintf(`<?php
+		source := fmt.Sprintf(`<?php
 namespace App;
 function run%d(Target $t): void {
     Target::make();
     $t->value;
 }
-`, i), []exp11WantUsage{
+`, i)
+		want := []exp11WantUsage{
 			{name: "App\\Target", token: "Target", occurrence: 0},
 			{name: "App\\Target", token: "Target", occurrence: 1},
 			{name: "App\\Target::make", token: "make"},
 			{name: "App\\Target::$value", token: "value"},
 		}
+		return source, want
 	case 2:
-		return fmt.Sprintf(`<?php
+		source := fmt.Sprintf(`<?php
 namespace App;
 function run%d(Other $o): void {
     $x = new Target();
     $o->ping();
 }
-`, i), []exp11WantUsage{
+`, i)
+		want := []exp11WantUsage{
 			{name: "App\\Other", token: "Other"},
 			{name: "App\\Target", token: "Target"},
 			{name: "App\\Other::ping", token: "ping"},
 		}
+		return source, want
 	default:
-		return fmt.Sprintf(`<?php
+		source := fmt.Sprintf(`<?php
 namespace App;
 function run%d(Target $t, Other $o): void {
     $t->hit();
@@ -92,7 +98,8 @@ function run%d(Target $t, Other $o): void {
     $o->ping();
     $fresh = new Target();
 }
-`, i), []exp11WantUsage{
+`, i)
+		want := []exp11WantUsage{
 			{name: "App\\Target", token: "Target", occurrence: 0},
 			{name: "App\\Other", token: "Other"},
 			{name: "App\\Target::hit", token: "hit"},
@@ -102,6 +109,7 @@ function run%d(Target $t, Other $o): void {
 			{name: "App\\Target", token: "Target", occurrence: 1},
 			{name: "App\\Target", token: "Target", occurrence: 2},
 		}
+		return source, want
 	}
 }
 

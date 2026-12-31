@@ -376,10 +376,10 @@ func TestGenerateDBPathConsistency(t *testing.T) {
 }
 
 func TestStubPaths(t *testing.T) {
-	root := filepath.FromSlash("/root")
-	pathA := filepath.FromSlash("/a")
-	pathB := filepath.FromSlash("/b")
-	pathInit := filepath.FromSlash("/init")
+	root := t.TempDir()
+	pathA := filepath.Join(root, "a")
+	pathB := filepath.Join(root, "b")
+	pathInit := filepath.Join(root, "init")
 
 	t.Run("env only", func(t *testing.T) {
 		t.Setenv("PHP_LSP_STUB_PATHS", pathA+", "+pathB+",,"+pathA)
