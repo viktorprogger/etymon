@@ -16,7 +16,10 @@ import (
 	"github.com/viktorprogger/php-etymon/internal/util"
 )
 
-const watchTestTimeout = 3 * time.Second
+// Windows CI can be slow under the race detector and antivirus scanning. Keep enough
+// headroom for filesystem notification, debounce, and reindex work without weakening
+// the condition being observed.
+const watchTestTimeout = 10 * time.Second
 
 func newNoopGLSPContext() *glsp.Context {
 	return &glsp.Context{
@@ -53,7 +56,7 @@ func initializeWatchTestServer(t *testing.T, root string) *TestServer {
 	return ts
 }
 
-func waitForWatchCondition(t *testing.T, description string, condition func() bool) {
+func waitForWatchCondition(t *testing.T, description string, condition func() bool, diagnostics ...func() string) {
 	t.Helper()
 
 	deadline := time.Now().Add(watchTestTimeout)
@@ -62,7 +65,13 @@ func waitForWatchCondition(t *testing.T, description string, condition func() bo
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s", watchTestTimeout, description)
+			extra := ""
+			for _, diagnostic := range diagnostics {
+				if detail := diagnostic(); detail != "" {
+					extra += "; " + detail
+				}
+			}
+			t.Fatalf("timed out after %s waiting for %s%s", watchTestTimeout, description, extra)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -166,12 +175,17 @@ func TestOSFileWatcher_ExternalDiskChanges(t *testing.T) {
 		require.NoError(t, os.MkdirAll(newDir, 0o755))
 		require.NoError(t, os.Rename(oldPath, newPath))
 
+		newIndexed := false
+		oldSymbolCount := -1
+		var oldErr error
 		waitForWatchCondition(t, "RenameTarget to be indexed at new path and removed from old path", func() bool {
-			if !fileHasSymbol(idx, newPath, `App\RenameTarget`) {
-				return false
-			}
+			newIndexed = fileHasSymbol(idx, newPath, `App\RenameTarget`)
 			oldSymbols, err := idx.FindSymbolsByFile(oldPath)
-			return err == nil && len(oldSymbols) == 0
+			oldErr = err
+			oldSymbolCount = len(oldSymbols)
+			return newIndexed && err == nil && oldSymbolCount == 0
+		}, func() string {
+			return fmt.Sprintf("new_indexed=%t old_symbols=%d old_err=%v", newIndexed, oldSymbolCount, oldErr)
 		})
 	})
 
